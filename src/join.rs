@@ -104,7 +104,7 @@ fn place(tables: &[Table], axes: &[Axis]) -> (Vec<Place>, usize) {
     let set_back = |a: &Axis| {
         let Axis::Times(ns) = a else { return false };
         let valid: Vec<i64> = ns.iter().copied().filter(|t| *t != i64::MIN).collect();
-        !valid.is_sorted() && time::choose(&valid) == Backwards::Continue
+        !valid.is_sorted() && time::choose(&valid, true) == Backwards::Continue
     };
     if overlap && !axes.iter().any(set_back) {
         return merge(axes, ranges);

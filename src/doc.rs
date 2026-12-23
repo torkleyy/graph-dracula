@@ -530,7 +530,7 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Re
     let mut jumps = Vec::new();
     if x.turned {
         let mut kept: Vec<i64> = keep.iter().map(|i| ns[*i as usize]).collect();
-        if time.backwards.unwrap_or_else(|| time::choose(&kept)) == Backwards::Continue {
+        if time.backwards.unwrap_or_else(|| time::choose(&kept, dated)) == Backwards::Continue {
             let seconds: Vec<f64> = kept.iter().map(|v| v.abs_diff(kept[0]) as f64 / SEC as f64).collect();
             jumps = time::go_on(&mut kept, (median_step(&seconds) * SEC as f64) as i64);
             keep.iter().zip(kept).for_each(|(i, v)| ns[*i as usize] = v);
