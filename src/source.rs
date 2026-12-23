@@ -242,16 +242,18 @@ fn ask(
     let server = server.split_once("://").map_or(server, |s| s.1);
     // The certificates of the system, which include those of a company.
     #[cfg(any(target_os = "macos", windows))]
-    let provider = TlsProvider::NativeTls;
+    let (provider, roots) = (TlsProvider::NativeTls, RootCerts::PlatformVerifier);
     #[cfg(not(any(target_os = "macos", windows)))]
-    let provider = {
+    let (provider, roots) = {
         // Deprecated only for its lack of post-quantum algorithms. The license of the alternative, aws-lc, does not go
         // with the GPL. Fails if it is set already, which is just as well.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        TlsProvider::Rustls
+        let known = rustls_native_certs::load_native_certs().certs;
+        let known = known.iter().map(|c| ureq::tls::Certificate::from_der(c).to_owned());
+        (TlsProvider::Rustls, RootCerts::from(known))
     };
-    let tls = TlsConfig::builder().provider(provider).root_certs(RootCerts::PlatformVerifier);
+    let tls = TlsConfig::builder().provider(provider).root_certs(roots);
     let agent = ureq::Agent::config_builder()
         .tls_config(tls.disable_verification(source.insecure).build())
         .http_status_as_error(false)
