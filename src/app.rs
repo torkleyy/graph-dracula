@@ -22,6 +22,8 @@ use web_time::Instant;
 
 /// In a web page, which has no folders, and whose browser keeps some shortcuts for itself.
 const WEB: bool = cfg!(target_arch = "wasm32");
+/// The size of the logo on the start page, in points.
+const LOGO: usize = 88;
 
 const MOUSE: [(&str, &str); 8] = [
     ("Scroll, pinch", "Zoom at the pointer"),
@@ -624,7 +626,7 @@ impl App {
         let height = 236.0 + if rows > 0.0 { 44.0 + rows * ROW } else { 0.0 } + if WEB { 54.0 } else { 0.0 };
         ui.vertical_centered(|ui| {
             ui.add_space(((ui.available_height() - height) * 0.42).max(8.0));
-            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(88.0, 88.0)));
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::Vec2::splat(LOGO as f32)));
             ui.add_space(4.0);
             ui.label(RichText::new("Graph Dracula").font(layout::semibold(28.0)).color(theme.text));
             ui.add_space(2.0);
@@ -746,8 +748,9 @@ fn sample(ui: &Ui, theme: &Theme, row: egui::Rect) {
     }
 }
 
+/// The logo at twice its size in points, which keeps it sharp on a Retina display.
 fn logo(ctx: &egui::Context) -> egui::TextureHandle {
-    let icon = crate::icon();
+    let icon = crate::icon::draw(2 * LOGO);
     let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
 }
