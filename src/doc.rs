@@ -6,7 +6,7 @@ use crate::{
     csv::{self, Data, Table},
     expr::{self, Expr, Scope},
     par,
-    series::{Runs, Series},
+    series::{self, Runs, Series},
     theme::Ink,
     time::{SEC, Stamp},
 };
@@ -62,6 +62,15 @@ pub struct Cache {
     pub lanes: Vec<Lane>,
     /// Distinct values of a state channel, for stable colours.
     pub states: Vec<f64>,
+    /// Every bit of values that are too large for `series`.
+    exact: Option<Arc<Vec<u64>>>,
+}
+
+impl Cache {
+    /// The bits of the value at a row.
+    fn register(&self, row: usize) -> u64 {
+        self.exact.as_ref().map_or_else(|| series::register(self.series.values[row]), |e| e[row])
+    }
 }
 
 #[derive(Clone)]
@@ -113,6 +122,12 @@ impl Channel {
             Some(c) => c.series.at(row),
             None => f64::NAN,
         }
+    }
+
+    /// The bits of the value to show at a row, if there is one.
+    pub fn register(&self, row: usize) -> Option<u64> {
+        let c = self.shown()?;
+        c.series.held(row).map(|row| c.register(row))
     }
 
     pub fn on(&self, plot: usize) -> bool {
@@ -963,9 +978,18 @@ impl Doc {
             }
             _ => return Arc::new(vec![f64::NAN; rows()]),
         };
+        self.ordered(&values)
+    }
+
+    /// Every bit of a column's values in x order, if they are too large for `column`.
+    fn exact(&self, i: usize) -> Option<Arc<Vec<u64>>> {
+        self.table.columns[i].exact.as_ref().map(|e| self.ordered(e))
+    }
+
+    fn ordered<T: Copy>(&self, values: &Arc<Vec<T>>) -> Arc<Vec<T>> {
         match self.x.as_ref().and_then(|x| x.order.as_ref()) {
             Some(order) => Arc::new(order.iter().map(|i| values[*i as usize]).collect()),
-            None => values,
+            None => values.clone(),
         }
     }
 
@@ -975,33 +999,37 @@ impl Doc {
             Source::Column(col) => self.column(*col),
             Source::Formula(f) => Expr::parse(f)?.eval(&mut Formula { doc: self, stack: vec![i] })?,
         };
-        let series = Series::new(values);
-        let mut lanes = Vec::new();
-        let mut states = Vec::new();
+        let exact = match c.source {
+            Source::Column(col) if c.style == Style::Bits => self.exact(col),
+            _ => None,
+        };
+        let mut cache = Cache { series: Series::new(values), lanes: Vec::new(), states: Vec::new(), exact };
+        let series = &cache.series;
         match c.style {
             Style::Bits => {
-                let used = series.values.iter().filter(|v| !v.is_nan()).fold(0u64, |acc, v| acc | *v as i64 as u64);
+                let filled = (0..series.values.len()).filter(|row| !series.values[*row].is_nan());
+                let used = filled.fold(0, |acc, row| acc | cache.register(row));
                 let bits = (0..64u8).filter(|b| c.bits.contains_key(b) || (c.bits.is_empty() && used >> b & 1 == 1));
                 let bits: Vec<u8> = bits.collect();
                 let bits = if bits.is_empty() { vec![0] } else { bits };
-                lanes = par::map(bits.len(), |k| {
+                cache.lanes = par::map(bits.len(), |k| {
                     let bit = bits[k];
-                    let map = |v: f64| (v as i64 as u64 >> bit & 1) as f64;
+                    let map = |row, _| (cache.register(row) >> bit & 1) as f64;
                     Lane { bit: Some(bit), runs: Runs::new(&series.values, series.sparse, map) }
                 });
             }
             Style::State | Style::Events => {
-                let runs = Runs::new(&series.values, series.sparse && c.style == Style::State, |v| v);
+                let runs = Runs::new(&series.values, series.sparse && c.style == Style::State, |_, v| v);
                 if c.style == Style::State {
-                    states = runs.value.iter().copied().filter(|v| !v.is_nan()).collect();
-                    states.sort_by(f64::total_cmp);
-                    states.dedup();
+                    cache.states = runs.value.iter().copied().filter(|v| !v.is_nan()).collect();
+                    cache.states.sort_by(f64::total_cmp);
+                    cache.states.dedup();
                 }
-                lanes.push(Lane { bit: None, runs });
+                cache.lanes.push(Lane { bit: None, runs });
             }
             _ => {}
         }
-        Ok(Cache { series, lanes, states })
+        Ok(cache)
     }
 
     /// Computes what visible channels lack. Call after changing channels.
@@ -1285,6 +1313,17 @@ impl Scope for Formula<'_> {
             None => Err(format!("No channel “{name}”")),
         }
     }
+
+    fn exact(&mut self, name: &str) -> Option<Arc<Vec<u64>>> {
+        let d = self.doc;
+        match d.resolve(name, self.stack.last().copied())? {
+            Err(column) => d.exact(column),
+            Ok(i) => match d.channels[i].source {
+                Source::Column(c) => d.exact(c),
+                Source::Formula(_) => None,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1356,6 +1395,29 @@ mod tests {
         assert!(!x(&d).sorted);
         d.set_x(XSource::Row);
         assert_eq!(d.view, (0.0, 2.0));
+    }
+
+    #[test]
+    fn registers_show_all_64_bits() {
+        // Out of order, so that the bits have to follow the rows.
+        let src = "t,flags\n3,0x8000000000000001\n0,0x8000000000000001\n1,\n2,0x3\n";
+        let mut d = doc(src, "x = \"t\"\n[[channel]]\ncolumn = \"flags\"\nstyle = \"bits\"");
+        assert!(d.table.columns[0].exact.is_none());
+        let i = d.add_computed();
+        d.channels[i].source = Source::Formula("bit(flags, 0) + 2 * bit(flags, 63) + 4 * bit(flags, 62)".into());
+        d.invalidate(i);
+        d.set_x(XSource::Column(0));
+        let c = find(&d, "flags");
+        let lanes = &c.shown().unwrap().lanes;
+        assert_eq!(lanes.iter().map(|l| l.bit.unwrap()).collect::<Vec<_>>(), [0, 1, 63]);
+        let row = |t: f64| d.x.as_ref().unwrap().values.iter().position(|v| *v == t).unwrap();
+        assert_eq!(
+            [0.0, 1.0, 2.0, 3.0].map(|t| c.register(row(t))),
+            [Some(1 << 63 | 1), None, Some(3), Some(1 << 63 | 1)]
+        );
+        let sum = [0.0, 2.0, 3.0].map(|t| d.channels[i].at(row(t)));
+        assert_eq!(sum, [3.0, 1.0, 3.0]);
+        assert!(d.channels[i].at(row(1.0)).is_nan());
     }
 
     #[test]

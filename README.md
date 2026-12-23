@@ -4,9 +4,9 @@ A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Li
 
 ![An e-bike ride with speed, power, motor temperature, error codes and status bits](docs/screenshot.png)
 
-- **Opens CSV files as they are.** It detects the separator, decimal comma, encoding, header, units,
-  preamble lines, column types and the time format. A time column becomes the x axis, or else one that rises
-  in even steps; without either, you pick the x column.
+- **Opens CSV files as they are.** It detects the separator, decimal comma, thousands separators, encoding,
+  header, units, preamble lines, column types and the time format. A time column becomes the x axis, or else
+  one that rises in even steps; without either, you pick the x column.
 - **Fast.** 3 million rows (208 MB) load in about 0.2 s, and zooming takes about 2 ms of CPU time per
   frame on an Apple silicon laptop.
 - **Lines, steps, bits, states and events.** Status registers become one lane per bit, codes become
@@ -123,6 +123,8 @@ x value, in seconds on a time axis.
 - Per value: `abs sqrt exp ln log10 sin cos tan floor ceil round sign`, `min(a, b, …)`, `max(a, b, …)`,
   `clamp(x, lo, hi)`, `if(cond, a, b)`, `bit(x, n)`
 - Over x: `delta(x)`, `deriv(x)`, `integral(x)`, `mean(x, width)`
+
+Empty cells stay empty. `min` and `max` ignore them as long as one of their channels has a value.
 
 ## Develop
 
