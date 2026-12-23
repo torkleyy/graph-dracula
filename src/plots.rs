@@ -317,8 +317,8 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
         }
     }
     if m.column && !env.clean {
-        let foot = Rect::from_min_size(pos2(full.left() + 4.0, full.bottom() - 32.0), vec2(names - 14.0, 26.0));
-        names::foot(doc, st, ui, env.theme, foot);
+        let foot = Rect::from_min_size(pos2(full.left(), full.bottom() - 40.0), vec2(names - 10.0, 40.0));
+        names::foot(doc, st, ui, env.theme, foot, rest);
         let edge = Rect::from_x_y_ranges(full.left() + names - 8.0..=full.left() + names, full.y_range());
         let r = ui.interact(edge, Id::unique("column"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
         if let Some(at) = r.interact_pointer_pos().filter(|_| r.dragged()) {
