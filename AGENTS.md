@@ -16,6 +16,26 @@ A Windows binary links with `cargo zigbuild --release --target x86_64-pc-windows
 
 CI checks the formatting and runs the tests and clippy on stable Rust, on Linux, Windows and macOS.
 
+## Worktrees and landing
+
+Branches land locally instead of through pull requests. Commit verified, task-related changes as you go and land
+them; no separate approval is needed.
+
+- Make each change in its own worktree, from the newest `main`:
+  `git pull && git worktree add ../graph-dracula-<branch> -b <branch>` in the main checkout.
+- Don't use `git stash`: every worktree shares one stash. Set work aside with a WIP commit.
+- To land, rebase the branch onto the newest `main` and run the tests, formatting check, clippy and Windows check
+  above. Never merge around a failure; compare with `main` first when it looks unrelated.
+- Then merge, push and clean up in the main checkout:
+
+  ```sh
+  git merge --no-ff <branch> && git push origin main
+  git worktree remove ../graph-dracula-<branch> && git branch -d <branch>
+  ```
+
+- CI repeats the checks after the push. Wait for it (`gh run list`, then `gh run watch <id> --exit-status`) and fix
+  what fails.
+
 ## Release
 
 Set `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, commit, then push the tag:
