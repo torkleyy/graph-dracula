@@ -10,7 +10,7 @@ const SNOUT: &str = "M0 74 L22 74 C32 74 36 70 44 70 C54 70 58 78 64 78 C70 78 7
 const JAW: &str = "M0 92 L39 92 L48 114 L57 92 L71 92 L80 114 L89 92 L128 92";
 
 /// The SVG paths from back to front, on a square of 128, each with its colour and the width of its line, or 0 if it
-/// is filled. `web/icon.svg` has the same ones.
+/// is filled. `web/icon.svg` is a simpler version for browser tabs.
 const SHAPES: [(&str, u32, f32); 5] = [
     (EYES, 0xf38ba8, 0.0),
     (FANGS, 0xeff1f5, 0.0),
@@ -113,25 +113,6 @@ fn lines(path: &str) -> Vec<[Pos2; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn web_icon_has_the_same_shapes() {
-        let svg = include_str!("../web/icon.svg");
-        let mut rest = svg;
-        for (path, ink, width) in SHAPES {
-            let paint = if width == 0.0 {
-                format!("fill=\"#{ink:06x}\"")
-            } else {
-                format!("fill=\"none\" stroke=\"#{ink:06x}\" stroke-width=\"{width}\"")
-            };
-            let shape = format!("<path {paint} d=\"{path}\"/>");
-            let at = rest.find(&shape).unwrap_or_else(|| panic!("web/icon.svg lacks {shape}, or has it too early"));
-            rest = &rest[at + shape.len()..];
-        }
-        for ink in TILE {
-            assert!(svg.contains(&format!("stop-color=\"#{ink:06x}\"")));
-        }
-    }
 
     #[test]
     fn draws_the_face_on_a_tile() {
