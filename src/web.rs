@@ -27,8 +27,8 @@ const SAMPLES: [(&str, &[u8]); 3] = [
 thread_local! {
     /// The files of the open tabs. Browsers only tell their names, so the paths here are made up.
     static OPEN: RefCell<Vec<(PathBuf, File)>> = const { RefCell::new(Vec::new()) };
-    /// Files from the dialog that no tab has yet.
-    static PICKED: RefCell<Vec<File>> = const { RefCell::new(Vec::new()) };
+    /// Files from the dialog that no tab has yet, and whether they are to be joined.
+    static PICKED: RefCell<(Vec<File>, bool)> = const { RefCell::new((Vec::new(), false)) };
 }
 
 fn document() -> Document {
@@ -69,25 +69,26 @@ fn say(text: &str) {
 }
 
 /// Lets the user choose files, which `arrived` returns later.
-pub fn pick(ctx: &egui::Context) {
+pub fn pick(ctx: &egui::Context, join: bool) {
     let input: HtmlInputElement = document().create_element("input").expect("an element").unchecked_into();
     input.set_type("file");
     input.set_multiple(true);
     let (ctx, from) = (ctx.clone(), input.clone());
     let chosen = Closure::once_into_js(move || {
         let files = from.files();
-        PICKED.with_borrow_mut(|p| p.extend(files.iter().flat_map(|l| (0..l.length()).filter_map(|i| l.get(i)))));
+        let files = files.iter().flat_map(|l| (0..l.length()).filter_map(|i| l.get(i))).collect();
+        PICKED.set((files, join));
         ctx.request_repaint();
     });
     input.set_onchange(Some(chosen.unchecked_ref()));
     input.click();
 }
 
-/// Paths for the files that were dropped or chosen since the last call.
-pub fn arrived(ctx: &egui::Context) -> Vec<PathBuf> {
-    let mut files = PICKED.take();
+/// Paths for the files that were dropped or chosen since the last call, and whether to join them.
+pub fn arrived(ctx: &egui::Context) -> (Vec<PathBuf>, bool) {
+    let (mut files, join) = PICKED.take();
     ctx.input(|i| files.extend(i.raw.dropped_files.iter().filter_map(|f| f.web_file().cloned())));
-    files.into_iter().map(path_for).collect()
+    (files.into_iter().map(path_for).collect(), join)
 }
 
 /// The path of a file that is open already, or a new one. Files from different folders may share a name.

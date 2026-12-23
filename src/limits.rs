@@ -112,7 +112,7 @@ fn time_menus(doc: &mut Doc, ui: &mut Ui, theme: &Theme, turned: bool) {
                 time.zone = Some(zone);
             }
         }
-        if let Some(zone @ Zone::Fixed(1..)) = time.zone {
+        if let Some(zone @ Zone::Fixed(_)) = time.zone.filter(|z| *z != Zone::UTC) {
             let _ = ui.selectable_label(true, format!("UTC{}", String::from(zone)));
         }
     });
@@ -170,6 +170,7 @@ pub fn y_card(doc: &mut Doc, st: &mut PlotState, theme: &Theme, r: &Response, pl
             if let Some(text) = field(ui, theme, id("label"), &now, &units, |_| true) {
                 let text = text.trim();
                 doc.plots[plot].axes[k].label = (!text.is_empty()).then(|| text.into());
+                doc.revision += 1;
             }
         });
         let mut ignore = doc.plots[plot].axes[k].ignore_outliers;
@@ -178,11 +179,13 @@ pub fn y_card(doc: &mut Doc, st: &mut PlotState, theme: &Theme, r: &Response, pl
             st.jump_from(doc);
             let axis = &mut doc.plots[plot].axes[k];
             (axis.ignore_outliers, axis.manual) = (ignore, false);
+            doc.revision += 1;
         }
         if fixed != before && in_order(fixed) {
             st.jump_from(doc);
             let axis = &mut doc.plots[plot].axes[k];
             (axis.fixed, axis.manual) = (fixed, false);
+            doc.revision += 1;
         }
     });
 }

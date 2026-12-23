@@ -215,9 +215,6 @@ pub struct App {
     /// The configs that load from a server.
     sources: Vec<Config>,
     ask: Option<Ask>,
-    /// The files that a web page asked for are to be joined.
-    #[cfg(target_arch = "wasm32")]
-    joining: bool,
     watch: Watch,
     copying: Copying,
     /// The finished picture comes from the renderer.
@@ -256,8 +253,6 @@ impl App {
             offer: None,
             sources: Vec::new(),
             ask: None,
-            #[cfg(target_arch = "wasm32")]
-            joining: false,
             watch: Watch::new(&cc.egui_ctx),
             copying: Copying::No,
             picture: Arc::default(),
@@ -373,14 +368,20 @@ impl App {
 
     /// Asks the server for more once the view rests beyond what is there.
     fn load_more(&mut self, ctx: &egui::Context) {
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.next.is_none() && !t.failing) else { return };
-        let Body::Ready(doc) = &tab.body else { return };
-        let part = doc.feed.as_ref().zip(doc.moments(doc.view)).and_then(|(f, view)| f.missing(view, source::now()));
-        let Some(part) = part else { return };
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.next.is_none()) else { return };
+        let Body::Ready(doc) = &mut tab.body else { return };
         let (now, held) = ctx.input(|i| (i.time, i.pointer.any_down()));
-        if tab.rest.0 != doc.view || held {
+        let moved = tab.rest.0 != doc.view;
+        if moved || held {
             tab.rest = (doc.view, now);
         }
+        if moved && let Some(feed) = &mut doc.feed {
+            // Whoever moves on wants to see more, even after a failure or where nothing was so far.
+            feed.go_on();
+            tab.failing = false;
+        }
+        let part = doc.feed.as_ref().zip(doc.moments(doc.view)).and_then(|(f, view)| f.missing(view, source::now()));
+        let Some(part) = part.filter(|_| !tab.failing) else { return };
         if now - tab.rest.1 < 0.3 {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
@@ -388,7 +389,7 @@ impl App {
         let Some(mut feed) = doc.feed.clone() else { return };
         let how = Open::Again(Box::new(doc.arrangement()));
         let more = in_background(ctx, move || {
-            feed.load(part).map_err(|text| Failure { text, unreadable: true })?;
+            feed.load(part, source::now()).map_err(|text| Failure { text, unreadable: true })?;
             feed.read(&how)
         });
         tab.next = Some((doc.revision, more));
@@ -521,8 +522,7 @@ impl App {
 
     #[cfg(target_arch = "wasm32")]
     fn open_dialog(&mut self, ctx: &egui::Context, join: bool) {
-        self.joining = join;
-        crate::web::pick(ctx);
+        crate::web::pick(ctx, join);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -612,8 +612,13 @@ impl App {
                     tab.plots.land(doc);
                     tab.plots.focus = None;
                     new.resume(doc);
+                    let feeds = new.feed.as_ref().zip(doc.feed.as_ref());
+                    let told = feeds.and_then(|(new, old)| new.gave_up(old));
                     **doc = new;
                     tab.failing = false;
+                    if let Some(text) = told {
+                        self.toast = Some((text, ctx.input(|i| i.time) + 6.0));
+                    }
                 }
                 (Ok(new), _) => arrived.push((i, stamp, new)),
                 (Err(e), Body::Ready(_)) => {
@@ -936,8 +941,9 @@ impl App {
             // The format may be part of the config, so read the file again if it differs.
             if c.csv == doc.config.csv {
                 doc.apply(c);
-            } else if let Some(p) = c.path {
-                tab.body = Body::Loading(Instant::now(), tab.load(ui.ctx(), Open::Config(p), false));
+            } else {
+                let how = c.path.map_or(Open::Automatic, Open::Config);
+                tab.body = Body::Loading(Instant::now(), tab.load(ui.ctx(), how, false));
             }
             (tab.plots, tab.next) = (PlotState::default(), None);
         } else if reload {
@@ -957,6 +963,10 @@ impl App {
             Some(p) if doc.config.name == name.trim() => p.clone(),
             _ => config::config_dir().join(format!("{safe}.toml")),
         };
+        // Saving writes out all of a config, so one that builds upon others would lose them.
+        let builds = |c: &&Config| !c.included.is_empty() && c.path.as_ref() == Some(&target);
+        let shared = doc.configs.iter().chain([&doc.config]).any(|c| builds(&c));
+        let possible = !safe.is_empty() && !shared;
         let modal = dialog(ctx, "save").show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(RichText::new("Save view as config").font(layout::semibold(16.0)).color(theme.text));
@@ -970,21 +980,27 @@ impl App {
             } else if !edit.has_focus() && ctx.memory(|m| m.focused().is_none()) {
                 edit.request_focus();
             }
-            if target.exists() {
-                let file = title(&target);
+            let file = title(&target);
+            let warning = if shared {
+                format!("{file} includes other configs and stays as it is. Choose another name.")
+            } else if target.exists() {
+                format!("{file} exists and will be replaced, including its comments.")
+            } else if !doc.config.included.is_empty() {
+                format!("Will contain everything from {}, too.", listed(&doc.config.included))
+            } else {
+                String::new()
+            };
+            if !warning.is_empty() {
                 ui.add_space(4.0);
-                ui.colored_label(
-                    theme.warning(),
-                    format!("{file} exists and will be replaced, including its comments."),
-                );
+                ui.colored_label(theme.warning(), warning);
             }
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                save |= ui.add_enabled(!safe.is_empty(), primary(theme, "Save")).clicked();
+                save |= ui.add_enabled(possible, primary(theme, "Save")).clicked();
                 done = ui.add(Button::new("Cancel").min_size(vec2(72.0, 28.0))).clicked();
             });
         });
-        if save && !safe.is_empty() {
+        if save && possible {
             let mut c = doc.to_config(name.trim());
             let text = match c.save(&target) {
                 Ok(()) => {
@@ -1275,7 +1291,16 @@ fn logo(ctx: &egui::Context) -> egui::TextureHandle {
 /// The name to suggest for a config of the current view.
 fn config_name(doc: &Doc) -> String {
     let stem = || Path::new(&doc.file).file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    if doc.config == Config::default() { stem() } else { doc.config.name.clone() }
+    match &doc.config {
+        c if *c == Config::default() => stem(),
+        c if c.included.is_empty() => c.name.clone(),
+        c => format!("{} copy", c.name),
+    }
+}
+
+/// The files that a config includes, as one would say it.
+fn listed(included: &[String]) -> String {
+    included.iter().map(|i| i.trim_end_matches('?')).collect::<Vec<_>>().join(" and ")
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1384,6 +1409,7 @@ fn status(doc: &Doc, loading: bool, ui: &mut Ui, theme: &Theme) {
         });
     }
     parts.push(format!("loaded in {} ms", doc.load_time.as_millis()));
+    parts.extend(doc.remarks.iter().cloned());
     let faint = |t: String| egui::Label::new(RichText::new(t).size(12.0).color(theme.overlay));
     ui.add_space(8.0);
     let first = if loading { "Loading …".to_owned() } else { parts[0].clone() };
@@ -1415,11 +1441,9 @@ impl eframe::App for App {
         }
         self.poll(&ctx);
         #[cfg(target_arch = "wasm32")]
-        let files = crate::web::arrived(&ctx);
+        let (files, join) = crate::web::arrived(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         let files = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect::<Vec<_>>());
-        #[cfg(target_arch = "wasm32")]
-        let join = !files.is_empty() && std::mem::take(&mut self.joining);
         #[cfg(not(target_arch = "wasm32"))]
         let join = false;
         if join {

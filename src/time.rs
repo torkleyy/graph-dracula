@@ -472,12 +472,21 @@ pub struct Jump {
     pub by: i64,
 }
 
-/// What suits times that jump back.
-pub fn choose(ns: &[i64]) -> Backwards {
+/// Whether a device that lost its time may have just begun to count again.
+fn is_new_clock(ns: i64) -> bool {
+    [1970, 1980, 2000].iter().any(|y| (ns - days_from_civil(*y, 1, 1) * DAY).abs() < DAY)
+}
+
+/// What suits times that jump back. They have a date if they are `dated`.
+pub fn choose(ns: &[i64], dated: bool) -> Backwards {
     let starts: Vec<usize> = (1..ns.len()).filter(|i| ns[*i] < ns[i - 1]).collect();
     // Rows that arrive out of order do so often, while a clock is rarely set.
     if starts.len() * 200 > ns.len() {
         return Backwards::Sort;
+    }
+    // Such a log may be all from the first days of 2000, so its parts can look as if they were swapped.
+    if dated && starts.iter().any(|i| is_new_clock(ns[*i])) {
+        return Backwards::Continue;
     }
     let ends = starts.iter().copied().chain([ns.len()]);
     let mut parts: Vec<(i64, i64)> =
@@ -634,6 +643,7 @@ mod tests {
 
     #[test]
     fn a_clock_that_was_set_back() {
+        let choose = |ns: &[i64]| choose(ns, false);
         let sec = |v: &[i64]| v.iter().map(|s| s * SEC).collect::<Vec<_>>();
         // It runs an hour ahead, is corrected, and later catches up.
         let mut ns: Vec<i64> = (0..1000).map(|i| if i < 500 { 3600 + i } else { i } * SEC).collect();
@@ -650,6 +660,11 @@ mod tests {
         let lost: Vec<i64> = (0..1000).map(|i| if i < 300 { 800_000_000 + i } else { i } * SEC).collect();
         assert_eq!(choose(&lost), Backwards::Continue);
         assert_eq!(choose(&sec(&[5, 1, 3])), Backwards::Sort);
+        // It does so again, before the clock was ever set.
+        let day = days_from_civil(2000, 1, 1) * DAY;
+        let again: Vec<i64> = (0..1000).map(|i| day + if i < 100 { 3 * DAY + i * SEC } else { i * 60 * SEC }).collect();
+        assert_eq!(super::choose(&again, true), Backwards::Continue);
+        assert_eq!(super::choose(&again.iter().map(|t| t + 90 * DAY).collect::<Vec<_>>(), true), Backwards::Sort);
     }
 
     #[test]
