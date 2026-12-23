@@ -1,6 +1,6 @@
 # Graph Dracula
 
-A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Linux, and in the browser at
+A small, fast viewer for time series in CSV, Excel, Parquet and other files. Runs on macOS, Windows and Linux, and in the browser at
 [graph.torkleyy.com](https://graph.torkleyy.com).
 
 ![An e-bike ride with speed, power, motor temperature, error codes and status bits](docs/screenshot.png)
@@ -8,6 +8,7 @@ A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Li
 - **Opens CSV files as they are.** It detects the separator, decimal comma, thousands separators, encoding,
   header, units, preamble lines, column types and the time format. A time column becomes the x axis, or else
   one that rises in even steps; without either, you pick the x column.
+- **And other formats**: Excel, OpenDocument, Parquet, Arrow and JSON, also compressed. See [Formats](#formats).
 - **Fast.** 3 million rows (208 MB) load in about 0.2 s, and zooming takes about 2 ms of CPU time per
   frame on an Apple silicon laptop.
 - **Lines, steps, bits, states and events.** Status registers become one lane per bit, codes become
@@ -69,13 +70,32 @@ left drag zoom to a box as well; a flat or narrow one selects a range.
 **View** has the layouts and themes. Hidden channels and new formulas are under **+ more** below the names in
 Tracks, and under **Channels** in the top bar in Instrument.
 
+## Formats
+
+The content decides what a file is, not its name.
+
+| Format | Files |
+| --- | --- |
+| Text | CSV, TSV and others with any separator or aligned columns |
+| Spreadsheets | Excel (`.xlsx`, `.xlsm`, `.xls`), OpenDocument (`.ods`) |
+| Parquet | with Snappy, zstd, gzip, LZ4 or no compression |
+| Arrow | Feather, IPC files and streams |
+| JSON | a list of records, one record per line, or lists by name, also inside of a document |
+| Packed | any of these as `.gz` or `.zst`, or in a `.zip` |
+
+Each sheet of a workbook and each file in an archive opens as its own tab, except for those without numbers and for
+hidden sheets. In a sheet, the table may start below a title and notes. Nested fields become columns such as
+`motor.temp`. Lists and binary data in Parquet and Arrow files are left out, which a message says.
+
+Not supported are Brotli and LZO in Parquet files, binary Excel workbooks (`.xlsb`) and files with a password.
+
 ## Configs
 
 Arrange a view and choose **Config › Save view as config**, or write a TOML file. See
 [`samples/e-bike/graph-dracula.toml`](samples/e-bike/graph-dracula.toml) for a complete example.
 
 Configs are read from the config folder (**Config › Open config folder**) and from a `graph-dracula.toml`
-next to the CSV file. If several match, the most specific one is used. `--config FILE` forces one.
+next to the file. If several match, the most specific one is used. `--config FILE` forces one.
 
 ```toml
 name = "Battery bench"
@@ -85,10 +105,10 @@ x = "time"                          # optional, otherwise detected
 file = "bench_*.csv"
 columns = ["voltage", "current"]
 
-[csv]                               # optional, only if the detection is wrong
+[csv]                               # optional, only if the detection of a text file is wrong
 delimiter = ";"
 decimal = ","
-header = true
+header = true                       # also for spreadsheets
 
 [[plot]]                            # one per plot, from top to bottom
 height = 1.5                        # relative to the others
@@ -139,9 +159,10 @@ Empty cells stay empty. `min` and `max` ignore them as long as one of their chan
 
 ```sh
 cargo test
-cargo build --release                               # one file, about 4.5 MB
+cargo build --release                               # one file, about 5 MB
 cargo run --example generate                        # rewrites the synthetic files in samples/
 cargo run --example generate -- 3000000 big.csv     # a large file for speed tests
+uv run tests/files/generate.py                      # rewrites the test files in other formats
 ```
 
 The web version is built with [Trunk](https://trunkrs.dev), and every push to `main` publishes it:

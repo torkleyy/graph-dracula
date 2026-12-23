@@ -3,9 +3,9 @@
 use crate::{
     axis::XKind,
     config::{self, AxisConfig, ChannelConfig, Config, Match, Names, PlotConfig, Side, Style},
-    csv::{self, Data, Table},
+    csv::{Data, Table},
     expr::{self, Expr, Scope},
-    par,
+    formats, par,
     series::{self, Runs, Series},
     theme::Ink,
     time::{SEC, Stamp},
@@ -168,6 +168,10 @@ impl Default for Plot {
 
 pub struct Doc {
     pub path: PathBuf,
+    /// The name of the sheet, or of the file in an archive.
+    pub part: Option<String>,
+    /// The file has other tables than this one.
+    pub several: bool,
     pub file: String,
     pub table: Table,
     pub columns: Vec<String>,
@@ -574,38 +578,49 @@ fn explain(e: std::io::Error) -> Failure {
 }
 
 impl Doc {
+    /// Opens the tables of a file, or only the one with the name `part`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn open(path: &Path, how: &Open) -> Result<Self, Failure> {
+    pub fn open(path: &Path, part: Option<&str>, how: &Open) -> Result<Vec<Self>, Failure> {
         let start = Instant::now();
-        Self::read(path, std::fs::read(path).map_err(explain)?, how, start)
+        Self::read(path, part, std::fs::read(path).map_err(explain)?, how, start)
     }
 
     /// Reads the content of a file whose loading began at `start`.
-    pub fn read(path: &Path, bytes: Vec<u8>, how: &Open, start: Instant) -> Result<Self, Failure> {
-        let (configs, mut messages) = config::available(Some(path));
-        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let mut table = csv::load(&bytes, &Default::default())?;
-        let names = |t: &Table| t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-        let chosen = match how {
-            Open::Matching => config::choose(&configs, &file, &names(&table)).cloned(),
-            Open::Config(p) => Some(Config::load(p)?),
-            Open::Again(a) => Some(a.config.clone()),
-        };
-        let config = chosen.unwrap_or_default();
-        if !config.csv.is_empty() {
-            table = csv::load(&bytes, &config.csv)?;
+    pub fn read(
+        path: &Path,
+        part: Option<&str>,
+        bytes: Vec<u8>,
+        how: &Open,
+        start: Instant,
+    ) -> Result<Vec<Self>, Failure> {
+        let (configs, messages) = config::available(Some(path));
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let formats::Tables { list, several } = formats::tables(&file, &bytes, part)?;
+        let mut docs = Vec::new();
+        for (part, mut table) in list {
+            let names: Vec<_> = table.columns.iter().map(|c| c.name.clone()).collect();
+            let chosen = match how {
+                Open::Matching => config::choose(&configs, &part.file, &names).cloned(),
+                Open::Config(p) => Some(Config::load(p)?),
+                Open::Again(a) => Some(a.config.clone()),
+            };
+            let config = chosen.unwrap_or_default();
+            if !config.csv.is_empty() && part.has_format() {
+                table = part.load(&config.csv)?;
+            }
+            if table.rows == 0 {
+                return Err("The file has a header, but no rows.".to_owned().into());
+            }
+            let mut doc = Self::new(path.to_owned(), part.file, table, config, configs.clone());
+            (doc.part, doc.several) = (part.name, several);
+            if let Open::Again(a) = how {
+                doc.restore(a);
+            }
+            doc.messages.extend(messages.iter().cloned());
+            docs.push(doc);
         }
-        drop(bytes);
-        if table.rows == 0 {
-            return Err("The file has a header, but no rows.".to_owned().into());
-        }
-        let mut doc = Self::new(path.to_owned(), file, table, config, configs);
-        if let Open::Again(a) = how {
-            doc.restore(a);
-        }
-        doc.messages.append(&mut messages);
-        doc.load_time = start.elapsed();
-        Ok(doc)
+        docs.iter_mut().for_each(|d| d.load_time = start.elapsed());
+        Ok(docs)
     }
 
     fn new(path: PathBuf, file: String, table: Table, config: Config, configs: Vec<Config>) -> Self {
@@ -613,6 +628,8 @@ impl Doc {
             par::map(table.columns.len(), |i| Stats::new(plain_values(&table.columns[i].data).map_or(&[], |v| v)));
         let mut doc = Self {
             path,
+            part: None,
+            several: false,
             file,
             columns: table.columns.iter().map(|c| c.name.clone()).collect(),
             table,
@@ -635,7 +652,7 @@ impl Doc {
 
     /// Lays out the file as `config` says; an empty config means the automatic layout.
     pub fn apply(&mut self, config: Config) {
-        self.messages.clear();
+        self.messages.clone_from(&self.table.notes);
         for c in self.table.columns.iter().filter(|c| c.bad > 0) {
             self.messages.push(format!(
                 "{}: {} cells are not {}",
@@ -1472,6 +1489,7 @@ impl Doc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::csv;
 
     fn doc(src: &str, config: &str) -> Doc {
         let table = csv::load(src.as_bytes(), &Default::default()).unwrap();
@@ -1482,7 +1500,8 @@ mod tests {
     #[test]
     fn samples_open() {
         let open = |f: &str| {
-            Doc::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join(f), &Open::Matching).unwrap()
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join(f);
+            Doc::open(&path, None, &Open::Matching).unwrap().remove(0)
         };
         let ride = open("e-bike/ride_2025-06-14.csv");
         assert_eq!((ride.config.name.as_str(), ride.plots.len(), ride.table.rows), ("E-bike", 3, 3600));
@@ -1827,6 +1846,21 @@ mod tests {
         assert_eq!(find(&again, "Voltage").ink, find(&d, "Voltage").ink);
     }
 
+    #[test]
+    fn sheets_are_documents() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/several.xlsx");
+        let open = |part| Doc::open(&path, part, &Open::Matching);
+        let docs = open(None).unwrap();
+        let names: Vec<_> = docs.iter().map(|d| d.part.as_deref().unwrap()).collect();
+        assert_eq!(names, ["Ride", "Gears"], "no empty sheets and no notes");
+        assert!(docs.iter().all(|d| d.several && d.x.as_ref().unwrap().name == "time"));
+        assert_eq!((docs[0].channels.len(), docs[1].channels.len()), (4, 1));
+        // Only this one is read again.
+        let gears = open(Some("Gears")).unwrap();
+        assert_eq!((gears.len(), gears[0].part.as_deref()), (1, Some("Gears")));
+        assert!(open(Some("Gone")).err().unwrap().text.contains("“Gone”"));
+    }
+
     /// A file that is written again while it is open.
     struct Live(PathBuf);
 
@@ -1841,11 +1875,11 @@ mod tests {
         }
 
         fn open(&self) -> Doc {
-            Doc::open(&self.0, &Open::Matching).unwrap()
+            Doc::open(&self.0, None, &Open::Matching).unwrap().remove(0)
         }
 
         fn again(&self, d: &Doc) -> Doc {
-            let mut new = Doc::open(&self.0, &Open::Again(Box::new(d.arrangement()))).unwrap();
+            let mut new = Doc::open(&self.0, None, &Open::Again(Box::new(d.arrangement()))).unwrap().remove(0);
             new.resume(d);
             new
         }
@@ -1941,7 +1975,7 @@ mod tests {
     #[test]
     fn files_without_data_are_errors() {
         let f = Live::new("empty");
-        let fails = || Doc::open(&f.0, &Open::Matching).err().unwrap();
+        let fails = || Doc::open(&f.0, None, &Open::Matching).err().unwrap();
         assert!(fails().unreadable && fails().text.contains("does not exist"));
         f.write("time,a,b", 0..0, timed);
         assert!(!fails().unreadable && fails().text.contains("no rows"));

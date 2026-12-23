@@ -44,7 +44,8 @@ const KEYS: [(&str, &str); 8] = [
     ("⇥", "Next file, with Shift the previous one"),
 ];
 
-type Loaded = mpsc::Receiver<(Stamp, Result<Doc, Failure>)>;
+/// A file may have several tables, such as the sheets of a workbook.
+type Loaded = mpsc::Receiver<(Stamp, Result<Vec<Doc>, Failure>)>;
 
 enum Body {
     Loading(Instant, Loaded),
@@ -55,6 +56,10 @@ enum Body {
 struct Tab {
     id: u64,
     path: PathBuf,
+    /// The table in the file that this shows, once it is known.
+    part: Option<String>,
+    /// The file has others, too.
+    several: bool,
     body: Body,
     plots: PlotState,
     /// The config from the command line.
@@ -68,6 +73,21 @@ struct Tab {
 }
 
 impl Tab {
+    fn new(id: u64, path: PathBuf, config: Option<PathBuf>, body: Body) -> Self {
+        let plots = PlotState::default();
+        Self { id, path, part: None, several: false, body, plots, config, stamp: None, failing: false, next: None }
+    }
+
+    /// The name of its sheet, if the file has several.
+    fn sheet(&self) -> Option<&str> {
+        self.part.as_ref().filter(|_| self.several).and_then(|p| p.rsplit('/').next())
+    }
+
+    fn title(&self) -> String {
+        let file = title(&self.path);
+        self.sheet().map_or(file.clone(), |s| format!("{file} · {s}"))
+    }
+
     fn first_open(&self) -> Open {
         self.config.clone().map_or(Open::Matching, Open::Config)
     }
@@ -154,15 +174,37 @@ impl App {
         let path = std::path::absolute(&path).unwrap_or(path);
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
             self.active = i;
-            return;
+            // Sheets that were closed come back.
+            if !self.tabs[i].several {
+                return;
+            }
         }
         let how = config.clone().map_or(Open::Matching, Open::Config);
-        let body = Body::Loading(Instant::now(), load(ctx, &path, how));
-        let (id, plots) = (self.next_id, PlotState::default());
-        let tab = Tab { id, path, body, plots, config, stamp: None, failing: false, next: None };
+        let body = Body::Loading(Instant::now(), load(ctx, &path, None, how));
+        self.tabs.push(Tab::new(self.next_id, path, config, body));
         self.next_id += 1;
-        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+    }
+
+    /// Shows the tables of a file in place of the tab that waited for them. Returns how many tabs these are.
+    fn arrive(&mut self, i: usize, stamp: Stamp, mut docs: Vec<Doc>) -> usize {
+        let old = self.tabs.remove(i);
+        self.settings.remember(&old.path);
+        docs.retain(|d| !self.tabs.iter().any(|t| t.path == old.path && t.part == d.part));
+        let count = docs.len();
+        for (k, doc) in docs.into_iter().enumerate() {
+            let id = if k == 0 { old.id } else { self.next_id };
+            self.next_id += (k > 0) as u64;
+            let (part, several) = (doc.part.clone(), doc.several || old.several);
+            let tab = Tab::new(id, old.path.clone(), old.config.clone(), Body::Ready(Box::new(doc)));
+            self.tabs.insert(i + k, Tab { part, several, stamp, ..tab });
+        }
+        if self.active > i {
+            self.active = self.active + count - 1;
+        } else if self.active == i && count == 0 {
+            self.active = self.tabs.iter().position(|t| t.path == old.path).unwrap_or(0);
+        }
+        count
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -173,7 +215,7 @@ impl App {
     #[cfg(not(target_arch = "wasm32"))]
     fn open_dialog(&mut self, ctx: &egui::Context) {
         let files = rfd::FileDialog::new()
-            .add_filter("Tables", &["csv", "tsv", "txt", "dat", "log"])
+            .add_filter("Tables", &crate::formats::ENDINGS)
             .add_filter("All files", &["*"])
             .pick_files();
         for f in files.into_iter().flatten() {
@@ -184,20 +226,24 @@ impl App {
     fn close(&mut self, i: usize) {
         let _tab = self.tabs.remove(i);
         #[cfg(target_arch = "wasm32")]
-        crate::web::forget(&_tab.path);
+        if self.tabs.iter().all(|t| t.path != _tab.path) {
+            crate::web::forget(&_tab.path);
+        }
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        for tab in &mut self.tabs {
+        let mut next = 0;
+        while let Some(tab) = self.tabs.get_mut(next) {
+            next += 1;
             let Body::Loading(_, rx) = &tab.body else { continue };
             tab.body = match rx.try_recv() {
-                Ok((stamp, Ok(doc))) => {
-                    tab.stamp = stamp;
-                    self.settings.remember(&tab.path);
-                    Body::Ready(Box::new(doc))
+                Ok((stamp, Ok(docs))) => {
+                    next += self.arrive(next - 1, stamp, docs);
+                    next -= 1;
+                    continue;
                 }
                 Ok((stamp, Err(e))) => {
                     // What could not be read is worth another try even without a change.
@@ -216,7 +262,8 @@ impl App {
     /// Reads files again that were written since, and keeps the view.
     fn follow_changes(&mut self, ctx: &egui::Context) {
         let changed = self.watch.changed();
-        for tab in &mut self.tabs {
+        let mut arrived = Vec::new();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
             let how = tab.first_open();
             if matches!(tab.body, Body::Loading(..)) {
                 continue;
@@ -230,7 +277,7 @@ impl App {
             let Some((started, rx)) = &tab.next else {
                 if changed.contains(&tab.path) {
                     let how = if let Body::Ready(d) = &tab.body { Open::Again(Box::new(d.arrangement())) } else { how };
-                    tab.next = Some((revision, load(ctx, &tab.path, how)));
+                    tab.next = Some((revision, load(ctx, &tab.path, tab.part.clone(), how)));
                 }
                 continue;
             };
@@ -246,25 +293,26 @@ impl App {
                 tab.stamp = stamp;
             }
             match (new, &mut tab.body) {
-                (Ok(mut new), Body::Ready(doc)) => {
+                (Ok(new), Body::Ready(doc)) => {
+                    let Some(mut new) = new.into_iter().next() else { continue };
                     tab.plots.land(doc);
                     tab.plots.focus = None;
                     new.resume(doc);
                     **doc = new;
                     tab.failing = false;
                 }
-                (Ok(new), body) => {
-                    self.settings.remember(&tab.path);
-                    *body = Body::Ready(Box::new(new));
-                }
+                (Ok(new), _) => arrived.push((i, stamp, new)),
                 (Err(e), Body::Ready(_)) => {
                     if !std::mem::replace(&mut tab.failing, true) {
-                        let text = format!("Could not reload {}: {}", title(&tab.path), e.text);
+                        let text = format!("Could not reload {}: {}", tab.title(), e.text);
                         self.toast = Some((text, ctx.input(|i| i.time) + 4.0));
                     }
                 }
                 (Err(e), body) => *body = Body::Failed(e.text),
             }
+        }
+        for (i, stamp, docs) in arrived.into_iter().rev() {
+            self.arrive(i, stamp, docs);
         }
         let idle = |t: &&Tab| t.next.is_none() && !matches!(t.body, Body::Loading(..));
         self.watch.set(self.tabs.iter().filter(idle).map(|t| (t.path.clone(), t.stamp)).collect());
@@ -355,7 +403,7 @@ impl App {
             Body::Ready(d) => d.config.path.clone().map_or(Open::Matching, Open::Config),
             _ => tab.first_open(),
         };
-        tab.body = Body::Loading(Instant::now(), load(ctx, &tab.path, how));
+        tab.body = Body::Loading(Instant::now(), load(ctx, &tab.path, tab.part.clone(), how));
         (tab.plots, tab.next) = (PlotState::default(), None);
     }
 
@@ -388,7 +436,11 @@ impl App {
                         .show(ui, |ui| {
                             for (i, tab) in self.tabs.iter().enumerate() {
                                 let on = i == self.active;
-                                let name = RichText::new(title(&tab.path)).font(medium(13.0)).color(if on {
+                                // The name of the file is on the first of its sheets.
+                                let beside = i > 0 && self.tabs[i - 1].path == tab.path;
+                                let sheet = tab.sheet().filter(|_| beside).map(str::to_owned);
+                                let name = sheet.unwrap_or_else(|| tab.title());
+                                let name = RichText::new(name).font(medium(13.0)).color(if on {
                                     theme.text
                                 } else {
                                     theme.subtext
@@ -495,7 +547,7 @@ impl App {
             if c.csv == doc.config.csv {
                 doc.apply(c);
             } else if let Some(p) = c.path {
-                tab.body = Body::Loading(Instant::now(), load(ui.ctx(), &tab.path, Open::Config(p)));
+                tab.body = Body::Loading(Instant::now(), load(ui.ctx(), &tab.path, tab.part.clone(), Open::Config(p)));
             }
             (tab.plots, tab.next) = (PlotState::default(), None);
         } else if reload {
@@ -628,7 +680,7 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new("Graph Dracula").font(layout::semibold(28.0)).color(theme.text));
             ui.add_space(2.0);
-            ui.label("Drop CSV files here to plot them");
+            ui.label("Drop CSV, Excel, Parquet and other files here to plot them");
             if WEB {
                 ui.label("They stay on your computer");
             }
@@ -759,13 +811,13 @@ fn config_name(doc: &Doc) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load(ctx: &egui::Context, path: &Path, how: Open) -> Loaded {
+fn load(ctx: &egui::Context, path: &Path, part: Option<String>, how: Open) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let (ctx, path) = (ctx.clone(), path.to_owned());
     js_sys::futures::spawn_local(async move {
         let start = Instant::now();
         let doc = match crate::web::read(&path).await {
-            Ok(bytes) => Doc::read(&path, bytes, &how, start),
+            Ok(bytes) => Doc::read(&path, part.as_deref(), bytes, &how, start),
             Err(text) => Err(Failure { text, unreadable: true }),
         };
         let _ = tx.send((None, doc));
@@ -775,13 +827,13 @@ fn load(ctx: &egui::Context, path: &Path, how: Open) -> Loaded {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load(ctx: &egui::Context, path: &Path, how: Open) -> Loaded {
+fn load(ctx: &egui::Context, path: &Path, part: Option<String>, how: Open) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let (ctx, path) = (ctx.clone(), path.to_owned());
     std::thread::spawn(move || {
         // From before reading, so that a change in the meantime is noticed.
         let stamp = crate::watch::stamp(&path);
-        let _ = tx.send((stamp, Doc::open(&path, &how)));
+        let _ = tx.send((stamp, Doc::open(&path, part.as_deref(), &how)));
         ctx.request_repaint();
     });
     rx
@@ -811,25 +863,27 @@ fn reveal(dir: &Path) {
 
 /// What is known about the file, laid out from the right.
 fn status(doc: &Doc, ui: &mut Ui, theme: &Theme) {
-    let f = &doc.table.format;
-    let delimiter = match f.delimiter {
-        b'\t' => "tab".into(),
-        b' ' => "space".into(),
-        c => format!("“{}”", c as char),
-    };
     let mut parts = vec![
         format!("{} rows", crate::axis::grouped(doc.table.rows as f64, 0)),
         format!("{} columns", doc.columns.len()),
-        format!("{delimiter} separated"),
     ];
-    if f.decimal == b',' {
-        parts.push("decimal comma".into());
-    }
-    if !f.header {
-        parts.push("no header".into());
-    }
-    if f.encoding != "UTF-8" {
-        parts.push(f.encoding.into());
+    if let Some(f) = &doc.table.format {
+        parts.push(match f.delimiter {
+            b'\t' => "tab separated".into(),
+            b' ' => "space separated".into(),
+            c => format!("“{}” separated", c as char),
+        });
+        if f.decimal == b',' {
+            parts.push("decimal comma".into());
+        }
+        if !f.header {
+            parts.push("no header".into());
+        }
+        if f.encoding != "UTF-8" {
+            parts.push(f.encoding.into());
+        }
+    } else {
+        parts.push(doc.table.source.into());
     }
     if let Some(crate::axis::XKind::Time { offset, dated: true, .. }) =
         doc.x.as_ref().filter(|x| x.zoned).map(|x| x.kind)
@@ -928,7 +982,7 @@ impl eframe::App for App {
                 self.toast = Some((format!("The plot renderer failed: {e}"), f64::INFINITY));
             }
         }
-        let name = self.tabs.get(self.active).map_or("Graph Dracula".to_owned(), |t| title(&t.path));
+        let name = self.tabs.get(self.active).map_or("Graph Dracula".to_owned(), Tab::title);
         if self.window_title != name {
             #[cfg(target_arch = "wasm32")]
             crate::web::set_title(&name);

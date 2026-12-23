@@ -2,7 +2,7 @@
 name = "graph-dracula"
 version = "0.1.0"
 edition = "2024"
-description = "Fast viewer for time series in CSV files"
+description = "Fast viewer for time series in CSV, Excel, Parquet and other files"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/torkleyy/graph-dracula"
 publish = false
@@ -13,6 +13,9 @@ script = []
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "system_fonts", "clipboard", "wayland", "x11"] }
+# The image library needs it, too.
+flate2 = "1.1"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 # The clock of the standard library, or the one of the browser.
@@ -44,6 +47,11 @@ strip = true
 # The dependencies only draw the interface; this saves 1 MB and costs no measurable time.
 [profile.release.package."*"]
 opt-level = "s"
+# Except for these, which unpack files.
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.ruzstd]
+opt-level = 3
 
 # For the web version. Its tools have to see which features of WebAssembly are in use, and strip the rest themselves.
 [profile.web]
