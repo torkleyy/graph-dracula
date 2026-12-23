@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.png binary
 *.ttf binary
+tests/files/* -text
+tests/files/generate.py text

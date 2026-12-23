@@ -14,11 +14,9 @@ use std::{
 
 /// Text columns with more distinct values than this are not kept.
 const MAX_LABELS: usize = 1 << 16;
-/// The endings that are offered when choosing files.
-pub const ENDINGS: [&str; 5] = ["csv", "tsv", "txt", "dat", "log"];
 const DELIMITERS: [u8; 5] = *b",;\t| ";
 /// Up to here, f64 holds every whole number.
-const EXACT: f64 = (1u64 << 53) as f64;
+pub const EXACT: f64 = (1u64 << 53) as f64;
 
 /// Format settings that replace the detected ones.
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
@@ -49,6 +47,14 @@ impl Overrides {
             decimal: self.decimal.or(base.decimal),
             header: self.header.or(base.header),
             scale,
+        }
+    }
+
+    pub fn scale(&self, columns: &mut [Column]) {
+        for c in columns {
+            if let Some(factor) = self.factor(&c.name) {
+                c.scale(factor);
+            }
         }
     }
 
@@ -112,9 +118,23 @@ impl Column {
 }
 
 pub struct Table {
-    pub format: Format,
+    /// How the text is written; none for files that are not text.
+    pub format: Option<Format>,
+    /// What kind of file it is, unless it is plain text.
+    pub source: &'static str,
     pub columns: Vec<Column>,
     pub rows: usize,
+    /// What the user should know about the content.
+    pub notes: Vec<String>,
+}
+
+impl Table {
+    /// Whether there is something to plot, and not only notes.
+    pub fn is_useful(&self) -> bool {
+        let count = |f: fn(&Data) -> bool| self.columns.iter().filter(|c| f(&c.data)).count();
+        let (numbers, times) = (count(|d| matches!(d, Data::Number(_))), count(|d| matches!(d, Data::Time { .. })));
+        self.rows > 1 && (numbers > 0 || times > 0 && self.columns.len() > 1)
+    }
 }
 
 // ---------------------------------------------------------------- fields
@@ -224,7 +244,7 @@ fn text(field: &[u8]) -> String {
 }
 
 /// Windows-1252 differs from Latin-1 only in 0x80..0xa0; keep its common symbols.
-fn latin1(b: u8) -> char {
+pub fn latin1(b: u8) -> char {
     match b {
         0x80 => '€',
         0x85 => '…',
@@ -236,10 +256,10 @@ fn latin1(b: u8) -> char {
     }
 }
 
-fn is_null(f: &[u8]) -> bool {
+pub fn is_null(f: &[u8]) -> bool {
     f.is_empty()
         || matches!(f.len(), 1..=5)
-            && ["nan", "null", "n/a", "na", "none", "-", "--", "?", "nil", "#n/a"]
+            && ["nan", "null", "n/a", "na", "none", "-", "--", "?", ":", "nil", "#n/a"]
                 .iter()
                 .any(|w| f.eq_ignore_ascii_case(w.as_bytes()))
 }
@@ -427,9 +447,56 @@ fn split_unit(name: &str) -> (String, Option<String>) {
     (t.to_owned(), None)
 }
 
-fn names_time(name: &str) -> bool {
+/// The names of columns, each one different, and their units.
+pub fn headings(raw: Vec<String>) -> (Vec<String>, Vec<Option<String>>) {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let one = |(c, raw): (usize, String)| {
+        let (mut name, unit) = split_unit(&raw);
+        if name.is_empty() {
+            name = format!("Column {}", c + 1);
+        }
+        let n = seen.entry(name.clone()).or_insert(0);
+        *n += 1;
+        if *n > 1 {
+            name = format!("{name} ({n})");
+        }
+        (name, unit)
+    };
+    raw.into_iter().enumerate().map(one).unzip()
+}
+
+pub fn names_time(name: &str) -> bool {
     let name = name.to_lowercase();
     ["time", "date", "stamp", "zeit", "datum"].iter().any(|w| name.contains(w))
+}
+
+fn decimal_of<'a>(cells: impl Iterator<Item = &'a [u8]> + Clone) -> u8 {
+    // Counts what is a number only with this separator, or more likely with it: 1.234 may have thousands.
+    let count = |sep: u8, other: u8| {
+        let fits = |f: &&[u8]| number(f, sep).is_some() && (f.contains(&sep) || number(f, other).is_none());
+        cells.clone().filter(fits).count()
+    };
+    if count(b',', b'.') > count(b'.', b',') { b',' } else { b'.' }
+}
+
+/// What the filled cells of a column are, going by some of them.
+fn kind_of(name: &str, cells: &[&[u8]], decimal: u8) -> Kind {
+    let numeric = cells.iter().filter(|c| number(c, decimal).is_some()).count();
+    let packed = names_time(name) && !cells.is_empty() && cells.iter().all(|c| matches!(c.len(), 8 | 14));
+    if numeric * 50 >= cells.len() * 49 && !packed {
+        Kind::Number
+    } else if let Some((stamp, offset)) = time::detect(cells) {
+        Kind::Time(stamp, offset)
+    } else if numeric == cells.len() {
+        Kind::Number
+    } else {
+        Kind::Text
+    }
+}
+
+fn decimals_of(cells: &[&[u8]], decimal: u8) -> u8 {
+    let places = |c: &&[u8]| c.iter().position(|b| *b == decimal).map_or(0, |i| c.len() - i - 1);
+    cells.iter().map(places).max().unwrap_or(0).min(9) as u8
 }
 
 fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<Layout, String> {
@@ -457,12 +524,7 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
     }
 
     let decimal = overrides.decimal.map(|c| c as u8).unwrap_or_else(|| {
-        // Counts what is a number only with this separator, or more likely with it: 1.234 may have thousands.
-        let count = |sep: u8, other: u8| {
-            let cells = rows.iter().flat_map(|(_, f)| f);
-            cells.filter(|f| number(f, sep).is_some() && (f.contains(&sep) || number(f, other).is_none())).count()
-        };
-        if delimiter != b',' && count(b',', b'.') > count(b'.', b',') { b',' } else { b'.' }
+        if delimiter == b',' { b'.' } else { decimal_of(rows.iter().flat_map(|(_, f)| f).copied()) }
     });
 
     // The table starts at the first record of the usual width; lines above are a preamble.
@@ -499,18 +561,17 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
     }
     let has_header = overrides.header.unwrap_or(votes > 0 || (votes == 0 && typed_cells(head_row) == 0));
 
-    let mut names = Vec::with_capacity(width);
-    let mut units = vec![None; width];
+    let mut names = vec![String::new(); width];
     let mut body_at = first;
     if has_header {
-        for (c, unit) in units.iter_mut().enumerate() {
+        for (c, name) in names.iter_mut().enumerate() {
             let raw = head_row.get(c).map(|f| text(f)).unwrap_or_default();
-            let raw = if c == 0 { raw.trim_start_matches(['#', '%', ' ']) } else { raw.trim() };
-            let (name, found) = split_unit(raw);
-            *unit = found;
-            names.push(name);
+            *name = if c == 0 { raw.trim_start_matches(['#', '%', ' ']).to_owned() } else { raw };
         }
         body_at += 1;
+    }
+    let (names, mut units) = headings(names);
+    if has_header {
         // A second header row with units: text where the rows below hold numbers.
         if let Some((_, u)) = rows.get(body_at) {
             let typed = (0..width).filter(|c| typed_below[*c]).count();
@@ -524,19 +585,6 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
                 }
                 body_at += 1;
             }
-        }
-    } else {
-        names.resize(width, String::new());
-    }
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for (c, name) in names.iter_mut().enumerate() {
-        if name.is_empty() {
-            *name = format!("Column {}", c + 1);
-        }
-        let n = seen.entry(name.clone()).or_insert(0);
-        *n += 1;
-        if *n > 1 {
-            *name = format!("{name} ({n})");
         }
     }
     let data_start = start + rows.get(body_at).map_or(head.len(), |r| r.0);
@@ -564,24 +612,9 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
         }
     }
 
-    let mut kinds = Vec::new();
-    let mut decimals = Vec::new();
     let hex = samples.iter().map(|c| c.iter().any(|f| f.starts_with(b"0x") || f.starts_with(b"0X"))).collect();
-    for (cells, name) in samples.iter().zip(&names) {
-        let numeric = cells.iter().filter(|c| number(c, decimal).is_some()).count();
-        let packed = names_time(name) && !cells.is_empty() && cells.iter().all(|c| matches!(c.len(), 8 | 14));
-        kinds.push(if numeric * 50 >= cells.len() * 49 && !packed {
-            Kind::Number
-        } else if let Some((stamp, offset)) = time::detect(cells) {
-            Kind::Time(stamp, offset)
-        } else if numeric == cells.len() {
-            Kind::Number
-        } else {
-            Kind::Text
-        });
-        let places = |c: &&[u8]| c.iter().position(|b| *b == decimal).map_or(0, |i| c.len() - i - 1);
-        decimals.push(cells.iter().map(places).max().unwrap_or(0).min(9) as u8);
-    }
+    let kinds = samples.iter().zip(&names).map(|(cells, name)| kind_of(name, cells, decimal)).collect();
+    let decimals = samples.iter().map(|cells| decimals_of(cells, decimal)).collect();
     let format = Format { delimiter, decimal, header: has_header, encoding };
     Ok(Layout { format, names, units, kinds, decimals, hex, data_start })
 }
@@ -820,7 +853,7 @@ fn join(parts: Vec<Buffer<'_>>, kind: Kind) -> (Data, usize, usize) {
 }
 
 /// Gives on/off style words the values 1 and 0, whichever came first in the file.
-fn two_state(mut codes: Vec<f64>, mut labels: Vec<String>) -> Data {
+pub fn two_state(mut codes: Vec<f64>, mut labels: Vec<String>) -> Data {
     const OFF: [&str; 7] = ["false", "off", "no", "inactive", "closed", "low", "nein"];
     const ON: [&str; 7] = ["true", "on", "yes", "active", "open", "high", "ja"];
     let has = |set: &[&str], s: &String| set.iter().any(|w| s.eq_ignore_ascii_case(w));
@@ -831,7 +864,8 @@ fn two_state(mut codes: Vec<f64>, mut labels: Vec<String>) -> Data {
     Data::Text { codes: Arc::new(codes), labels: Arc::new(labels) }
 }
 
-fn decode(bytes: &[u8]) -> (Cow<'_, [u8]>, &'static str) {
+/// The text as UTF-8, or as a legacy encoding that has ASCII in common with it.
+pub fn decode(bytes: &[u8]) -> (Cow<'_, [u8]>, &'static str) {
     let utf16 = |swap: bool| {
         let units = bytes[2..].as_chunks().0.iter();
         let units = units.map(|c| if swap { u16::from_be_bytes(*c) } else { u16::from_le_bytes(*c) });
@@ -857,6 +891,34 @@ fn has_cr_lines(data: &[u8]) -> bool {
     head.iter().enumerate().filter(lone).count() > head.iter().filter(|c| **c == b'\n').count()
 }
 
+/// Whether too many cells do not fit the kind of their column.
+fn misread(data: &Data, bad: usize) -> bool {
+    let filled = match data {
+        Data::Number(v) => v.iter().filter(|v| !v.is_nan()).count(),
+        Data::Time { ns, .. } => ns.iter().filter(|v| **v != i64::MIN).count(),
+        _ => return false,
+    };
+    bad * 20 > filled
+}
+
+/// A column that its file has as text, which may still be numbers or times.
+pub fn text_column(name: String, unit: Option<String>, cells: &[&[u8]]) -> Column {
+    let filled = || cells.iter().map(|c| trim(c)).filter(|c| !is_null(c));
+    let samples: Vec<&[u8]> = filled().step_by((cells.len() / 1000).max(1)).collect();
+    let decimal = decimal_of(samples.iter().copied());
+    let parse = |kind| {
+        let mut b = Buffer::new(kind, decimal, cells.len());
+        cells.iter().for_each(|c| b.push(trim(c)));
+        join(vec![b], kind)
+    };
+    let (mut data, mut bad, _) = parse(kind_of(&name, &samples, decimal));
+    if misread(&data, bad) {
+        (data, bad, _) = parse(Kind::Text);
+    }
+    let hex = samples.iter().any(|f| f.starts_with(b"0x"));
+    Column { name, unit, data, decimals: decimals_of(&samples, decimal), bad, hex, exact: None }
+}
+
 pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
     let (mut data, encoding) = decode(bytes);
     if has_cr_lines(&data) {
@@ -870,15 +932,8 @@ pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
     let (mut columns, rows) = parse_columns(body, &l.format, &l.kinds);
 
     // Columns whose samples were misleading get a second pass as text.
-    let retry = |(data, bad): &(Data, usize)| {
-        let filled = match data {
-            Data::Number(v) => v.iter().filter(|v| !v.is_nan()).count(),
-            Data::Time { ns, .. } => ns.iter().filter(|v| **v != i64::MIN).count(),
-            _ => return Kind::Skip,
-        };
-        if *bad * 20 > filled { Kind::Text } else { Kind::Skip }
-    };
-    let again: Vec<Kind> = columns.iter().map(retry).collect();
+    let again: Vec<Kind> =
+        columns.iter().map(|(data, bad)| if misread(data, *bad) { Kind::Text } else { Kind::Skip }).collect();
     if again.contains(&Kind::Text) {
         let (fixed, _) = parse_columns(body, &l.format, &again);
         for ((c, f), k) in columns.iter_mut().zip(fixed).zip(&again) {
@@ -914,12 +969,8 @@ pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
             exact,
         })
         .collect();
-    for c in &mut columns {
-        if let Some(factor) = overrides.factor(&c.name) {
-            c.scale(factor);
-        }
-    }
-    Ok(Table { format: l.format, columns, rows })
+    overrides.scale(&mut columns);
+    Ok(Table { format: Some(l.format), source: "", columns, rows, notes: Vec::new() })
 }
 
 #[cfg(test)]
@@ -929,6 +980,10 @@ mod tests {
 
     fn load_str(s: &str) -> Table {
         load(s.as_bytes(), &Overrides::default()).unwrap()
+    }
+
+    fn format(t: &Table) -> &Format {
+        t.format.as_ref().unwrap()
     }
 
     fn numbers(t: &Table, c: usize) -> Vec<f64> {
@@ -990,7 +1045,7 @@ mod tests {
         assert_eq!(number(b"01.02.2025", b','), None, "a date");
 
         let t = load_str("t;P;n\n0;1.234,5;1.000.000\n1;12.345,5;2.000.000\n2;999,5;3.000.000\n");
-        assert_eq!((t.format.decimal, t.columns[1].decimals, t.columns[2].decimals), (b',', 1, 0));
+        assert_eq!((format(&t).decimal, t.columns[1].decimals, t.columns[2].decimals), (b',', 1, 0));
         assert_eq!(numbers(&t, 1), [1234.5, 12_345.5, 999.5]);
         assert_eq!(numbers(&t, 2), [1e6, 2e6, 3e6]);
         let t = load_str("t,P\n0,\"1,234.5\"\n1,\"2,345.5\"\n2,999.5\n");
@@ -1046,7 +1101,7 @@ mod tests {
     #[test]
     fn plain_csv() {
         let t = load_str("time,a,b [V]\n2025-01-01 00:00:00,1,1.5\n2025-01-01 00:00:01,,2.25\n");
-        assert_eq!((t.format.delimiter, t.format.header, t.rows), (b',', true, 2));
+        assert_eq!((format(&t).delimiter, format(&t).header, t.rows), (b',', true, 2));
         assert!(matches!(t.columns[0].data, Data::Time { stamp: Stamp::DateTime(_), .. }));
         assert!(numbers(&t, 1)[1].is_nan());
         assert_eq!(numbers(&t, 2), [1.5, 2.25]);
@@ -1057,7 +1112,7 @@ mod tests {
     #[test]
     fn german_excel() {
         let t = load_str("Datum;Zeit;Druck (bar)\r\n01.02.2025;10:00:00;1,5\r\n01.02.2025;10:00:05;2,5\r\n");
-        assert_eq!((t.format.delimiter, t.format.decimal), (b';', b','));
+        assert_eq!((format(&t).delimiter, format(&t).decimal), (b';', b','));
         assert!(matches!(t.columns[0].data, Data::Time { stamp: Stamp::Date(Order::Dmy), .. }));
         assert!(matches!(t.columns[1].data, Data::Time { stamp: Stamp::Clock, .. }));
         assert_eq!(numbers(&t, 2), [1.5, 2.5]);
@@ -1066,7 +1121,7 @@ mod tests {
     #[test]
     fn preamble_units_row_and_comments() {
         let t = load_str("Logger X100\nSerial: 42\n\nTime\tU\tI\ns\tV\tA\n0.0\t1\t2\n# pause\n0.1\t3\t4\n0.2\t5\t6\n");
-        assert_eq!((t.format.delimiter, t.rows), (b'\t', 3));
+        assert_eq!((format(&t).delimiter, t.rows), (b'\t', 3));
         assert_eq!(t.columns[1].name, "U");
         assert_eq!(t.columns[2].unit.as_deref(), Some("A"));
         assert_eq!(numbers(&t, 2), [2.0, 4.0, 6.0]);
@@ -1075,7 +1130,7 @@ mod tests {
     #[test]
     fn headerless_and_aligned() {
         let t = load_str("0 1.5  7\n1 2.5  8\n2 3.5  9\n");
-        assert_eq!((t.format.delimiter, t.format.header, t.rows), (b' ', false, 3));
+        assert_eq!((format(&t).delimiter, format(&t).header, t.rows), (b' ', false, 3));
         assert_eq!(numbers(&t, 2), [7.0, 8.0, 9.0]);
         assert_eq!(t.columns[0].name, "Column 1");
         let t = load_str("# t, x\n0, 1\n1, 2\n2, 3\n");
@@ -1096,7 +1151,7 @@ mod tests {
     #[test]
     fn legacy_encodings() {
         let t = load(b"t,T (\xb0C)\n0,1\n1,2\n", &Overrides::default()).unwrap();
-        assert_eq!((t.columns[1].unit.as_deref(), t.format.encoding), (Some("°C"), "Latin-1"));
+        assert_eq!((t.columns[1].unit.as_deref(), format(&t).encoding), (Some("°C"), "Latin-1"));
         let wide: Vec<u8> =
             [0xfeffu16].into_iter().chain("t;ü\n0;1\n1;2\n".encode_utf16()).flat_map(u16::to_le_bytes).collect();
         let t = load(&wide, &Overrides::default()).unwrap();
