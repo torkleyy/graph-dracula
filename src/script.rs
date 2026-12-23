@@ -40,7 +40,7 @@ impl Script {
         }
         if self.bench > 0 {
             self.bench -= 1;
-            let delta = vec2(0.0, if self.bench / 40 % 2 == 0 { 24.0 } else { -24.0 });
+            let delta = vec2(0.0, if (self.bench / 40).is_multiple_of(2) { 24.0 } else { -24.0 });
             let (unit, phase) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move);
             let source = egui::MouseWheelSource::Unknown;
             raw.events.push(Event::MouseWheel { unit, delta, phase, source, modifiers: self.modifiers });

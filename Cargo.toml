@@ -3,6 +3,8 @@ name = "graph-dracula"
 version = "0.1.0"
 edition = "2024"
 description = "Fast viewer for time series in CSV files"
+repository = "https://github.com/torkleyy/graph-dracula"
+publish = false
 
 [features]
 # Scripted input and screenshots for visual checks, see src/script.rs.
@@ -13,6 +15,10 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "sy
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
+
+[lints.clippy]
+# Rows and columns are parallel arrays, which read best by index.
+needless_range_loop = "allow"
 
 # Parsing and drawing are hot even while developing.
 [profile.dev]

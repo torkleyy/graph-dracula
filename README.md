@@ -15,6 +15,19 @@ A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Li
 - **Configs** for recurring files, chosen automatically by file name and columns.
 - **Catppuccin** themes: Latte, Frappé, Macchiato and Mocha, or following the system.
 
+## Install
+
+Download the archive for your system from the
+[releases](https://github.com/torkleyy/graph-dracula/releases), unpack it and run `graph-dracula`. The
+binaries are not signed: on macOS run `xattr -d com.apple.quarantine graph-dracula` once, on Windows choose
+**More info › Run anyway**.
+
+Or build it with a recent stable [Rust](https://rustup.rs):
+
+```sh
+cargo install --locked --git https://github.com/torkleyy/graph-dracula
+```
+
 ## Use
 
 ```sh

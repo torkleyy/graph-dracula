@@ -13,6 +13,19 @@ cargo check --target x86_64-pc-windows-gnu --target-dir target/win
 
 A Windows binary links with `cargo zigbuild --release --target x86_64-pc-windows-gnu`.
 
+CI runs the tests and clippy on stable Rust, on Linux, Windows and macOS.
+
+## Release
+
+Set `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, commit, then push the tag:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+[The release workflow](.github/workflows/release.yml) tests, builds and publishes. For a dry run that only
+builds the archives: `gh workflow run release.yml`.
+
 ## Screenshots
 
 The `script` feature replays input and saves screenshots. Its commands are listed at the top of
