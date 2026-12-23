@@ -150,4 +150,5 @@ Graph Dracula is free software under the [GNU General Public License](LICENSE), 
 any later version. It comes without any warranty.
 
 The interface uses a subset of [IBM Plex Sans](https://github.com/IBM/plex), renamed as its license asks. It is
-under the [SIL Open Font License](assets/Sans-LICENSE.txt).
+under the [SIL Open Font License](assets/Sans-LICENSE.txt). `THIRD-PARTY.txt` in the release archives has the
+licenses of the libraries.
