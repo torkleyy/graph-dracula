@@ -119,7 +119,10 @@ jobs:
           pattern: graph-dracula-*
           path: archives
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" archives/* --verify-tag --generate-notes
+      # Versions before 1.0 are pre-releases.
+      - run: >-
+          gh release create "$GITHUB_REF_NAME" archives/* --verify-tag --generate-notes
+          ${{ startsWith(github.ref_name, 'v0.') && '--prerelease' || '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

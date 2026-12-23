@@ -824,8 +824,18 @@ fn decode(bytes: &[u8]) -> (Cow<'_, [u8]>, &'static str) {
     }
 }
 
+/// Whether lines end with a lone `\r`, as in “CSV (Macintosh)” from Excel. Quoted cells may have a few `\n` then.
+fn has_cr_lines(data: &[u8]) -> bool {
+    let head = &data[..data.len().min(1 << 16)];
+    let lone = |(i, c): &(usize, &u8)| **c == b'\r' && data.get(i + 1) != Some(&b'\n');
+    head.iter().enumerate().filter(lone).count() > head.iter().filter(|c| **c == b'\n').count()
+}
+
 pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
-    let (data, encoding) = decode(bytes);
+    let (mut data, encoding) = decode(bytes);
+    if has_cr_lines(&data) {
+        data.to_mut().iter_mut().filter(|c| **c == b'\r').for_each(|c| *c = b'\n');
+    }
     if data[..data.len().min(4096)].contains(&0) {
         return Err("This is not a text file.".into());
     }
@@ -964,6 +974,16 @@ mod tests {
         // Closed ones may go over several lines, with blanks behind them.
         let t = load_str("t,v,note\n0,1,\"a\nb\" \r\n1,2,\"c\n\"\"d\"\"\"\n2,3,\"e\nf\"");
         assert_eq!((t.rows, labels(&t)), (3, ["a\nb", "c\n\"d\"", "e\nf"].map(str::to_owned).to_vec()));
+    }
+
+    #[test]
+    fn lines_may_end_with_cr() {
+        let text = "t,v,note\n0,1.5,ok\n1,2.5,\"two\nlines\"\n2,3.5,ok\n";
+        for (end, quoted) in [("\r", "\n"), ("\r", "\r"), ("\r\n", "\n"), ("\r\n", "\r"), ("\n", "\r")] {
+            let s = text.replace("two\nlines", "two\0lines").replace('\n', end).replace('\0', quoted);
+            let t = load_str(&s);
+            assert_eq!((t.rows, t.columns.len(), numbers(&t, 1)), (3, 3, vec![1.5, 2.5, 3.5]), "{s:?}");
+        }
     }
 
     #[test]

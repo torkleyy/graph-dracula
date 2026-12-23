@@ -19,8 +19,9 @@ pub struct Series {
 }
 
 fn fold(values: &[f64]) -> MinMax {
-    // f64::min/max ignore NaN.
-    values.iter().fold(EMPTY, |(lo, hi), &v| (lo.min(v), hi.max(v)))
+    // f64::min/max ignore NaN. An infinite value has no place on an axis and would hide the others.
+    let finite = |v: f64| if v.is_finite() { v } else { f64::NAN };
+    values.iter().map(|v| finite(*v)).fold(EMPTY, |(lo, hi), v| (lo.min(v), hi.max(v)))
 }
 
 fn join(blocks: &[MinMax]) -> MinMax {
@@ -47,7 +48,7 @@ impl Series {
         Self { sparse: valid > 1 && alone * 2 > valid, values, levels, range }
     }
 
-    /// Min and max of the non-empty values in `lo..hi`, or `(inf, -inf)`.
+    /// Min and max of the finite values in `lo..hi`, or `(inf, -inf)`.
     pub fn min_max(&self, lo: usize, hi: usize) -> MinMax {
         let hi = hi.min(self.values.len());
         if lo >= hi {
@@ -121,10 +122,17 @@ mod tests {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) as usize
         };
-        let values: Vec<f64> =
-            (0..20_011).map(|_| if next() % 9 == 0 { f64::NAN } else { (next() % 100_000) as f64 - 5e4 }).collect();
+        let values: Vec<f64> = (0..20_011)
+            .map(|_| match next() % 90 {
+                0..10 => f64::NAN,
+                10 => f64::INFINITY,
+                11 => f64::NEG_INFINITY,
+                _ => (next() % 100_000) as f64 - 5e4,
+            })
+            .collect();
         let s = Series::new(Arc::new(values.clone()));
         assert_eq!(s.range, fold(&values));
+        assert!(s.range.0 >= -5e4 && s.range.1 < 5e4);
         for _ in 0..5000 {
             let (a, b) = (next() % 20_050, next() % 20_050);
             let (lo, hi) = (a.min(b), a.max(b));

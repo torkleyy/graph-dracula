@@ -113,6 +113,12 @@ pub fn x_ticks(kind: XKind, lo: f64, hi: f64, max: f64) -> Vec<Tick> {
     }
 }
 
+/// The time `x` seconds after `base`. The ends of an axis may be further apart than i64 nanoseconds reach.
+fn after(base: i64, x: f64) -> i64 {
+    const LAST: i128 = (i64::MAX / DAY - 1) as i128 * DAY as i128;
+    (base as i128 + (x * SEC as f64).round() as i128).clamp(-LAST, LAST) as i64
+}
+
 fn time_ticks(lo: f64, hi: f64, base_ns: i64, offset: i32, dated: bool, max: f64) -> Vec<Tick> {
     const STEPS: [f64; 24] = [
         1.0,
@@ -164,9 +170,9 @@ fn time_ticks(lo: f64, hi: f64, base_ns: i64, offset: i32, dated: bool, max: f64
             break;
         }
         // Round so that 59.9999999 does not print as :59.
-        let ns = (v * SEC as f64).round() as i64;
-        let f = time::fields(day0 * DAY + ns);
-        let day = day0 + ns.div_euclid(DAY);
+        let ns = after(day0 * DAY, v);
+        let f = time::fields(ns);
+        let day = ns.div_euclid(DAY);
         let date = || format!("{} {} {}", f.day, time::month_name(f.month), f.year);
         let clock = || format!("{:02}:{:02}", f.hour, f.min);
         let (label, sub);
@@ -231,7 +237,7 @@ pub fn x_value(kind: XKind, x: f64, step: f64, file: u8) -> String {
             let decimals =
                 if step >= 1.0 || step <= 0.0 { 0 } else { (-step.log10().floor() + 1.0).clamp(3.0, 9.0) as u32 };
             let unit = SEC / 10i64.pow(decimals);
-            let ns = base_ns + offset as i64 * 60 * SEC + (x * SEC as f64).round() as i64;
+            let ns = after(base_ns + offset as i64 * 60 * SEC, x);
             let ns = (ns + unit / 2).div_euclid(unit) * unit;
             let f = time::fields(ns);
             // Elapsed times may exceed a day.
@@ -284,6 +290,18 @@ mod tests {
         assert_eq!(labels(&t)[..2], ["Mar", "Apr"]);
         assert_eq!(x_value(k, 0.25, 0.01, 0), "21:30:00.250");
         assert_eq!(x_value(k, 59.9999, 1.0, 0), "21:31:00");
+    }
+
+    #[test]
+    fn far_dates() {
+        let base_ns = time::days_from_civil(1680, 1, 1) * DAY;
+        let k = XKind::Time { base_ns, offset: 0, dated: true };
+        let x = (time::days_from_civil(2260, 12, 31) - time::days_from_civil(1680, 1, 1)) as f64 * 86_400.0;
+        assert_eq!(x_value(k, x + 3600.0, 1.0, 0), "01:00:00");
+        let t = x_ticks(k, x, x + 4.0 * 3600.0, 5.0);
+        assert_eq!((labels(&t)[1], t[0].sub.as_deref()), ("01:00", Some("31 Dec 2260")));
+        // Beyond what can be stored, there are still no wrong turns.
+        assert_eq!(x_ticks(k, x * 1.1, x * 1.1 + 60.0, 5.0).len(), x_ticks(k, x, x + 60.0, 5.0).len());
     }
 
     #[test]

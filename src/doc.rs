@@ -185,6 +185,7 @@ pub struct Doc {
 struct Stats {
     min: f64,
     max: f64,
+    /// Finite values.
     filled: usize,
     integer: bool,
     increasing: bool,
@@ -210,6 +211,10 @@ impl Stats {
         let mut seen = [0.0; 33];
         let mut last = f64::NAN;
         for &v in values.iter().filter(|v| !v.is_nan()) {
+            if v.is_infinite() {
+                (s.integer, s.counter) = (false, false);
+                continue;
+            }
             s.filled += 1;
             if v == last {
                 s.counter = false;
@@ -357,7 +362,10 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource) -> Result<XAxis, String>
                 return Err("Date and time columns expected".into());
             };
             x.name = format!("{} {}", t.columns[d].name, t.columns[c].name);
-            let add = |(a, b): (&i64, &i64)| if *a == i64::MIN || *b == i64::MIN { i64::MIN } else { a + b };
+            let add = |(a, b): (&i64, &i64)| {
+                let valid = *a != i64::MIN && *b != i64::MIN;
+                a.checked_add(*b).filter(|_| valid).unwrap_or(i64::MIN)
+            };
             (a.iter().zip(b.iter()).map(add).collect(), 0, true)
         }
         XSource::Column(i) => {
@@ -386,21 +394,20 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource) -> Result<XAxis, String>
                 }
                 Data::Number(v) => {
                     let Some(scale) = epoch_scale(&c.name, &stats[i]) else {
-                        x.sorted = v.windows(2).all(|w| w[0] <= w[1]);
-                        x.step = median_step(v);
                         x.decimals = c.decimals;
                         x.values = v.clone();
-                        if !x.sorted && stats[i].filled < v.len() {
-                            // Rows without x cannot be placed, and would hide an ordered axis.
-                            let keep: Vec<u32> = (0..v.len() as u32).filter(|i| !v[*i as usize].is_nan()).collect();
+                        if stats[i].filled < v.len() {
+                            // Rows without a finite x cannot be placed, and would hide an ordered axis.
+                            let keep: Vec<u32> = (0..v.len() as u32).filter(|i| v[*i as usize].is_finite()).collect();
                             let kept: Vec<f64> = keep.iter().map(|i| v[*i as usize]).collect();
-                            x.sorted = kept.windows(2).all(|w| w[0] <= w[1]);
                             (x.values, x.order) = (Arc::new(kept), Some(keep));
                         }
+                        x.sorted = x.values.windows(2).all(|w| w[0] <= w[1]);
+                        x.step = median_step(&x.values);
                         return Ok(x);
                     };
                     x.unit.clear();
-                    let to_ns = |v: &f64| if v.is_nan() { i64::MIN } else { (v * scale).round() as i64 };
+                    let to_ns = |v: &f64| if !v.is_finite() { i64::MIN } else { (v * scale).round() as i64 };
                     (v.iter().map(to_ns).collect(), 0, true)
                 }
                 _ => return Err(format!("“{}” cannot be an x axis", c.name)),
@@ -421,7 +428,8 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource) -> Result<XAxis, String>
         x.note = Some(x.note.map_or(note.clone(), |n| format!("{n}; {note}")));
     }
     let base_ns = if dated { keep.first().map_or(0, |i| at(i).div_euclid(SEC) * SEC) } else { 0 };
-    let values: Vec<f64> = keep.iter().map(|i| (at(i) - base_ns) as f64 / SEC as f64).collect();
+    // No time is before the base, and the distance may be too large for i64.
+    let values: Vec<f64> = keep.iter().map(|i| at(i).abs_diff(base_ns) as f64 / SEC as f64).collect();
     x.kind = XKind::Time { base_ns, offset, dated };
     x.step = median_step(&values);
     x.values = Arc::new(values);
@@ -651,7 +659,7 @@ impl Doc {
             return;
         }
         let shift = match (x.kind, before.kind) {
-            (XKind::Time { base_ns: new, .. }, XKind::Time { base_ns: old, .. }) => (old - new) as f64 / SEC as f64,
+            (XKind::Time { base_ns: new, .. }, XKind::Time { base_ns: old, .. }) => (old / SEC - new / SEC) as f64,
             _ => 0.0,
         };
         let (full, was) = (self.full_view(), old.full_view());
@@ -1393,6 +1401,45 @@ mod tests {
         assert!(d.x.is_none());
         d.set_x(XSource::Column(0));
         assert!(!x(&d).sorted);
+        d.set_x(XSource::Row);
+        assert_eq!(d.view, (0.0, 2.0));
+    }
+
+    #[test]
+    fn dates_may_be_centuries_apart() {
+        let d = doc("when,v\n1680-01-01 00:00:00,1\n1980-01-01 00:00:00,2\n2260-12-31 00:00:00,3\n", "");
+        let days = |y, m, d| crate::time::days_from_civil(y, m, d) as f64 * 86_400.0;
+        let first = days(1680, 1, 1);
+        assert_eq!(x(&d).values[..], [0.0, days(1980, 1, 1) - first, days(2260, 12, 31) - first]);
+        // A sum that cannot be stored is not a valid time.
+        let d = doc("Datum;Zeit;v\n2260-12-30;00:00:01;1\n2260-12-31;99999:00:00;2\n", "");
+        assert_eq!(x(&d).values.len(), 1);
+        // Neither is one without a date or a time.
+        let d = doc("Datum;Zeit;v\n1.2.2025;10:00:00;1\n;10:00:01;2\n1.2.2025;;3\n1.2.2025;10:00:03;4\n", "");
+        assert_eq!((x(&d).source, &x(&d).values[..]), (XSource::DateClock(0, 1), &[0.0, 3.0][..]));
+        // The base may move as far when the file is read again.
+        let mut old = doc("time,v\n2260-12-31 00:00:00,1\n2260-12-31 00:00:10,1\n", "");
+        let mut new = doc("time,v\n1680-01-01 00:00:00,1\n2260-12-31 00:00:00,1\n2260-12-31 00:00:10,1\n", "");
+        old.view = (2.0, 5.0);
+        new.resume(&old);
+        let shift = days(2260, 12, 31) - first;
+        assert_eq!(new.view, (2.0 + shift, 5.0 + shift));
+    }
+
+    #[test]
+    fn infinite_values_do_not_hide_the_others() {
+        let mut d = doc("t,v\n0,1\n1,2\n2,1e999\n3,4\n", "");
+        let y = d.fitted(0, Side::Left, None);
+        assert!(y.0 < 1.0 && y.1 > 4.0 && y.1 < 5.0, "{y:?}");
+        assert_eq!(find(&d, "v").at(2), f64::INFINITY);
+        let i = d.add_computed();
+        d.channels[i].source = Source::Formula("1 / (v - 1)".into());
+        d.invalidate(i);
+        assert!(d.channels[i].shown().unwrap().series.range == (0.0, 1.0));
+        // As x, they have no place.
+        let mut d = doc("a,v\n0,5\n1,9\n1e999,7\n", "x = \"a\"");
+        assert!(x(&d).sorted && x(&d).values[..] == [0.0, 1.0] && d.view == (0.0, 1.0));
+        assert_eq!(find(&d, "v").shown().unwrap().series.values.len(), 2);
         d.set_x(XSource::Row);
         assert_eq!(d.view, (0.0, 2.0));
     }

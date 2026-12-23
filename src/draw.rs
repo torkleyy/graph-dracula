@@ -160,7 +160,7 @@ fn clip(a: (f64, f64), b: (f64, f64), size: (f64, f64)) -> Option<((f64, f64), (
 }
 
 /// Appends the line of a channel. With many rows per pixel only the first, lowest,
-/// highest and last value of each pixel column are kept, which looks the same.
+/// highest and last value of each pixel column are kept, which looks the same. Infinite values leave a gap.
 pub fn line(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f64, step: bool) {
     let scale = height / (y.1 - y.0);
     let py = |v: f64| (y.1 - v) * scale;
@@ -168,7 +168,7 @@ pub fn line(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f
     let v = &s.values[..];
     if !m.sorted {
         for i in 0..v.len().min(m.x.len()) {
-            if v[i].is_nan() || m.x[i].is_nan() {
+            if !v[i].is_finite() || m.x[i].is_nan() {
                 pen.lift();
                 continue;
             }
@@ -180,18 +180,18 @@ pub fn line(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f
     } else if m.bins.is_empty() {
         // Sparse channels start from the value before the view.
         let mut first = m.first;
-        while s.sparse && first > 0 && v[first].is_nan() {
+        while s.sparse && first > 0 && !v[first].is_finite() {
             first -= 1;
         }
         for i in first..m.last {
-            if !v[i].is_nan() {
+            if v[i].is_finite() {
                 pen.to(m.px(m.x[i]), py(v[i]));
             } else if !s.sparse {
                 pen.lift();
             }
         }
         if s.sparse
-            && let Some(i) = (m.last..v.len()).find(|i| !v[*i].is_nan())
+            && let Some(i) = (m.last..v.len()).find(|i| v[*i].is_finite())
         {
             pen.to(m.px(m.x[i]), py(v[i]));
         }
@@ -208,8 +208,8 @@ pub fn line(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f
                 }
                 continue;
             }
-            let first = (a..b).find(|i| !v[*i].is_nan()).unwrap_or(a);
-            let last = (a..b).rev().find(|i| !v[*i].is_nan()).unwrap_or(a);
+            let first = (a..b).find(|i| v[*i].is_finite()).unwrap_or(a);
+            let last = (a..b).rev().find(|i| v[*i].is_finite()).unwrap_or(a);
             pen.to(m.px(m.x[first]), py(v[first]));
             if lo < v[first].min(v[last]) || hi > v[first].max(v[last]) {
                 let mid = (c as f64 + 0.5).max(m.px(m.x[first]));
@@ -269,7 +269,7 @@ pub fn dots(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f
     let scale = height / (y.1 - y.0);
     for i in m.first..m.last {
         let p = (m.px(m.x[i]), (y.1 - s.values[i]) * scale);
-        if clip(p, p, (m.width, height)).is_some() && !p.1.is_nan() {
+        if p.1.is_finite() && clip(p, p, (m.width, height)).is_some() {
             let p = [p.0 as f32, p.1 as f32, 1.0];
             out.extend([BREAK, p, p]);
         }

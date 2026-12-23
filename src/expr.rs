@@ -427,6 +427,8 @@ fn call(f: Func, args: &[Node], s: &mut impl Scope) -> Result<Value, String> {
             let Value::Scalar(width) = width else { return Err("mean() needs a constant width".into()) };
             // A centred window. Neumaier summation keeps the running sum from drifting.
             let (mut lo, mut hi, mut n) = (0, 0, 0usize);
+            // Infinite values in the window. In the sum, they would spoil all that follows.
+            let mut infinite = 0usize;
             let (mut sum, mut carry) = (0.0f64, 0.0f64);
             let mut add = |v: f64| {
                 let t = sum + v;
@@ -438,20 +440,22 @@ fn call(f: Func, args: &[Node], s: &mut impl Scope) -> Result<Value, String> {
             let mut total = 0.0;
             for i in 0..rows {
                 while hi < rows && x[hi] <= x[i] + width / 2.0 {
-                    if !v[hi].is_nan() {
+                    if v[hi].is_finite() {
                         total = add(v[hi]);
                         n += 1;
                     }
+                    infinite += v[hi].is_infinite() as usize;
                     hi += 1;
                 }
                 while lo < hi && x[lo] < x[i] - width / 2.0 {
-                    if !v[lo].is_nan() {
+                    if v[lo].is_finite() {
                         total = add(-v[lo]);
                         n -= 1;
                     }
+                    infinite -= v[lo].is_infinite() as usize;
                     lo += 1;
                 }
-                out.push(if n == 0 || v[i].is_nan() { f64::NAN } else { total / n as f64 });
+                out.push(if n == 0 || infinite > 0 || v[i].is_nan() { f64::NAN } else { total / n as f64 });
             }
             Value::Owned(out)
         }
@@ -516,6 +520,9 @@ mod tests {
         assert_eq!(run("integral(2)").unwrap(), [0.0, 2.0, 4.0, 8.0]);
         assert_eq!(run("mean(a, 2)").unwrap(), [1.5, 2.0, 2.5, 5.0]);
         assert_eq!(run("t").unwrap(), [0.0, 1.0, 2.0, 4.0]);
+        // Only where the window has the infinite value.
+        let v = run("mean(1 / (a - 1), 2)").unwrap();
+        assert!(v[..2].iter().all(|v| v.is_nan()) && v[2..] == [0.75, 0.25], "{v:?}");
     }
 
     #[test]
