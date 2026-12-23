@@ -42,8 +42,8 @@ pub struct XAxis {
     pub values: Arc<Vec<f64>>,
     /// Row numbers in x order, if that differs from the file order.
     order: Option<Vec<u32>>,
-    /// Values never decrease. Otherwise the lines are drawn as free curves.
-    pub sorted: bool,
+    /// The values once more if they decrease somewhere. The lines are drawn as free curves then.
+    pub curve: Option<Arc<Series>>,
     /// Typical distance between samples.
     pub step: f64,
     /// Decimals of the numbers in the file.
@@ -55,6 +55,13 @@ pub struct XAxis {
     pub turned: bool,
     /// Where the clock was set back, in seconds, if time goes on there.
     pub jumps: Vec<(f64, f64)>,
+}
+
+impl XAxis {
+    /// Whether the values never decrease.
+    pub fn sorted(&self) -> bool {
+        self.curve.is_none()
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -510,7 +517,7 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Re
         kind: XKind::Number,
         values: Arc::default(),
         order: None,
-        sorted: true,
+        curve: None,
         step: 1.0,
         decimals: 0,
         note: None,
@@ -540,7 +547,7 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Re
             let kept: Vec<f64> = keep.iter().map(|i| v[*i as usize]).collect();
             (x.values, x.order) = (Arc::new(kept), Some(keep));
         }
-        x.sorted = x.values.windows(2).all(|w| w[0] <= w[1]);
+        x.curve = (!x.values.is_sorted()).then(|| Arc::new(Series::new(x.values.clone())));
         x.step = median_step(&x.values);
         return Ok(x);
     };
@@ -1055,7 +1062,7 @@ impl Doc {
         // Cached drawings of the old data must not be used for this one.
         self.revision = old.revision + 1;
         let (Some(x), Some(before)) = (&self.x, &old.x) else { return };
-        if x.sorted != before.sorted || self.x_names() != old.x_names() {
+        if x.sorted() != before.sorted() || self.x_names() != old.x_names() {
             return;
         }
         let shift = match (x.kind, before.kind) {
@@ -1066,7 +1073,7 @@ impl Doc {
         if old.view != was {
             // A server is asked for what is in view, which then should not run away.
             let follow =
-                if x.sorted && old.view.1 >= was.1 && self.feed.is_none() { full.1 - (was.1 + shift) } else { 0.0 };
+                if x.sorted() && old.view.1 >= was.1 && self.feed.is_none() { full.1 - (was.1 + shift) } else { 0.0 };
             self.view = (old.view.0 + shift + follow, old.view.1 + shift + follow);
         }
         if self.plots.len() == old.plots.len() {
@@ -1714,13 +1721,10 @@ impl Doc {
 
     pub fn full_view(&self) -> Range {
         let Some(x) = &self.x else { return (0.0, 1.0) };
-        let (lo, hi) = if x.sorted {
-            (x.values.first().copied().unwrap_or(0.0), x.values.last().copied().unwrap_or(1.0))
-        } else {
-            Series::new(x.values.clone()).range
-        };
+        let ends = || (x.values.first().copied().unwrap_or(0.0), x.values.last().copied().unwrap_or(1.0));
+        let (lo, hi) = x.curve.as_ref().map_or_else(ends, |c| c.range);
         match hi - lo {
-            d if d > 0.0 && x.sorted => (lo, hi),
+            d if d > 0.0 && x.sorted() => (lo, hi),
             d if d > 0.0 => (lo - d * 0.04, hi + d * 0.04),
             _ if lo.is_finite() => (lo - 0.5, lo + 0.5),
             _ => (0.0, 1.0),
@@ -2022,7 +2026,7 @@ mod tests {
         let mut d = doc("speed,torque\n5,1\n3,2\n4,9\n", "");
         assert!(d.x.is_none());
         d.set_x(XSource::Column(0));
-        assert!(!x(&d).sorted);
+        assert!(!x(&d).sorted());
         d.set_x(XSource::Row);
         assert_eq!(d.view, (0.0, 2.0));
     }
@@ -2083,7 +2087,7 @@ mod tests {
         assert!(d.channels[i].shown().unwrap().series.range == (0.0, 1.0));
         // As x, they have no place.
         let mut d = doc("a,v\n0,5\n1,9\n1e999,7\n", "x = \"a\"");
-        assert!(x(&d).sorted && x(&d).values[..] == [0.0, 1.0] && d.view == (0.0, 1.0));
+        assert!(x(&d).sorted() && x(&d).values[..] == [0.0, 1.0] && d.view == (0.0, 1.0));
         assert_eq!(find(&d, "v").shown().unwrap().series.values.len(), 2);
         d.set_x(XSource::Row);
         assert_eq!(d.view, (0.0, 2.0));

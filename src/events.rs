@@ -38,7 +38,7 @@ pub struct State {
 
 /// Whether there is something to list.
 pub fn possible(doc: &Doc) -> bool {
-    let Some(x) = doc.x.as_ref().filter(|x| x.sorted) else { return false };
+    let Some(x) = doc.x.as_ref().filter(|x| x.sorted()) else { return false };
     !x.jumps.is_empty() || doc.channels.iter().any(|c| !c.style.on_axis() && c.shown().is_some() && !doc.is_hidden(c))
 }
 
