@@ -467,6 +467,9 @@ fn short_names(names: &[String]) -> Vec<String> {
 
 // ---------------------------------------------------------------- groups for the automatic layout
 
+/// The part of its axis that a channel should at least fill. One that moves less hardly changes.
+const ENOUGH: f64 = 1.0 / 50.0;
+
 /// Channels that share a y axis.
 struct Group {
     /// Only groups of the same kind can be merged.
@@ -936,9 +939,8 @@ impl Doc {
     /// Where there is no room for all, those that hardly change are hidden first.
     fn auto_layout(&mut self, shorts: &[String]) {
         const SLOTS: usize = 6;
-        // The part of its axis that every channel should fill, and what is enough if there are too many axes.
+        // The part of its axis that every channel should fill.
         const READABLE: f64 = 1.0 / 8.0;
-        const ENOUGH: f64 = 1.0 / 50.0;
         let mut groups = Vec::new();
         let mut lanes = Vec::new();
         for i in 0..self.columns.len() {
@@ -1017,6 +1019,19 @@ impl Doc {
             }
         }
         self.plots = vec![Plot::default(); plots];
+    }
+
+    /// How little a channel changes, from 0 to 2: one point if it is flat next to the others on its axis, and
+    /// one if none of them moves much for the size of its values.
+    pub fn steadiness(&self, i: usize) -> u8 {
+        let c = &self.channels[i];
+        let Some(own) = c.shown() else { return 0 };
+        let others = self.channels.iter().filter(|o| o.plot == c.plot && o.side == c.side && o.style.on_axis());
+        let ranges: Vec<Range> = others.filter_map(Channel::shown).map(|s| s.series.range).collect();
+        let span = |r: &Range| r.1 - r.0;
+        let widest = ranges.iter().map(span).fold(0.0, f64::max);
+        let small = |r: &Range| span(r) <= (r.1.max(0.0) - r.0.min(0.0)) * ENOUGH;
+        (span(&own.series.range) <= widest * ENOUGH) as u8 + ranges.iter().all(small) as u8
     }
 
     fn computed(&self, source: Source) -> Channel {
@@ -1716,6 +1731,25 @@ mod tests {
         let units = [("u1 [V]", 229.0, 231.0), ("u2 [V]", 229.0, 231.0), ("i [A]", 0.0, 9.0), ("p [W]", 0.0, 9.0)];
         let more = [("n [rpm]", 0.0, 9.0), ("m [Nm]", 0.0, 9.0), ("t [K]", 0.0, 9.0), ("q [l]", 0.0, 9.0)];
         assert_eq!(hidden(&[&units[..], &more[..]].concat()), "u1 u2");
+    }
+
+    #[test]
+    fn steady_channels_are_found_on_each_axis() {
+        let config = "[[channel]]\ncolumn = \"*\"\n[[channel]]\nformula = \"v * 0 + 5\"\nname = \"five\"\n\
+                      [[channel]]\nformula = \"missing\"\nname = \"broken\"\n\
+                      [[channel]]\nformula = \"mains * 1\"\nname = \"other\"\naxis = \"right\"";
+        let rows: String = (0..50).map(|i| format!("{i},{},{},3,\n", i % 10, 230.0 + (i % 3) as f64 / 10.0)).collect();
+        let mut d = doc(&format!("time,v,mains,const,empty\n{rows}"), config);
+        let steady = |d: &Doc, names: [&str; 6]| {
+            names.map(|name| d.steadiness(d.channels.iter().position(|c| c.name == name).unwrap()))
+        };
+        let names = ["v", "mains", "const", "five", "other", "broken"];
+        // An error must stay in sight.
+        assert_eq!(steady(&d, names), [0, 0, 1, 1, 1, 0]);
+        // Without the lively channel, the mains still change more than a constant.
+        let v = d.channels.iter().position(|c| c.name == "v").unwrap();
+        d.channels[v].visible = false;
+        assert_eq!(steady(&d, names), [0, 1, 2, 2, 1, 0]);
     }
 
     #[test]

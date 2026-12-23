@@ -244,7 +244,26 @@ pub fn foot(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, r: Re
 /// Height above the plots if the values stand next to the names, for want of room.
 pub const COMPACT: f32 = 32.0;
 
+/// Space between two readouts, and what has to stay free for the number of those that are missing.
+const SPACE: f32 = 28.0;
+const SPARE: f32 = 40.0;
+
+/// Which readouts have room, given their widths and the steadiness of their channels. The steadiest go first.
+fn fitting(items: &[(f32, u8)], mut room: f32) -> Vec<bool> {
+    let mut fits = vec![false; items.len()];
+    for level in 0..=2 {
+        for (i, (width, _)) in items.iter().enumerate().filter(|(_, item)| item.1 == level) {
+            if room >= width + SPARE {
+                room -= width + SPACE;
+                fits[i] = true;
+            }
+        }
+    }
+    fits
+}
+
 /// Large values above the plot. `rest` is the row to show while the pointer is elsewhere.
+/// Where there is no room for all, those of channels that hardly change are left out first.
 pub fn readouts(
     doc: &mut Doc,
     st: &mut PlotState,
@@ -286,22 +305,20 @@ pub fn readouts(
                 items.push((side, i, width, name, value, unit));
             }
         }
-        if items.iter().map(|i| i.2 + 28.0).sum::<f32>() < ends.1 - ends.0 {
+        if items.iter().map(|i| i.2 + SPACE).sum::<f32>() < ends.1 - ends.0 {
             break;
         }
     }
+    let widths: Vec<_> = items.iter().map(|item| (item.2, doc.steadiness(item.1))).collect();
+    let fits = fitting(&widths, ends.1 - ends.0);
+    let missing = fits.iter().filter(|fits| !**fits).count();
     let (mut left, mut right) = ends;
     let top = r.header.top() + 9.0;
-    let mut missing = 0;
-    for (side, i, width, name, value, unit) in items {
-        if right - left < width + 40.0 {
-            missing += 1;
-            continue;
-        }
+    for ((side, i, width, name, value, unit), _) in items.into_iter().zip(fits).filter(|(_, fits)| *fits) {
         let x = if side == Side::Right { right - width } else { left };
         match side {
-            Side::Right => right -= width + 28.0,
-            Side::Left => left += width + 28.0,
+            Side::Right => right -= width + SPACE,
+            Side::Left => left += width + SPACE,
         }
         let at = pos2(x + 4.0, top + name.size().y / 2.0);
         let rect = Rect::from_min_size(pos2(x, top), vec2(width, r.header.height() - 14.0));
@@ -727,5 +744,25 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
         doc.invalidate(i);
     } else if redraw {
         doc.revision += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readouts_of_steady_channels_are_left_out_first() {
+        let fits = |steady: [u8; 5], room: f32| fitting(&steady.map(|s| (100.0, s)), room);
+        let quiet = [2, 0, 1, 0, 0];
+        assert_eq!(fits(quiet, 1000.0), [true; 5]);
+        assert_eq!(fits(quiet, 550.0), [false, true, true, true, true]);
+        assert_eq!(fits(quiet, 400.0), [false, true, false, true, true]);
+        assert_eq!(fits(quiet, 300.0), [false, true, false, true, false]);
+        // Otherwise the position counts.
+        assert_eq!(fits([0; 5], 300.0), [true, true, false, false, false]);
+        assert_eq!(fits([2; 5], 300.0), [true, true, false, false, false]);
+        // One that is too wide does not keep the next one out.
+        assert_eq!(fitting(&[(500.0, 0), (100.0, 1)], 300.0), [false, true]);
     }
 }
