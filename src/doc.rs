@@ -11,6 +11,7 @@ use crate::{
     time::{SEC, Stamp},
 };
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
@@ -932,6 +933,7 @@ impl Doc {
     }
 
     /// Groups channels that are readable on a common axis, onto up to three plots with two axes each.
+    /// Where there is no room for all, those that hardly change are hidden first.
     fn auto_layout(&mut self, shorts: &[String]) {
         const SLOTS: usize = 6;
         // The part of its axis that every channel should fill, and what is enough if there are too many axes.
@@ -948,9 +950,10 @@ impl Doc {
             let varies = s.changes > 0 && !(s.counter && s.integer);
             let index = self.channels.len();
             if ch.style == Style::Events {
-                lanes.push((index, s.filled > 0 && s.changes.max(1) <= 500));
+                // A single text is news, the same one again and again is not.
+                lanes.push((index, s.filled > 0 && s.changes <= 500, s.changes > 0 || s.filled == 1));
             } else if varies && !ch.style.on_axis() {
-                lanes.push((index, true));
+                lanes.push((index, true, true));
             } else if varies {
                 // Comparable channels may be flat next to each other, but not tiny.
                 groups.push(Group::new(self.comparable(&ch), index, self.extent(i)));
@@ -972,8 +975,23 @@ impl Doc {
         }
         merge(&mut groups, 0, READABLE);
         merge(&mut groups, SLOTS, ENOUGH);
-        // Big groups first; stable, so that equal ones keep the file order.
-        groups.sort_by_key(|g| std::cmp::Reverse(g.members.len()));
+        // Big groups first. Sorting is stable, so that equal ones keep the file order.
+        groups.sort_by_key(|g| Reverse(g.members.len()));
+        let column = |i: usize| self.channels[i].column().unwrap_or_default();
+        let span = |i: &usize| self.stats[column(*i)].max - self.stats[column(*i)].min;
+        if groups.len() > SLOTS {
+            // Different units have no common scale, so the size of the values has to serve.
+            let steady = |i: &usize| {
+                let (lo, hi) = self.extent(column(*i));
+                span(i) < (hi - lo) * ENOUGH
+            };
+            groups.sort_by_key(|g| g.members.iter().all(steady));
+        }
+        for g in &mut groups {
+            let widest = g.members.iter().map(span).fold(0.0, f64::max);
+            g.members.sort_by_key(|i| span(i) < widest * ENOUGH);
+        }
+        lanes.sort_by_key(|(_, wanted, changes)| Reverse((*wanted, *changes)));
         let slots = groups.len().min(SLOTS);
         let plots = slots.div_ceil(2).max(1);
         let limit = if slots > 4 { 4 } else { 6 };
@@ -986,7 +1004,7 @@ impl Doc {
                 c.visible = n < limit;
             }
         }
-        for (n, (i, wanted)) in lanes.into_iter().enumerate() {
+        for (n, (i, wanted, _)) in lanes.into_iter().enumerate() {
             self.channels[i].plot = Some(plots - 1);
             self.channels[i].visible = wanted && n < 10;
         }
@@ -1672,6 +1690,49 @@ mod tests {
         let (d, axes) = axes(&columns);
         assert_eq!((axes.len(), d.plots.len()), (6, 3));
         assert!(d.channels.iter().all(|c| c.visible));
+    }
+
+    #[test]
+    fn channels_that_hardly_change_are_hidden_first() {
+        let hidden = |columns: &[(&str, f64, f64)]| {
+            let (d, _) = axes(columns);
+            let hidden = d.channels.iter().filter(|c| !c.visible && c.name != "time");
+            hidden.map(|c| c.name.clone()).collect::<Vec<_>>().join(" ")
+        };
+        // Eight on one axis, which shows six. The others keep the order of the file.
+        let cells = |quiet: &[usize]| {
+            let names = ["C1 [V]", "C2 [V]", "C3 [V]", "C4 [V]", "C5 [V]", "C6 [V]", "C7 [V]", "C8 [V]"];
+            let cell =
+                |(n, name)| if quiet.contains(&n) { (name, 3.7, 3.71) } else { (name, 3.2, 4.0 + n as f64 / 50.0) };
+            names.into_iter().enumerate().map(cell).collect::<Vec<_>>()
+        };
+        assert_eq!(hidden(&cells(&[])), "C7 C8");
+        assert_eq!(hidden(&cells(&[0, 3])), "C1 C4");
+        assert_eq!(hidden(&cells(&[1])), "C2 C8");
+        // Also if all values are far from zero.
+        let far: Vec<_> = cells(&[0, 3]).iter().map(|(name, lo, hi)| (*name, lo + 1000.0, hi + 1000.0)).collect();
+        assert_eq!(hidden(&far), "C1 C4");
+        // Seven units for six axes. The mains have two channels, but both are steady.
+        let units = [("u1 [V]", 229.0, 231.0), ("u2 [V]", 229.0, 231.0), ("i [A]", 0.0, 9.0), ("p [W]", 0.0, 9.0)];
+        let more = [("n [rpm]", 0.0, 9.0), ("m [Nm]", 0.0, 9.0), ("t [K]", 0.0, 9.0), ("q [l]", 0.0, 9.0)];
+        assert_eq!(hidden(&[&units[..], &more[..]].concat()), "u1 u2");
+    }
+
+    #[test]
+    fn lanes_that_never_change_are_hidden_first() {
+        // Twelve columns for ten places: one repeats its text, one has too much of it, one has a single comment.
+        let mut s = String::from("time,same,long,once");
+        (0..9).for_each(|n| s += &format!(",on{n}"));
+        for i in 0..3000 {
+            let sometimes = |text: String| if i % 5 == 0 { text } else { String::new() };
+            let once = if i == 7 { "hello" } else { "" };
+            s += &format!("\n{i},{},{},{once}", sometimes("RUN".into()), sometimes(format!("text {i}")));
+            (0..9).for_each(|n| s += &format!(",{}", i / (20 + n) % 2));
+        }
+        let d = doc(&s, "");
+        assert_eq!((find(&d, "same").style, find(&d, "long").style), (Style::Events, Style::Events));
+        let hidden: Vec<_> = d.channels.iter().filter(|c| !c.visible).map(|c| c.name.as_str()).collect();
+        assert_eq!(hidden, ["same", "long"]);
     }
 
     #[test]
