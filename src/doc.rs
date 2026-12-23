@@ -261,7 +261,14 @@ fn epoch_scale(name: &str, s: &Stats) -> Option<f64> {
     names_time(name).then_some(found * SEC as f64)
 }
 
-/// The column (or pair) that holds time, if there is one.
+/// Whether the values rise in mostly even steps, as an x axis does. Counters and totals pause or vary.
+fn rises_evenly(v: &[f64]) -> bool {
+    let step = median_step(v);
+    let even = v.windows(2).filter(|w| ((w[1] - w[0]) / step - 1.0).abs() <= 0.25).count();
+    v.len() >= 4 && even * 5 >= (v.len() - 1) * 4
+}
+
+/// The column (or pair) that holds time, or else one that looks like an x axis.
 fn detect_x(t: &Table, stats: &[Stats]) -> Option<XSource> {
     let (mut best, mut date, mut clock) = (None, None, None);
     for (i, c) in t.columns.iter().enumerate() {
@@ -291,7 +298,17 @@ fn detect_x(t: &Table, stats: &[Stats]) -> Option<XSource> {
         let named = names_time(&c.name) || tokens(&c.name).first().is_some_and(|n| UNITS.contains(&n.as_str()));
         runs && named
     };
-    (0..t.columns.len()).find(numeric).map(XSource::Column).or(date.map(XSource::Column))
+    if let Some(i) = (0..t.columns.len()).find(numeric).or(date) {
+        return Some(XSource::Column(i));
+    }
+    let even = |i: &usize| match &t.columns[*i].data {
+        Data::Number(v) => stats[*i].increasing && stats[*i].filled == t.rows && rises_evenly(v),
+        _ => false,
+    };
+    // The number of the row says less than any other column.
+    let index = |i: &usize| stats[*i].counter && stats[*i].min <= 1.0;
+    let found: Vec<usize> = (0..t.columns.len()).filter(even).collect();
+    found.iter().find(|i| !index(i)).or(found.first()).map(|i| XSource::Column(*i))
 }
 
 fn median_step(x: &[f64]) -> f64 {
@@ -1339,6 +1356,31 @@ mod tests {
         assert!(!x(&d).sorted);
         d.set_x(XSource::Row);
         assert_eq!(d.view, (0.0, 2.0));
+    }
+
+    #[test]
+    fn finds_columns_that_look_like_an_x_axis() {
+        let axis = |header: &str, row: &dyn Fn(i32) -> String| {
+            let rows: String = (0..50).map(|i| row(i) + "\n").collect();
+            doc(&format!("{header}\n{rows}"), "").x.map(|x| x.name)
+        };
+        let noise = |i: i32| i * 7 % 11;
+        // Even steps, with jitter and a gap.
+        assert_eq!(axis("y,wavelength", &|i| format!("{},{}", noise(i), 400 + 2 * i)).unwrap(), "wavelength");
+        let jitter = |i: i32| 100 * i + noise(i) + if i > 30 { 5000 } else { 0 };
+        assert_eq!(axis("pos,y", &|i| format!("{},{}", jitter(i), noise(i))).unwrap(), "pos");
+        // The row index only if there is nothing better.
+        assert_eq!(axis("n,pos,y", &|i| format!("{i},{}.5,{}", i * 3, noise(i))).unwrap(), "pos");
+        assert_eq!(axis("n,y", &|i| format!("{},{}", i + 1, noise(i))).unwrap(), "n");
+        // A time or date still wins.
+        assert_eq!(axis("pos,t,y", &|i| format!("{},{},{}", i * 3, i * i, noise(i))).unwrap(), "t");
+        // Totals, slow counters, falling values, gaps in the column and curves leave the choice to the user.
+        assert_eq!(axis("total,y", &|i| format!("{},{}", i * i, noise(i))), None);
+        assert_eq!(axis("parts,y", &|i| format!("{},{}", i / 3, noise(i))), None);
+        assert_eq!(axis("left,y", &|i| format!("{},{}", 90 - i, noise(i))), None);
+        let gaps = |i: i32| if i % 10 == 5 { ",1".into() } else { format!("{},{}", i * 2, noise(i)) };
+        assert_eq!(axis("pos,y", &gaps), None);
+        assert!(doc("a,b\n1,5\n2,3\n3,4\n", "").x.is_none(), "too few rows to tell");
     }
 
     #[test]
