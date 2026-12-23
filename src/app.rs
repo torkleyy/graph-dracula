@@ -2,7 +2,7 @@
 
 use crate::{
     config::{self, Config, Settings},
-    doc::{Doc, Open},
+    doc::{Doc, Failure, Open},
     gpu::Gpu,
     layout::{self, medium},
     names,
@@ -40,7 +40,7 @@ const KEYS: [(&str, &str); 8] = [
     ("⇥", "Next file, with Shift the previous one"),
 ];
 
-type Loaded = mpsc::Receiver<(Stamp, Result<Doc, String>)>;
+type Loaded = mpsc::Receiver<(Stamp, Result<Doc, Failure>)>;
 
 enum Body {
     Loading(Instant, Loaded),
@@ -53,10 +53,20 @@ struct Tab {
     path: PathBuf,
     body: Body,
     plots: PlotState,
+    /// The config from the command line.
+    config: Option<PathBuf>,
     /// The file as it was when it was read.
     stamp: Stamp,
+    /// Reading the changed file has failed, which was reported.
+    failing: bool,
     /// The changed file while it is read, and the revision of the document at that time.
     next: Option<(u64, Loaded)>,
+}
+
+impl Tab {
+    fn first_open(&self) -> Open {
+        self.config.clone().map_or(Open::Matching, Open::Config)
+    }
 }
 
 /// Steps to a picture of the view.
@@ -142,8 +152,10 @@ impl App {
             self.active = i;
             return;
         }
-        let body = Body::Loading(Instant::now(), load(ctx, &path, config.map_or(Open::Matching, Open::Config)));
-        let tab = Tab { id: self.next_id, path, body, plots: PlotState::default(), stamp: None, next: None };
+        let how = config.clone().map_or(Open::Matching, Open::Config);
+        let body = Body::Loading(Instant::now(), load(ctx, &path, how));
+        let (id, plots) = (self.next_id, PlotState::default());
+        let tab = Tab { id, path, body, plots, config, stamp: None, failing: false, next: None };
         self.next_id += 1;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
@@ -170,19 +182,17 @@ impl App {
         for tab in &mut self.tabs {
             let Body::Loading(_, rx) = &tab.body else { continue };
             tab.body = match rx.try_recv() {
-                Ok((stamp, doc)) => {
+                Ok((stamp, Ok(doc))) => {
                     tab.stamp = stamp;
-                    match doc {
-                        Ok(doc) => {
-                            self.settings.remember(&tab.path);
-                            Body::Ready(Box::new(doc))
-                        }
-                        Err(e) => {
-                            // The start page should not offer what is gone.
-                            self.settings.recent.retain(|p| stamp.is_some() || *p != tab.path);
-                            Body::Failed(e)
-                        }
-                    }
+                    self.settings.remember(&tab.path);
+                    Body::Ready(Box::new(doc))
+                }
+                Ok((stamp, Err(e))) => {
+                    // What could not be read is worth another try even without a change.
+                    tab.stamp = stamp.filter(|_| !e.unreadable);
+                    // The start page should not offer what is gone.
+                    self.settings.recent.retain(|p| stamp.is_some() || *p != tab.path);
+                    Body::Failed(e.text)
                 }
                 Err(mpsc::TryRecvError::Disconnected) => Body::Failed("Loading stopped unexpectedly.".into()),
                 Err(mpsc::TryRecvError::Empty) => continue,
@@ -195,42 +205,53 @@ impl App {
     fn follow_changes(&mut self, ctx: &egui::Context) {
         let changed = self.watch.changed();
         for tab in &mut self.tabs {
-            let doc = match &mut tab.body {
-                Body::Ready(doc) => doc,
-                Body::Failed(_) if changed.contains(&tab.path) => {
-                    tab.body = Body::Loading(Instant::now(), load(ctx, &tab.path, Open::Matching));
-                    continue;
-                }
-                _ => continue,
-            };
-            // The channels must not change under an open editor or a dragged name.
-            if !tab.plots.names.is_idle() || ctx.input(|i| i.pointer.any_down()) {
+            let how = tab.first_open();
+            if matches!(tab.body, Body::Loading(..)) {
                 continue;
             }
-            if let Some((revision, rx)) = &tab.next {
-                match rx.try_recv() {
-                    // Changes from the meantime would be lost, so this has to start over.
-                    Ok(_) if *revision != doc.revision => {}
-                    Ok((stamp, new)) => {
-                        tab.stamp = stamp;
-                        match new {
-                            Ok(mut new) => {
-                                new.resume(doc);
-                                **doc = new;
-                            }
-                            Err(e) => {
-                                let text = format!("Could not reload {}: {e}", title(&tab.path));
-                                self.toast = Some((text, ctx.input(|i| i.time) + 4.0));
-                            }
-                        }
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {}
-                    Err(mpsc::TryRecvError::Empty) => continue,
+            // The channels must not change under an open editor or a dragged name.
+            let busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+            if !tab.plots.names.is_idle() || busy {
+                continue;
+            }
+            let revision = if let Body::Ready(doc) = &tab.body { doc.revision } else { 0 };
+            let Some((started, rx)) = &tab.next else {
+                if changed.contains(&tab.path) {
+                    let how = if let Body::Ready(d) = &tab.body { Open::Again(Box::new(d.arrangement())) } else { how };
+                    tab.next = Some((revision, load(ctx, &tab.path, how)));
                 }
-                tab.next = None;
-            } else if changed.contains(&tab.path) {
-                let how = Open::Again(Box::new(doc.arrangement()));
-                tab.next = Some((doc.revision, load(ctx, &tab.path, how)));
+                continue;
+            };
+            let result = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => continue,
+                // Changes from the meantime would be lost, so this has to start over.
+                Ok(_) if *started != revision => None,
+                r => r.ok(),
+            };
+            tab.next = None;
+            let Some((stamp, new)) = result else { continue };
+            if !new.as_ref().is_err_and(|e| e.unreadable) {
+                tab.stamp = stamp;
+            }
+            match (new, &mut tab.body) {
+                (Ok(mut new), Body::Ready(doc)) => {
+                    tab.plots.land(doc);
+                    tab.plots.focus = None;
+                    new.resume(doc);
+                    **doc = new;
+                    tab.failing = false;
+                }
+                (Ok(new), body) => {
+                    self.settings.remember(&tab.path);
+                    *body = Body::Ready(Box::new(new));
+                }
+                (Err(e), Body::Ready(_)) => {
+                    if !std::mem::replace(&mut tab.failing, true) {
+                        let text = format!("Could not reload {}: {}", title(&tab.path), e.text);
+                        self.toast = Some((text, ctx.input(|i| i.time) + 4.0));
+                    }
+                }
+                (Err(e), body) => *body = Body::Failed(e.text),
             }
         }
         let idle = |t: &&Tab| t.next.is_none() && !matches!(t.body, Body::Loading(..));
@@ -292,6 +313,7 @@ impl App {
             Copying::Waiting => ctx.request_repaint(),
             Copying::Soon => {
                 self.copying = Copying::Now;
+                egui::Popup::close_all(ctx);
                 ctx.request_repaint();
             }
             Copying::Now => {
@@ -317,11 +339,10 @@ impl App {
 
     fn reload(&mut self, ctx: &egui::Context) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let config = match &tab.body {
-            Body::Ready(d) => d.config.path.clone(),
-            _ => None,
+        let how = match &tab.body {
+            Body::Ready(d) => d.config.path.clone().map_or(Open::Matching, Open::Config),
+            _ => tab.first_open(),
         };
-        let how = config.map_or(Open::Matching, Open::Config);
         tab.body = Body::Loading(Instant::now(), load(ctx, &tab.path, how));
         (tab.plots, tab.next) = (PlotState::default(), None);
     }
@@ -508,6 +529,8 @@ impl App {
                 Ok(()) => {
                     c.path = Some(target.clone());
                     doc.config = c;
+                    // A reload that is under way still has the old config.
+                    doc.revision += 1;
                     (doc.configs, _) = config::available(Some(&doc.path));
                     format!("Saved {}", target.display())
                 }
@@ -778,7 +801,14 @@ impl eframe::App for App {
 
         let window = layout.tones(theme).window;
         let bar = egui::Frame::new().fill(window).inner_margin(egui::Margin::symmetric(8, 5));
-        egui::Panel::top("top").frame(bar).show_separator_line(false).show(ui, |ui| self.top_bar(ui, theme));
+        egui::Panel::top("top").frame(bar).show_separator_line(false).show(ui, |ui| {
+            if self.copying.is_clean() {
+                // A tooltip could reach into the picture.
+                ui.visuals_mut().disabled_alpha = 1.0;
+                ui.disable();
+            }
+            self.top_bar(ui, theme);
+        });
         self.overlays(&ctx, theme);
         if self.tabs.is_empty() {
             let frame = egui::Frame::new().fill(window);

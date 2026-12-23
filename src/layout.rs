@@ -22,8 +22,6 @@ pub struct Metrics {
     /// The y axes. The left one grows with the names of lanes if they stand there.
     pub left: f32,
     pub right: f32,
-    /// Right of the plots if there is no right axis.
-    pub margin: f32,
     /// Above each plot.
     pub header: f32,
     pub gap: f32,
@@ -44,9 +42,7 @@ pub struct Tones {
     pub window: Color32,
     pub plot: Color32,
     pub grid: Color32,
-    pub zero: Color32,
     pub edge: Color32,
-    pub tick: Color32,
 }
 
 impl Layout {
@@ -61,7 +57,6 @@ impl Layout {
                 pad: 10.0,
                 left: 48.0,
                 right: 48.0,
-                margin: 16.0,
                 header: 12.0,
                 gap: 12.0,
                 radius: 12.0,
@@ -76,7 +71,6 @@ impl Layout {
                 pad: 12.0,
                 left: 66.0,
                 right: 50.0,
-                margin: 16.0,
                 header: 56.0,
                 gap: 22.0,
                 radius: 14.0,
@@ -93,22 +87,20 @@ impl Layout {
     pub fn tones(self, t: &Theme) -> Tones {
         let mix = |a: Color32, b: Color32, part: f32| a.lerp_to_gamma(b, part);
         let white = Color32::WHITE;
-        let (window, plot, grid, zero, edge) = match (self, t.dark) {
-            (Layout::Tracks, true) => (t.crust, t.base, mix(t.base, t.surface0, 0.55), t.surface1, t.surface0),
+        let (window, plot, grid, edge) = match (self, t.dark) {
+            (Layout::Tracks, true) => (t.crust, t.base, mix(t.base, t.surface0, 0.55), t.surface0),
             (Layout::Instrument, true) => {
                 let plot = mix(t.crust, t.mantle, 0.6);
                 let grid = mix(plot, t.surface0, 0.5);
-                (mix(Color32::BLACK, t.crust, 0.62), plot, grid, t.surface1, grid)
+                (mix(Color32::BLACK, t.crust, 0.62), plot, grid, grid)
             }
             // White plots, unlike in Catppuccin, let the lines stand out.
-            (Layout::Tracks, false) => {
-                (mix(t.mantle, t.base, 0.3), white, mix(t.base, white, 0.2), t.surface1, t.crust)
-            }
+            (Layout::Tracks, false) => (mix(t.mantle, t.base, 0.3), white, mix(t.base, white, 0.2), t.crust),
             (Layout::Instrument, false) => {
-                (mix(t.mantle, t.base, 0.4), white, mix(t.base, white, 0.2), t.surface1, mix(t.crust, white, 0.3))
+                (mix(t.mantle, t.base, 0.4), white, mix(t.base, white, 0.2), mix(t.crust, white, 0.3))
             }
         };
-        Tones { window, plot, grid, zero, edge, tick: t.overlay }
+        Tones { window, plot, grid, edge }
     }
 }
 

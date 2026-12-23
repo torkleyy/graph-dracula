@@ -222,7 +222,7 @@ fn month_ticks(lo: f64, hi: f64, day0: i64, shift: f64, max: f64) -> Vec<Tick> {
     out
 }
 
-/// The full x position, with sub-seconds only if the data needs them. `file` is the number of decimals there.
+/// The x position without the date, with sub-seconds only if the data needs them. `file` is the number of decimals there.
 pub fn x_value(kind: XKind, x: f64, step: f64, file: u8) -> String {
     match kind {
         XKind::Number if step >= 1.0 && step.fract() == 0.0 && x.fract() == 0.0 => value(x, Some(0), 0, step),
@@ -234,13 +234,9 @@ pub fn x_value(kind: XKind, x: f64, step: f64, file: u8) -> String {
             let ns = base_ns + offset as i64 * 60 * SEC + (x * SEC as f64).round() as i64;
             let ns = (ns + unit / 2).div_euclid(unit) * unit;
             let f = time::fields(ns);
-            let mut s = String::new();
-            if dated {
-                s = format!("{:04}-{:02}-{:02} ", f.year, f.month, f.day);
-            }
             // Elapsed times may exceed a day.
             let hour = if dated { f.hour } else { f.hour + ns.div_euclid(DAY) * 24 };
-            s += &format!("{hour:02}:{:02}:{:02}", f.min, f.sec);
+            let mut s = format!("{hour:02}:{:02}:{:02}", f.min, f.sec);
             if decimals > 0 {
                 s += &format!(".{:0w$}", f.ns / unit, w = decimals as usize);
             }
@@ -286,8 +282,8 @@ mod tests {
         assert_eq!(labels(&t)[..2], [":00.2", ":00.3"]);
         let t = x_ticks(k, 0.0, 200.0 * 86_400.0, 8.0);
         assert_eq!(labels(&t)[..2], ["Mar", "Apr"]);
-        assert_eq!(x_value(k, 0.25, 0.01, 0), "2025-02-11 21:30:00.250");
-        assert_eq!(x_value(k, 59.9999, 1.0, 0), "2025-02-11 21:31:00");
+        assert_eq!(x_value(k, 0.25, 0.01, 0), "21:30:00.250");
+        assert_eq!(x_value(k, 59.9999, 1.0, 0), "21:31:00");
     }
 
     #[test]

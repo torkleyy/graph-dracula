@@ -25,6 +25,8 @@ pub struct State {
     opened: bool,
     /// The formula in the editor is new and waits for input.
     typing: bool,
+    /// A new formula, which goes away if it stays empty.
+    fresh: Option<usize>,
     /// The editor opens beside names left of this and below others.
     pub beside: f32,
     /// Closed by the current press, which must not open it again.
@@ -64,9 +66,10 @@ fn lines_on(doc: &Doc, p: usize, side: Side) -> Vec<usize> {
     (0..doc.channels.len()).filter(|i| on(&doc.channels[*i])).collect()
 }
 
-fn swatch(ui: &Ui, theme: &Theme, c: &Channel, at: Pos2, size: f32) {
+/// `fresh` is a formula that waits for its text, which is no error yet.
+fn swatch(ui: &Ui, theme: &Theme, c: &Channel, at: Pos2, size: f32, fresh: bool) {
     let r = Rect::from_center_size(at, vec2(size, size));
-    if c.error().is_some() {
+    if c.error().is_some() && !fresh {
         ui.painter().text(at, Align2::CENTER_CENTER, "!", semibold(13.0), theme.error());
     } else if c.visible {
         ui.painter().rect_filled(r, size / 3.0, theme.ink(c.ink));
@@ -193,7 +196,7 @@ fn track_row(
     let v = st.row.filter(|_| c.shown().is_some()).map(|row| c.at(row));
     let set = bit.zip(v).is_some_and(|(b, v)| !v.is_nan() && v as i64 as u64 >> b & 1 == 1);
     match lane {
-        None => swatch(ui, theme, c, dot, 9.0),
+        None => swatch(ui, theme, c, dot, 9.0, st.names.fresh == Some(i) && c.is_blank()),
         // Without the pointer on a plot, there is no value to show.
         Some(Some(_)) if !set && v.is_some() => {
             painter.circle_stroke(dot, 2.5, Stroke::new(1.2, theme.surface2));
@@ -303,7 +306,8 @@ pub fn readouts(
         let at = pos2(x + 4.0, top + name.size().y / 2.0);
         let rect = Rect::from_min_size(pos2(x, top), vec2(width, r.header.height() - 14.0));
         react(doc, st, ui, rect, Some(at), ("readout", i), i);
-        swatch(ui, theme, &doc.channels[i], at, 8.0);
+        let fresh = st.names.fresh == Some(i) && doc.channels[i].is_blank();
+        swatch(ui, theme, &doc.channels[i], at, 8.0, fresh);
         let line = |g: &Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.glyphs.first().map_or(0.0, |g| g.pos.y));
         let (name_width, name_line) = (name.size().x, line(&name));
         painter.galley(pos2(x + 14.0, top), name, theme.subtext);
@@ -385,7 +389,7 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
                         st.focus = Some(i);
                     }
                 }
-                swatch(ui, theme, c, pos2(row.left() + 13.0, row.center().y), 9.0);
+                swatch(ui, theme, c, pos2(row.left() + 13.0, row.center().y), 9.0, false);
                 let color = if c.visible { theme.text } else { theme.subtext };
                 let g = cut(ui, c.name.clone(), FontId::proportional(13.0), color, row.width() - 72.0);
                 ui.painter().galley(pos2(row.left() + 26.0, row.center().y - g.size().y / 2.0), g, color);
@@ -397,7 +401,7 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
         ui.separator();
         if ui.button("New formula …").on_hover_text("Add a channel computed from others").clicked() {
             edit = Some(doc.add_computed());
-            st.names.typing = true;
+            (st.names.typing, st.names.fresh) = (true, edit);
             doc.refresh();
         }
         if all {
@@ -513,6 +517,8 @@ pub fn drop_target(doc: &mut Doc, ui: &Ui, theme: &Theme, bands: &[Rect], below:
 /// The card with the settings of the channel that was clicked.
 pub fn editor(doc: &mut Doc, st: &mut State, ui: &Ui, theme: &Theme, layout: Layout) {
     let ctx = ui.ctx();
+    // A tap on another name moves the editor there at once.
+    drop_blank(doc, st);
     let popup = Popup::is_any_open(ctx);
     let opened = std::mem::take(&mut st.opened);
     let pressed = ctx.input(|i| i.pointer.any_pressed()) && !opened;
@@ -542,8 +548,19 @@ pub fn editor(doc: &mut Doc, st: &mut State, ui: &Ui, theme: &Theme, layout: Lay
         st.edited = None;
         st.dismissed = pressed.then_some(i);
     }
-    if st.edited.is_none() && doc.channels.get(i).is_some_and(Channel::is_blank) {
+    drop_blank(doc, st);
+}
+
+/// Deletes a new formula that the editor has left without a text.
+fn drop_blank(doc: &mut Doc, st: &mut State) {
+    let edited = st.edited.map(|e| e.0);
+    let Some(i) = st.fresh.filter(|i| edited != Some(*i)) else { return };
+    st.fresh = None;
+    if doc.channels.get(i).is_some_and(Channel::is_blank) {
         doc.delete(i);
+        if let Some(e) = st.edited.as_mut().filter(|e| e.0 > i) {
+            e.0 -= 1;
+        }
     }
 }
 
@@ -614,7 +631,8 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
                 }
             });
         });
-        if let Some(e) = doc.channels[i].error() {
+        let waiting = st.fresh == Some(i) && doc.channels[i].is_blank();
+        if let Some(e) = doc.channels[i].error().filter(|_| !waiting) {
             ui.colored_label(theme.error(), e);
         }
     }

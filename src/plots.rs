@@ -27,6 +27,8 @@ const FONT: f32 = 11.5;
 const STRIP: f32 = 21.0;
 /// The longest name of a lane left of the plots.
 const LANE_NAME: f32 = 110.0;
+/// Right of the plots if there is no right axis.
+const MARGIN: f32 = 16.0;
 /// A box thinner than this only selects a range of the longer side.
 const THIN: f32 = 12.0;
 /// Seconds that a jump to another view takes.
@@ -53,6 +55,8 @@ pub struct PlotState {
     /// The view from before a jump that happened in this frame.
     jump: Option<View>,
     glide: Option<Glide>,
+    /// Scrolling that began before a jump still trickles in and must not move the new view.
+    muted: bool,
     /// Width of the widest label of the left and the right axes in the last frame.
     ticks: [f32; 2],
     pub names: names::State,
@@ -72,12 +76,23 @@ impl View {
     }
 }
 
+impl PlotState {
+    /// Finishes an animation at once, before something else moves the view.
+    pub fn land(&mut self, doc: &mut Doc) {
+        let Some(g) = self.glide.take() else { return };
+        doc.view = g.to.x;
+        for (plot, to) in doc.plots.iter_mut().zip(&g.to.y) {
+            plot.axes.iter_mut().zip(to).filter(|(a, _)| a.manual).for_each(|(a, to)| a.view = *to);
+        }
+    }
+}
+
 /// A short animation after a jump, so that one sees where the new view lies in the old one.
 struct Glide {
     start: f64,
     from: View,
     to: View,
-    /// As set in the last frame. If the view differs, the user has moved it since.
+    /// As set in the last frame. If the document differs, it got a new view or other plots since.
     last: View,
 }
 
@@ -162,6 +177,7 @@ fn limit_x(doc: &Doc, want: Range) -> Range {
 }
 
 pub fn reset(doc: &mut Doc, st: &mut PlotState) {
+    st.glide = None;
     st.jump = Some(View::of(doc));
     doc.view = doc.full_view();
     free_y(doc, st);
@@ -169,6 +185,7 @@ pub fn reset(doc: &mut Doc, st: &mut PlotState) {
 
 /// Lets all y axes follow the data again.
 pub fn free_y(doc: &mut Doc, st: &mut PlotState) {
+    st.land(doc);
     st.jump.get_or_insert_with(|| View::of(doc));
     doc.plots.iter_mut().flat_map(|p| &mut p.axes).for_each(|a| a.manual = false);
 }
@@ -179,8 +196,13 @@ fn settle_views(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, width: u3
     if let Some(from) = st.jump.take() {
         let to = View::of(doc);
         st.glide = Some(Glide { start: now, last: from.clone(), from, to });
-    } else if st.glide.as_ref().is_some_and(|g| g.last != View::of(doc)) {
-        st.glide = None;
+        st.muted = true;
+    } else if let Some(g) = &st.glide {
+        if g.last.x != doc.view {
+            st.glide = None;
+        } else if g.last.y.len() != doc.plots.len() {
+            st.land(doc);
+        }
     }
     let progress = st.glide.as_ref().map_or(1.0, |g| ((now - g.start) / GLIDE).clamp(0.0, 1.0));
     let eased = 1.0 - (1.0 - progress).powi(3);
@@ -220,6 +242,12 @@ fn settle_views(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, width: u3
 
 /// `column` is the width of the names, which can be dragged.
 pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &mut f32) {
+    if env.clean {
+        // Nothing reacts to the pointer in this frame.
+        st.focus = None;
+        ui.visuals_mut().disabled_alpha = 1.0;
+        ui.disable();
+    }
     let ppp = ui.pixels_per_point();
     let snap = |v: f32| (v * ppp).round() / ppp;
     let all = ui.available_rect_before_wrap();
@@ -239,7 +267,7 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let has_events = doc.channels.iter().any(|c| c.style == Style::Events && c.shown().is_some());
     let left = if m.column { m.left } else { m.left.max(lane_names(doc, ui)) };
     let x0 = snap(full.left() + names + left);
-    let x1 = snap(full.right() - if has_right { m.right } else { m.margin }).max(x0 + 40.0);
+    let x1 = snap(full.right() - if has_right { m.right } else { MARGIN }).max(x0 + 40.0);
     let strip = if has_events && m.column { STRIP } else { 0.0 };
     let body = Rect::from_min_max(full.min + vec2(names, strip), full.max);
     let rects = arrange(doc, body, x0, x1, &m, snap);
@@ -298,7 +326,9 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
         .collect();
     let below = Rect::from_min_max(pos2(full.left(), full.bottom() - m.x_axis), full.max);
     names::drop_target(doc, ui, env.theme, &bands, below);
-    names::editor(doc, &mut st.names, ui, env.theme, env.layout);
+    if !env.clean {
+        names::editor(doc, &mut st.names, ui, env.theme, env.layout);
+    }
     if st.focus != focus {
         ui.ctx().request_repaint();
     }
@@ -396,6 +426,15 @@ fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, m: &Metrics, snap: impl Fn(f
 // ---------------------------------------------------------------- input
 
 fn interact(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: Rect) -> Option<(Target, Pos2)> {
+    let (scrolls, held) = ui.input(|i| {
+        let scrolls = i.smooth_scroll_delta() != egui::Vec2::ZERO || i.zoom_delta() != 1.0;
+        (scrolls, i.pointer.any_down() || i.pointer.any_released())
+    });
+    st.muted = st.jump.is_some() || (st.muted && scrolls);
+    if !held {
+        // The button may have come up while another file was in front.
+        st.zoom_box = None;
+    }
     let base = Id::unique("plots");
     let mut areas = vec![(Target::X, x_axis)];
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -444,6 +483,7 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
     let moves_y = matches!(target, Target::Y(..)) || !x_sorted(doc);
 
     if r.double_clicked() {
+        st.glide = None;
         st.jump = Some(View::of(doc));
         if moves_x {
             doc.view = doc.full_view();
@@ -457,8 +497,9 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
         let origin = ui.input(|i| i.pointer.press_origin());
         st.zoom_box = origin.map(|o| (target, o));
     }
-    if r.dragged_by(egui::PointerButton::Primary) && st.zoom_box.is_none() {
-        let d = r.drag_delta();
+    let d = r.drag_delta();
+    if r.dragged_by(egui::PointerButton::Primary) && st.zoom_box.is_none() && d != egui::Vec2::ZERO {
+        st.land(doc);
         if moves_x && d.x != 0.0 {
             let by = d.x as f64 / x_axis.width() as f64 * (doc.view.1 - doc.view.0);
             doc.view = limit_x(doc, (doc.view.0 - by, doc.view.1 - by));
@@ -483,6 +524,7 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
         let b = Rect::from_two_pos(from, to);
         let (in_x, in_y) = box_sides(t, b);
         if in_x || in_y {
+            st.land(doc);
             st.jump = Some(View::of(doc));
         }
         if in_x {
@@ -502,6 +544,10 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
     }
 
     let Some(pos) = r.hover_pos().filter(|p| r.rect.contains(*p)) else { return };
+    if st.muted || (scroll == egui::Vec2::ZERO && pinch == 1.0) {
+        return;
+    }
+    st.land(doc);
     let factor = (-scroll.y as f64 * 0.0035).exp() / pinch as f64;
     if factor != 1.0 {
         if moves_x {
@@ -623,7 +669,7 @@ fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r
             // Only one axis draws grid lines; two sets would not line up.
             let lines = side == Side::Left || !both[0].1;
             let ink = axis_ink(doc, theme, p, side);
-            let tick_ink = ink.unwrap_or(t.tick);
+            let tick_ink = ink.unwrap_or(theme.overlay);
             let (unit_x, unit_align) = match side {
                 Side::Left => (r.area.left() - 9.0, Align2::RIGHT_CENTER),
                 Side::Right => (r.area.right() + 9.0, Align2::LEFT_CENTER),
@@ -633,14 +679,14 @@ fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r
             let has_unit = !unit.is_empty() && m.column;
             if has_unit {
                 let y = r.lines.top() + 7.0;
-                painter.text(pos2(unit_x, y), unit_align, unit, medium(FONT), ink.unwrap_or(t.tick));
+                painter.text(pos2(unit_x, y), unit_align, unit, medium(FONT), ink.unwrap_or(theme.overlay));
             }
             // Tall plots do not need a label every few millimetres.
             let height = r.lines.height() as f64;
             for tick in axis::number_ticks(view.0, view.1, (height / 31.0).min(3.0 + height / 70.0).max(2.0)) {
                 let y = r.lines.bottom() - unlerp(view, tick.at) as f32 * r.lines.height();
                 if lines && y < r.lines.bottom() - 2.0 && y > r.lines.top() + 2.0 {
-                    let s = if tick.at == 0.0 { Stroke::new(1.0, t.zero) } else { grid };
+                    let s = if tick.at == 0.0 { Stroke::new(1.0, theme.surface1) } else { grid };
                     painter.hline(r.lines.x_range(), line_x(y), s);
                 }
                 if has_unit && y < r.lines.top() + 19.0 {
@@ -849,9 +895,7 @@ fn theme_ink(theme: &Theme, c: &Channel) -> Color32 {
 
 /// The x position at the cursor, without the date.
 fn time_text(painter: &egui::Painter, x: &XAxis, at: f64, ink: Color32) -> Arc<egui::Galley> {
-    let text = axis::x_value(x.kind, at, x.step, x.decimals);
-    let time = text.rsplit_once(' ').map_or(text.as_str(), |t| t.1);
-    painter.layout_no_wrap(time.to_owned(), medium(12.0), ink)
+    painter.layout_no_wrap(axis::x_value(x.kind, at, x.step, x.decimals), medium(12.0), ink)
 }
 
 /// `pill` is the center and half the width of the time at the cursor, which stands in place of the labels.
@@ -994,4 +1038,118 @@ fn paint_cursor(doc: &Doc, st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRect
     let pill = Rect::from_center_size(center, text.size() + vec2(14.0, 6.0));
     painter.rect_filled(pill, 6.0, theme.text);
     painter.galley(pill.center() - text.size() / 2.0, text, ink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, csv, theme::Choice};
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    /// A window without a screen.
+    struct Rig {
+        ctx: egui::Context,
+        gpu: Arc<Mutex<Gpu>>,
+        time: f64,
+        doc: Doc,
+        st: PlotState,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let rows: String = (0..100).map(|i| format!("{i},{},{}\n", i * i, i * 7 % 13)).collect();
+            let table = csv::load(format!("time,a,b\n{rows}").as_bytes(), &Default::default()).unwrap();
+            let doc = Doc::for_tests(table, Config::default());
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::theme::fonts());
+            let mut rig = Self { ctx, gpu: Arc::default(), time: 0.0, doc, st: PlotState::default() };
+            rig.frames(3);
+            rig
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.016;
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 820.0)));
+            let raw = RawInput { time: Some(self.time), events, screen_rect, ..Default::default() };
+            let theme = Choice::Mocha.theme(true);
+            let env = Env { theme, gpu: &self.gpu, fit_y: false, layout: Layout::Tracks, clean: false, doc_id: 1 };
+            let (doc, st, mut column) = (&mut self.doc, &mut self.st, names::COLUMN);
+            let out = self.ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| show(doc, st, ui, &env, &mut column));
+            });
+            out.drop_without_applying_deltas();
+        }
+
+        fn frames(&mut self, n: usize) {
+            (0..n).for_each(|_| self.frame(Vec::new()));
+        }
+
+        fn wheel(&mut self, lines: f32) {
+            let (unit, phase) = (egui::MouseWheelUnit::Line, egui::TouchPhase::Move);
+            let source = egui::MouseWheelSource::Unknown;
+            let modifiers = Modifiers::default();
+            self.frame(vec![Event::MouseWheel { unit, delta: vec2(0.0, lines), phase, source, modifiers }]);
+        }
+
+        fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
+            let modifiers = Modifiers::default();
+            self.frame(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+    }
+
+    const PLOT: Pos2 = pos2(800.0, 300.0);
+
+    #[test]
+    fn scrolling_moves_x_only_and_a_reset_ends_it() {
+        let mut r = Rig::new();
+        let y = r.doc.plots[0].axes[0].view;
+        r.frame(vec![Event::PointerMoved(PLOT)]);
+        (0..4).for_each(|_| r.wheel(3.0));
+        let full = r.doc.full_view();
+        assert!(r.doc.view.1 - r.doc.view.0 < full.1 - full.0);
+        assert!(r.doc.plots[0].axes[0].view == y && !r.doc.plots[0].axes[0].manual);
+        // The wheel is still running out.
+        reset(&mut r.doc, &mut r.st);
+        r.frames(60);
+        assert_eq!(r.doc.view, full);
+        r.wheel(3.0);
+        r.frames(60);
+        assert_ne!(r.doc.view, full);
+    }
+
+    #[test]
+    fn an_interrupted_glide_arrives() {
+        let mut r = Rig::new();
+        r.doc.view = (40.0, 50.0);
+        r.frames(1);
+        reset(&mut r.doc, &mut r.st);
+        r.frames(3);
+        assert!(r.st.glide.is_some() && r.doc.view != r.doc.full_view());
+        r.st.land(&mut r.doc);
+        r.frames(1);
+        assert_eq!(r.doc.view, r.doc.full_view());
+    }
+
+    #[test]
+    fn boxes_zoom_and_flat_ones_select_a_range() {
+        for (height, manual) in [(100.0, true), (3.0, false)] {
+            let mut r = Rig::new();
+            r.button(PLOT, PointerButton::Secondary, true);
+            r.frame(vec![Event::PointerMoved(PLOT + vec2(50.0, height / 2.0))]);
+            r.frame(vec![Event::PointerMoved(PLOT + vec2(100.0, height))]);
+            assert!(r.st.zoom_box.is_some());
+            r.button(PLOT + vec2(100.0, height), PointerButton::Secondary, false);
+            r.frames(30);
+            assert!(r.doc.view.1 - r.doc.view.0 < 15.0, "{:?}", r.doc.view);
+            assert_eq!(r.doc.plots[0].axes[0].manual, manual);
+        }
+    }
+
+    #[test]
+    fn a_box_does_not_outlive_its_button() {
+        let mut r = Rig::new();
+        r.st.zoom_box = Some((Target::Plot(0), PLOT));
+        r.frames(1);
+        assert!(r.st.zoom_box.is_none());
+    }
 }
