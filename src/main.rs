@@ -13,6 +13,7 @@ mod layout;
 mod names;
 mod par;
 mod plots;
+mod report;
 #[cfg(feature = "script")]
 mod script;
 mod series;
@@ -21,7 +22,7 @@ mod time;
 mod watch;
 
 use eframe::egui;
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 const USAGE: &str = "\
 Usage: graph-dracula [--config FILE] [CSV …]
@@ -30,31 +31,36 @@ Usage: graph-dracula [--config FILE] [CSV …]
   --version       print the version
   --help          print this text";
 
-fn main() -> eframe::Result {
+/// Ends the app because of a wrong option.
+fn refuse(problem: &str) -> ExitCode {
+    report::show(&format!("{problem}\n\n{USAGE}"));
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
     let mut files = Vec::new();
     let mut config = None;
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|a| a == report::SHOW).is_some() {
+        report::dialog(&args.next().unwrap_or_default().to_string_lossy());
+        return ExitCode::SUCCESS;
+    }
+    report::panics();
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("--help" | "-h") => {
                 println!("{USAGE}\n\nConfigs are read from {}", config::config_dir().display());
-                return Ok(());
+                return ExitCode::SUCCESS;
             }
             Some("--version" | "-V") => {
                 println!("graph-dracula {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
+                return ExitCode::SUCCESS;
             }
             Some("--config" | "-c") => match args.next() {
                 Some(p) => config = Some(PathBuf::from(p)),
-                None => {
-                    eprintln!("--config needs a file\n\n{USAGE}");
-                    std::process::exit(2);
-                }
+                None => return refuse("--config needs a file"),
             },
-            Some(o) if o.starts_with("--") => {
-                eprintln!("Unknown option {o}\n\n{USAGE}");
-                std::process::exit(2);
-            }
+            Some(o) if o.starts_with("--") => return refuse(&format!("Unknown option {o}")),
             _ => files.push(PathBuf::from(a)),
         }
     }
@@ -66,7 +72,14 @@ fn main() -> eframe::Result {
     #[cfg(feature = "script")]
     let viewport = viewport.with_active(false);
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
-    eframe::run_native("Graph Dracula", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, files, config)))))
+    let app = Box::new(|cc: &eframe::CreationContext| Ok(Box::new(app::App::new(cc, files, config)) as Box<_>));
+    match eframe::run_native("Graph Dracula", options, app) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            report::stopped(&e);
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// A plotted curve on a rounded tile, drawn here to avoid shipping an image decoder.
