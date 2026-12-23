@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod ask;
 mod axis;
 mod config;
 mod csv;
@@ -22,6 +23,7 @@ mod report;
 #[cfg(feature = "script")]
 mod script;
 mod series;
+mod source;
 mod theme;
 mod time;
 mod watch;
@@ -38,7 +40,8 @@ const USAGE: &str = "\
 Usage: graph-dracula [--join] [--config FILE] [CSV or folder …]
 
   --join          show the files as one timeline, as is done with those in a folder
-  --config FILE   use this config instead of choosing one by its [match] rules
+  --config FILE   use this config instead of choosing one by its [match] rules;
+                  without files, load from the [source] that it names
   --version       print the version
   --help          print this text";
 

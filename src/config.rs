@@ -89,6 +89,8 @@ pub struct Config {
     pub csv: Overrides,
     #[serde(skip_serializing_if = "TimeConfig::is_empty")]
     pub time: TimeConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceConfig>,
     #[serde(rename = "plot", skip_serializing_if = "Vec::is_empty")]
     pub plots: Vec<PlotConfig>,
     #[serde(rename = "channel", skip_serializing_if = "Vec::is_empty")]
@@ -125,6 +127,69 @@ impl TimeConfig {
             zone: self.zone.or(base.zone),
             shift: self.shift.or(base.shift),
             backwards: self.backwards.or(base.backwards),
+        }
+    }
+}
+
+/// A server to load the rows from. Texts may have `{from}` and `{to}` in them, the name of a choice, or
+/// `{secret:name}` for what the user is asked for once.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SourceConfig {
+    /// Addresses that answer with tables. The rows of several are joined.
+    #[serde(deserialize_with = "one_or_several", skip_serializing_if = "Vec::is_empty")]
+    pub url: Vec<String>,
+    /// An address that answers with the last row there is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    /// Sent along to `url`, which makes the request a POST.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// How much time to load at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<Length>,
+    /// Accepts any certificate of the server.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub insecure: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// What the user picks before the data is loaded.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub choices: BTreeMap<String, Choices>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected a list of texts, or a table with `url` and `column`")]
+pub enum Choices {
+    List(Vec<String>),
+    /// The entries are in a column of a table; the last one if absent.
+    Fetched {
+        url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        column: Option<String>,
+    },
+}
+
+fn one_or_several<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Names::deserialize(d)? {
+        Names::One(name) => vec![name],
+        Names::Any(names) => names,
+    })
+}
+
+impl SourceConfig {
+    fn over(self, base: Self) -> Self {
+        let (mut headers, mut choices) = (base.headers, base.choices);
+        headers.extend(self.headers);
+        choices.extend(self.choices);
+        Self {
+            url: if self.url.is_empty() { base.url } else { self.url },
+            latest: self.latest.or(base.latest),
+            body: self.body.or(base.body),
+            span: self.span.or(base.span),
+            insecure: self.insecure || base.insecure,
+            headers,
+            choices,
         }
     }
 }
@@ -446,6 +511,9 @@ impl Config {
         if let Some((name, _)) = self.csv.scale.iter().find(|(_, f)| **f == 0.0 || !f.is_finite()) {
             return Err(format!("[csv.scale]: the factor for “{name}” has to be a number other than 0"));
         }
+        if let Some(s) = &self.source {
+            crate::source::check(s).map_err(|e| format!("[source]: {e}"))?;
+        }
         Ok(())
     }
 
@@ -508,6 +576,10 @@ impl Config {
             rule: Match { file: self.rule.file.or(base.rule.file), columns },
             csv: self.csv.over(base.csv),
             time: self.time.over(base.time),
+            source: match (self.source, base.source) {
+                (Some(own), Some(base)) => Some(own.over(base)),
+                (own, base) => own.or(base),
+            },
             plots: if self.plots.is_empty() { base.plots } else { self.plots },
             channels,
             lookups,
@@ -603,6 +675,9 @@ pub struct Settings {
     /// Language of names in configs, such as `de`, instead of the one of the system.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// What was chosen last for the sources, by the name of their config.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Settings {

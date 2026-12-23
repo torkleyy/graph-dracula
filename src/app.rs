@@ -1,13 +1,15 @@
 //! The window: tabs, menus, file loading and messages.
 
 use crate::{
+    ask::{self, Ask},
     config::{self, Config, Settings},
-    doc::{Doc, Failure, Open},
+    doc::{Doc, Failure, Open, Range},
     events,
     gpu::Gpu,
     layout::{self, medium},
     limits, names,
     plots::{self, Env, PlotState},
+    source::{self, Feed, Request},
     theme::{self, Choice, Theme},
     time::Zone,
     watch::{Stamp, Watch},
@@ -71,6 +73,10 @@ struct Tab {
     plots: PlotState,
     /// The config from the command line.
     config: Option<PathBuf>,
+    /// What to load from a server instead of files.
+    source: Option<Request>,
+    /// The view, and since when it has been at rest.
+    rest: (Range, f64),
     /// The file as it was when it was read.
     stamp: Stamp,
     /// Reading the changed file has failed, which was reported.
@@ -81,10 +87,17 @@ struct Tab {
 
 impl Tab {
     fn files(&self) -> Vec<PathBuf> {
-        if self.joined.is_empty() { vec![self.path.clone()] } else { self.joined.clone() }
+        match () {
+            _ if self.source.is_some() => Vec::new(),
+            _ if self.joined.is_empty() => vec![self.path.clone()],
+            _ => self.joined.clone(),
+        }
     }
 
     fn title(&self) -> String {
+        if let Some(s) = &self.source {
+            return s.title();
+        }
         match self.joined.len() {
             0 => title(&self.path),
             n => format!("{} + {}", title(&self.path), n - 1),
@@ -97,6 +110,16 @@ impl Tab {
 
     fn first_open(&self) -> Open {
         self.config.clone().map_or(Open::Matching, Open::Config)
+    }
+
+    /// Reads the files again. What a server has sent is asked for again only if it has to be `fresh`.
+    fn load(&self, ctx: &egui::Context, how: Open, fresh: bool) -> Loaded {
+        let Some(request) = self.source.clone() else { return load(ctx, self.files(), how) };
+        let feed = self.doc().and_then(|d| d.feed.clone()).filter(|_| !fresh);
+        in_background(ctx, move || match feed {
+            Some(feed) => feed.read(&how),
+            None => Feed::open(&request, &how),
+        })
     }
 }
 
@@ -147,6 +170,9 @@ pub struct App {
     show_controls: bool,
     toast: Option<(String, f64)>,
     offer: Option<Offer>,
+    /// The configs that load from a server.
+    sources: Vec<Config>,
+    ask: Option<Ask>,
     /// The files that a web page asked for are to be joined.
     #[cfg(target_arch = "wasm32")]
     joining: bool,
@@ -186,6 +212,8 @@ impl App {
             show_controls: false,
             toast: None,
             offer: None,
+            sources: Vec::new(),
+            ask: None,
             #[cfg(target_arch = "wasm32")]
             joining: false,
             watch: Watch::new(&cc.egui_ctx),
@@ -197,7 +225,16 @@ impl App {
             #[cfg(feature = "script")]
             script: crate::script::Script::from_env(),
         };
-        if join {
+        app.find_sources();
+        if files.is_empty()
+            && let Some(path) = config
+        {
+            match Config::load(&path) {
+                Ok(c) if c.source.is_some() => app.open_source(&cc.egui_ctx, &c, false),
+                Ok(c) => app.toast = Some((format!("{} has no [source] to load from", c.name), 6.0)),
+                Err(e) => app.toast = Some((e, 6.0)),
+            }
+        } else if join {
             app.open_joined(&cc.egui_ctx, files, config);
         } else {
             app.open_all(&cc.egui_ctx, files, config);
@@ -237,11 +274,75 @@ impl App {
         let body = Body::Loading(Instant::now(), load(ctx, files.clone(), how));
         let (id, plots, path) = (self.next_id, PlotState::default(), files[0].clone());
         let joined = if files.len() > 1 { files } else { Vec::new() };
-        let tab = Tab { id, path, joined, body, plots, config, stamp: None, failing: false, next: None };
+        let (source, rest) = (None, ((0.0, 0.0), 0.0));
+        let tab = Tab { id, path, joined, body, plots, config, source, rest, stamp: None, failing: false, next: None };
         self.next_id += 1;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         id
+    }
+
+    fn find_sources(&mut self) {
+        if !WEB {
+            self.sources = config::available(None).0.into_iter().filter(|c| c.source.is_some()).collect();
+        }
+    }
+
+    /// Loads from a server, after a dialog if there is something to choose.
+    fn open_source(&mut self, ctx: &egui::Context, config: &Config, again: bool) {
+        self.ask = Ask::new(config, self.settings.sources.get(&config.name), again);
+        if let Some(request) = self.ask.as_ref().and_then(Ask::settled) {
+            self.ask = None;
+            self.open_request(ctx, request);
+        }
+    }
+
+    fn open_request(&mut self, ctx: &egui::Context, request: Request) {
+        if let Some(i) = self.tabs.iter().position(|t| t.source.as_ref() == Some(&request)) {
+            self.active = i;
+            return;
+        }
+        self.settings.sources.insert(request.name.clone(), request.values.clone());
+        let tab = Tab {
+            id: self.next_id,
+            path: request.path(),
+            joined: Vec::new(),
+            body: Body::Failed(String::new()),
+            plots: PlotState::default(),
+            config: Some(request.config.clone()),
+            source: Some(request),
+            rest: ((0.0, 0.0), 0.0),
+            stamp: None,
+            failing: false,
+            next: None,
+        };
+        let body = Body::Loading(Instant::now(), tab.load(ctx, tab.first_open(), true));
+        self.next_id += 1;
+        self.tabs.push(Tab { body, ..tab });
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Asks the server for more once the view rests beyond what is there.
+    fn load_more(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.next.is_none() && !t.failing) else { return };
+        let Body::Ready(doc) = &tab.body else { return };
+        let part = doc.feed.as_ref().zip(doc.moments(doc.view)).and_then(|(f, view)| f.missing(view, source::now()));
+        let Some(part) = part else { return };
+        let (now, held) = ctx.input(|i| (i.time, i.pointer.any_down()));
+        if tab.rest.0 != doc.view || held {
+            tab.rest = (doc.view, now);
+        }
+        if now - tab.rest.1 < 0.3 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        let Some(mut feed) = doc.feed.clone() else { return };
+        let how = Open::Again(Box::new(doc.arrangement()));
+        let more = in_background(ctx, move || {
+            feed.load(part).map_err(|text| Failure { text, unreadable: true })?;
+            feed.read(&how)
+        });
+        tab.next = Some((doc.revision, more));
     }
 
     fn act(&mut self, ctx: &egui::Context, act: Act) {
@@ -285,7 +386,10 @@ impl App {
     /// The tabs with the same columns as this one, if there are several.
     fn alike(&self, i: usize) -> Vec<u64> {
         let Some(doc) = self.tabs[i].doc() else { return Vec::new() };
-        let alike = self.tabs.iter().filter(|t| t.doc().is_some_and(|d| d.joins_with(doc)));
+        if self.tabs[i].source.is_some() {
+            return Vec::new();
+        }
+        let alike = self.tabs.iter().filter(|t| t.source.is_none() && t.doc().is_some_and(|d| d.joins_with(doc)));
         let alike: Vec<u64> = alike.map(|t| t.id).collect();
         if alike.len() > 1 { alike } else { Vec::new() }
     }
@@ -360,7 +464,7 @@ impl App {
             tab.body = match rx.try_recv() {
                 Ok((stamp, Ok(doc))) => {
                     tab.stamp = stamp;
-                    if tab.joined.is_empty() {
+                    if tab.joined.is_empty() && tab.source.is_none() {
                         self.settings.remember(&tab.path);
                     }
                     Body::Ready(Box::new(doc))
@@ -396,7 +500,7 @@ impl App {
             let Some((started, rx)) = &tab.next else {
                 if changed.contains(&tab.files()) {
                     let how = if let Body::Ready(d) = &tab.body { Open::Again(Box::new(d.arrangement())) } else { how };
-                    tab.next = Some((revision, load(ctx, tab.files(), how)));
+                    tab.next = Some((revision, tab.load(ctx, how, false)));
                 }
                 continue;
             };
@@ -427,19 +531,21 @@ impl App {
                 }
                 (Err(e), Body::Ready(_)) => {
                     if !std::mem::replace(&mut tab.failing, true) {
-                        let text = format!("Could not reload {}: {}", tab.title(), e.text);
+                        let what = if tab.source.is_some() { "load more of" } else { "reload" };
+                        let text = format!("Could not {what} {}: {}", tab.title(), e.text);
                         self.toast = Some((text, ctx.input(|i| i.time) + 4.0));
                     }
                 }
                 (Err(e), body) => *body = Body::Failed(e.text),
             }
         }
-        let idle = |t: &&Tab| t.next.is_none() && !matches!(t.body, Body::Loading(..));
+        self.load_more(ctx);
+        let idle = |t: &&Tab| t.source.is_none() && t.next.is_none() && !matches!(t.body, Body::Loading(..));
         self.watch.set(self.tabs.iter().filter(idle).map(|t| (t.files(), t.stamp)).collect());
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.save_as.is_some() || self.show_controls {
+        if self.save_as.is_some() || self.show_controls || self.ask.is_some() {
             return;
         }
         let press = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
@@ -527,17 +633,43 @@ impl App {
             Body::Ready(d) => d.config.path.clone().map_or(Open::Matching, Open::Config),
             _ => tab.first_open(),
         };
-        tab.body = Body::Loading(Instant::now(), load(ctx, tab.files(), how));
-        (tab.plots, tab.next) = (PlotState::default(), None);
+        tab.body = Body::Loading(Instant::now(), tab.load(ctx, how, true));
+        (tab.plots, tab.next, tab.failing) = (PlotState::default(), None, false);
+    }
+
+    /// What the button in the bar opens. Without sources, there is nothing to choose.
+    fn open_menu(&mut self, ui: &mut Ui, theme: &Theme) {
+        let ctx = ui.ctx().clone();
+        if self.sources.is_empty() {
+            if ui.button("Open").on_hover_text(shortcut("O")).clicked() {
+                self.open_dialog(&ctx, false);
+            }
+            return;
+        }
+        let mut chosen = None;
+        ui.menu_button("Open", |ui| {
+            ui.set_min_width(210.0);
+            if ui.add(Button::new("Files …").shortcut_text(shortcut("O"))).clicked() {
+                self.open_dialog(&ctx, false);
+            }
+            ui.separator();
+            heading(ui, theme, "Sources");
+            for c in &self.sources {
+                if ui.button(&c.name).clicked() {
+                    chosen = Some(c.clone());
+                }
+            }
+        });
+        if let Some(c) = chosen {
+            self.open_source(&ctx, &c, false);
+        }
     }
 
     fn top_bar(&mut self, ui: &mut Ui, theme: &Theme) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if ui.button("Open").on_hover_text(shortcut("O")).clicked() {
-                self.open_dialog(&ctx, false);
-            }
+            self.open_menu(ui, theme);
             if !self.settings.layout.metrics().column
                 && let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
                 && doc.x.is_some()
@@ -551,8 +683,8 @@ impl App {
             let mut act = None;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.menus(ui, theme);
-                if let Some(Tab { body: Body::Ready(doc), .. }) = self.tabs.get(self.active) {
-                    status(doc, ui, theme);
+                if let Some(Tab { body: Body::Ready(doc), source, next, .. }) = self.tabs.get(self.active) {
+                    status(doc, source.is_some() && next.is_some(), ui, theme);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     egui::ScrollArea::horizontal()
@@ -709,7 +841,7 @@ impl App {
             if c.csv == doc.config.csv {
                 doc.apply(c);
             } else if let Some(p) = c.path {
-                tab.body = Body::Loading(Instant::now(), load(ui.ctx(), tab.files(), Open::Config(p)));
+                tab.body = Body::Loading(Instant::now(), tab.load(ui.ctx(), Open::Config(p), false));
             }
             (tab.plots, tab.next) = (PlotState::default(), None);
         } else if reload {
@@ -722,6 +854,7 @@ impl App {
         let Some(Tab { body: Body::Ready(doc), .. }) = self.tabs.get_mut(self.active) else { return };
         let mut done = false;
         let mut save = false;
+        let mut found = false;
         let safe: String = name.trim().chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
         // Saving under the current name updates that file, wherever it is.
         let target = match &doc.config.path {
@@ -764,6 +897,7 @@ impl App {
                     // A reload that is under way still has the old config.
                     doc.revision += 1;
                     (doc.configs, _) = config::available(Some(&doc.path));
+                    found = true;
                     format!("Saved {}", target.display())
                 }
                 Err(e) => format!("Could not save {}: {e}", target.display()),
@@ -774,10 +908,32 @@ impl App {
         if done || modal.should_close() {
             self.save_as = None;
         }
+        if found {
+            self.find_sources();
+        }
+    }
+
+    fn source_dialog(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(ask) = &mut self.ask else { return };
+        let modal = dialog(ctx, "source").show(ctx, |ui| ask.show(ui, theme, primary(theme, "Load")));
+        let closed = modal.should_close();
+        match modal.inner {
+            Some(ask::Answer::Open(request)) => {
+                if let Err(e) = ask.keep_secrets() {
+                    self.toast = Some((format!("Could not keep what is secret: {e}"), ctx.input(|i| i.time) + 6.0));
+                }
+                self.ask = None;
+                self.open_request(ctx, request);
+            }
+            Some(ask::Answer::Cancel) => self.ask = None,
+            None if closed => self.ask = None,
+            None => {}
+        }
     }
 
     fn overlays(&mut self, ctx: &egui::Context, theme: &Theme) {
         self.save_dialog(ctx, theme);
+        self.source_dialog(ctx, theme);
         if self.show_controls {
             let modal = dialog(ctx, "controls").show(ctx, |ui| {
                 ui.set_width(430.0);
@@ -853,12 +1009,15 @@ impl App {
     fn welcome(&mut self, ui: &mut Ui, theme: &Theme) {
         const ROW: f32 = 30.0;
         let mut pick = None;
+        let mut ask = None;
         #[cfg(target_arch = "wasm32")]
         let (heading, files) = ("Samples", crate::web::samples());
         #[cfg(not(target_arch = "wasm32"))]
         let (heading, files) = ("Recent", self.settings.recent.clone());
         let rows = files.len() as f32;
-        let height = 260.0 + if rows > 0.0 { 44.0 + rows * ROW } else { 0.0 } + if WEB { 54.0 } else { 0.0 };
+        let sources = self.sources.len() as f32;
+        let height = if sources > 0.0 { 44.0 + sources * ROW } else { 0.0 };
+        let height = height + 260.0 + if rows > 0.0 { 44.0 + rows * ROW } else { 0.0 } + if WEB { 54.0 } else { 0.0 };
         ui.vertical_centered(|ui| {
             ui.add_space(((ui.available_height() - height) * 0.42).max(8.0));
             ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::Vec2::splat(LOGO as f32)));
@@ -880,6 +1039,19 @@ impl App {
             if join.on_hover_text(hint).clicked() {
                 self.open_dialog(&ui.ctx().clone(), true);
             }
+            if sources > 0.0 {
+                ui.add_space(26.0);
+                ui.label(RichText::new("Sources").font(medium(12.0)).color(theme.overlay));
+                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for c in &self.sources {
+                    let server = c.source.as_ref().and_then(|s| source::origin(s.url.first()?)).unwrap_or_default();
+                    let server = server.split_once("://").map_or(server, |s| s.1);
+                    if entry(ui, theme, ROW, &c.name, server) {
+                        ask = Some(c.clone());
+                    }
+                }
+            }
             if rows > 0.0 {
                 ui.add_space(26.0);
                 ui.label(RichText::new(heading).font(medium(12.0)).color(theme.overlay));
@@ -888,20 +1060,10 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for p in &files {
-                    let (row, r) = ui.allocate_exact_size(vec2(440.0, ROW), Sense::click());
-                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let folder = p.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+                    if entry(ui, theme, ROW, &title(p), &folder) {
                         pick = Some(p.clone());
                     }
-                    if ui.rect_contains_pointer(row) {
-                        ui.painter().rect_filled(row, 6.0, theme.surface0);
-                    }
-                    let name = names::cut(ui, title(p), medium(13.0), theme.text, 260.0);
-                    let at = |x: f32, g: &egui::Galley| pos2(x, row.center().y - g.size().y / 2.0);
-                    let room = row.width() - name.size().x - 44.0;
-                    ui.painter().galley(at(row.left() + 12.0, &name), name, theme.text);
-                    let folder = p.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
-                    let folder = names::cut(ui, folder.into_owned(), FontId::proportional(12.0), theme.overlay, room);
-                    ui.painter().galley(at(row.right() - 12.0 - folder.size().x, &folder), folder, theme.overlay);
                 }
                 if WEB {
                     ui.add_space(18.0);
@@ -911,8 +1073,25 @@ impl App {
         });
         if let Some(p) = pick {
             self.open(&ui.ctx().clone(), p, None);
+        } else if let Some(c) = ask {
+            self.open_source(&ui.ctx().clone(), &c, false);
         }
     }
+}
+
+/// A line of the start page: a name, and where it is. Returns whether it was clicked.
+fn entry(ui: &mut Ui, theme: &Theme, height: f32, name: &str, place: &str) -> bool {
+    let (row, r) = ui.allocate_exact_size(vec2(440.0, height), Sense::click());
+    if ui.rect_contains_pointer(row) {
+        ui.painter().rect_filled(row, 6.0, theme.surface0);
+    }
+    let name = names::cut(ui, name.to_owned(), medium(13.0), theme.text, 260.0);
+    let at = |x: f32, g: &egui::Galley| pos2(x, row.center().y - g.size().y / 2.0);
+    let room = row.width() - name.size().x - 44.0;
+    ui.painter().galley(at(row.left() + 12.0, &name), name, theme.text);
+    let place = names::cut(ui, place.to_owned(), FontId::proportional(12.0), theme.overlay, room);
+    ui.painter().galley(at(row.right() - 12.0 - place.size().x, &place), place, theme.overlay);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// Says why a file did not open. Returns whether to try again and whether to close it.
@@ -1025,6 +1204,17 @@ fn load(ctx: &egui::Context, files: Vec<PathBuf>, how: Open) -> Loaded {
     rx
 }
 
+/// Loads what is not in files.
+fn in_background(ctx: &egui::Context, load: impl FnOnce() -> Result<Doc, Failure> + Send + 'static) -> Loaded {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send((None, load()));
+        ctx.request_repaint();
+    });
+    rx
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load(ctx: &egui::Context, files: Vec<PathBuf>, how: Open) -> Loaded {
     let (tx, rx) = mpsc::channel();
@@ -1061,7 +1251,7 @@ fn reveal(dir: &Path) {
 }
 
 /// What is known about the file, laid out from the right.
-fn status(doc: &Doc, ui: &mut Ui, theme: &Theme) {
+fn status(doc: &Doc, loading: bool, ui: &mut Ui, theme: &Theme) {
     let f = &doc.table.format;
     let delimiter = match f.delimiter {
         b'\t' => "tab".into(),
@@ -1074,7 +1264,7 @@ fn status(doc: &Doc, ui: &mut Ui, theme: &Theme) {
         format!("{} files", doc.joined),
         format!("{delimiter} separated"),
     ];
-    if doc.joined == 1 {
+    if doc.joined == 1 || doc.feed.is_some() {
         parts.remove(2);
     }
     if f.decimal == b',' {
@@ -1098,7 +1288,8 @@ fn status(doc: &Doc, ui: &mut Ui, theme: &Theme) {
     parts.push(format!("loaded in {} ms", doc.load_time.as_millis()));
     let faint = |t: String| egui::Label::new(RichText::new(t).size(12.0).color(theme.overlay));
     ui.add_space(8.0);
-    ui.add(faint(parts[0].clone())).on_hover_text(parts.join("\n"));
+    let first = if loading { "Loading …".to_owned() } else { parts[0].clone() };
+    ui.add(faint(first)).on_hover_text(parts.join("\n"));
     let mut notes: Vec<&str> = doc.messages.iter().map(String::as_str).collect();
     notes.extend(doc.x.as_ref().and_then(|x| x.note.as_deref()));
     if let Some(first) = notes.first() {
@@ -1169,6 +1360,7 @@ impl eframe::App for App {
             let mut column = self.settings.names_width.unwrap_or(names::COLUMN);
             let frame = egui::Frame::new().fill(window);
             let tab_title = tab.title();
+            let place = tab.source.as_ref().map_or(&tab.path, |s| &s.config).clone();
             let view = egui::CentralPanel::default().frame(frame).show(ui, |ui| match &mut tab.body {
                 // Most files are there before a spinner would do more than flicker.
                 Body::Loading(since, _) if since.elapsed().as_millis() < 150 => {
@@ -1177,12 +1369,17 @@ impl eframe::App for App {
                 Body::Loading(..) => {
                     ui.centered_and_justified(|ui| ui.add(egui::Spinner::new().size(28.0).color(theme.accent())));
                 }
-                Body::Failed(e) => (again, close) = failure(ui, theme, &tab_title, &tab.path, e),
+                Body::Failed(e) => (again, close) = failure(ui, theme, &tab_title, &place, e),
                 Body::Ready(doc) if doc.x.is_none() => names::choose_x(doc, ui, theme),
                 Body::Ready(doc) => plots::show(doc, &mut tab.plots, ui, &env, &mut column),
             });
             self.copy_picture(&ctx, view.response.rect);
-            if again {
+            let request = self.tabs[self.active].source.clone().filter(|_| again);
+            if let Some(config) = request.and_then(|r| Config::load(&r.config).ok()) {
+                // Something about it was wrong, such as the password.
+                self.close(self.active);
+                self.open_source(&ctx, &config, true);
+            } else if again {
                 self.reload(&ctx);
             } else if close {
                 self.close(self.active);
