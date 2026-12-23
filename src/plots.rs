@@ -8,7 +8,7 @@ use crate::{
     events,
     gpu::{Block, Fill, Gpu, Line, Scene},
     layout::{Layout, Metrics, medium},
-    names,
+    limits, names,
     theme::Theme,
 };
 use eframe::{
@@ -97,6 +97,12 @@ impl View {
 }
 
 impl PlotState {
+    /// To be called before a jump.
+    pub fn jump_from(&mut self, doc: &mut Doc) {
+        self.land(doc);
+        self.jump = Some(View::of(doc));
+    }
+
     /// Finishes an animation at once, before something else moves the view.
     pub fn land(&mut self, doc: &mut Doc) {
         let Some(g) = self.glide.take() else { return };
@@ -198,9 +204,12 @@ fn limit_x(doc: &Doc, want: Range) -> Range {
 pub fn go_to(doc: &mut Doc, st: &mut PlotState, part: Range) {
     let Some(x) = &doc.x else { return };
     let around = ((part.1 - part.0) * 1.5).max(x.step * 60.0);
-    st.land(doc);
-    st.jump = Some(View::of(doc));
-    doc.view = limit_x(doc, (part.0 - around, part.1 + around));
+    look_at(doc, st, (part.0 - around, part.1 + around));
+}
+
+pub fn look_at(doc: &mut Doc, st: &mut PlotState, view: Range) {
+    st.jump_from(doc);
+    doc.view = limit_x(doc, limits::ordered(view));
 }
 
 pub fn reset(doc: &mut Doc, st: &mut PlotState) {
@@ -301,7 +310,7 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let x_axis = Rect::from_min_max(pos2(x0, full.bottom() - m.x_axis), pos2(x1, full.bottom()));
     paint_cards(ui, env, &m, &rects, body.with_min_y(full.top()), full);
 
-    let hover = interact(doc, st, ui, &rects, x_axis).filter(|_| !env.clean);
+    let hover = interact(doc, st, ui, env.theme, &rects, x_axis).filter(|_| !env.clean);
 
     let width = ((x1 - x0) * ppp).round() as u32;
     settle_views(doc, st, ui, env, width);
@@ -326,6 +335,7 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     });
     paint_x_axis(doc, ui, env, &rects, x_axis, full, pill);
     paint_events(doc, st, ui, env, &rects, &map, ppp);
+    paint_jumps(doc, ui, env, &rects, &map, ppp);
     if let Some(part) = st.mark.take().filter(|_| !env.clean) {
         paint_mark(ui, env, &rects, &map, ppp, part);
     }
@@ -455,7 +465,14 @@ fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, m: &Metrics, snap: impl Fn(f
 
 // ---------------------------------------------------------------- input
 
-fn interact(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: Rect) -> Option<(Target, Pos2)> {
+fn interact(
+    doc: &mut Doc,
+    st: &mut PlotState,
+    ui: &Ui,
+    theme: &Theme,
+    rects: &[PlotRects],
+    x_axis: Rect,
+) -> Option<(Target, Pos2)> {
     let (scrolls, held) = ui.input(|i| {
         let scrolls = i.smooth_scroll_delta() != egui::Vec2::ZERO || i.zoom_delta() != 1.0;
         (scrolls, i.pointer.any_down() || i.pointer.any_released())
@@ -489,6 +506,11 @@ fn interact(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_a
     for (target, rect) in areas {
         let r = ui.interact(rect, base.with(target), Sense::click_and_drag());
         act(doc, st, ui, rects, x_axis, target, &r);
+        match target {
+            Target::X => limits::x_card(doc, st, theme, &r),
+            Target::Y(p, side) => limits::y_card(doc, st, theme, &r, p, side),
+            Target::Plot(_) => {}
+        }
         if let Some(pos) = r.hover_pos().filter(|p| rect.contains(*p)) {
             hover = Some((target, pos));
         }
@@ -663,9 +685,11 @@ fn line_y(doc: &Doc, p: usize, r: &PlotRects, c: &Channel, row: usize) -> f32 {
 // ---------------------------------------------------------------- painting
 
 fn axis_label(doc: &Doc, p: usize, side: Side) -> String {
-    if let Some(l) = &doc.plots[p].axes[side as usize].label {
-        return l.get().to_owned();
-    }
+    let own = doc.plots[p].axes[side as usize].label.as_ref();
+    own.map_or_else(|| axis_units(doc, p, side), |l| l.get().to_owned())
+}
+
+pub fn axis_units(doc: &Doc, p: usize, side: Side) -> String {
     let mut units: Vec<&str> = Vec::new();
     for c in doc.channels.iter().filter(|c| c.on(p) && c.side == side && c.style.on_axis() && c.shown().is_some()) {
         if !units.contains(&c.unit.as_str()) && !c.unit.is_empty() {
@@ -1026,6 +1050,20 @@ fn paint_events(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, rects: &[
             let hovered = names::react(doc, st, ui, tag, None, ("event", i, n), i);
             painter.rect_filled(tag, 4.0, t.plot.lerp_to_gamma(color, if hovered { 0.3 } else { 0.18 }));
             painter.with_clip_rect(tag).galley(tag.min + vec2(6.0, (17.0 - text.size().y) / 2.0), text, ink);
+        }
+    }
+}
+
+/// Dashed lines where the clock was set back.
+fn paint_jumps(doc: &Doc, ui: &Ui, env: &Env, rects: &[PlotRects], map: &XMap, ppp: f32) {
+    for (at, _) in doc.x.iter().flat_map(|x| &x.jumps) {
+        for r in rects {
+            let x = r.area.left() + map.px(*at) as f32 / ppp;
+            if r.area.x_range().contains(x) {
+                let line = [pos2(x, r.area.top()), pos2(x, r.area.bottom())];
+                let stroke = Stroke::new(1.0, env.theme.warning().gamma_multiply(0.8));
+                ui.painter().extend(egui::Shape::dashed_line(&line, stroke, 5.0, 4.0));
+            }
         }
     }
 }

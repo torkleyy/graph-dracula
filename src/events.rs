@@ -16,7 +16,8 @@ const MOST: usize = 100_000;
 const ROW: f32 = 22.0;
 
 pub struct Event {
-    channel: usize,
+    /// None if the clock was set back, by as many seconds as `value` says.
+    channel: Option<usize>,
     bit: Option<u8>,
     value: f64,
     /// Where on the x axis. Events of that style have no length.
@@ -36,14 +37,15 @@ pub struct State {
 
 /// Whether there is something to list.
 pub fn possible(doc: &Doc) -> bool {
-    let sorted = doc.x.as_ref().is_some_and(|x| x.sorted);
-    sorted && doc.channels.iter().any(|c| !c.style.on_axis() && c.shown().is_some())
+    let Some(x) = doc.x.as_ref().filter(|x| x.sorted) else { return false };
+    !x.jumps.is_empty() || doc.channels.iter().any(|c| !c.style.on_axis() && c.shown().is_some())
 }
 
 /// Everything but the resting states, in the order in which it began.
 fn collect(doc: &Doc) -> Vec<Event> {
     let Some(x) = &doc.x else { return Vec::new() };
-    let mut list: Vec<Event> = Vec::new();
+    let jump = |(at, by): &(f64, f64)| Event { channel: None, bit: None, value: *by, span: (*at, *at) };
+    let mut list: Vec<Event> = x.jumps.iter().map(jump).collect();
     for (channel, c) in doc.channels.iter().enumerate() {
         let Some(cache) = c.shown() else { continue };
         for lane in &cache.lanes {
@@ -59,7 +61,7 @@ fn collect(doc: &Doc) -> Vec<Event> {
                 }
                 let from = x.values[*row as usize];
                 let to = if c.style == Style::Events { from } else { end(n) };
-                list.push(Event { channel, bit: lane.bit, value: *value, span: (from, to) });
+                list.push(Event { channel: Some(channel), bit: lane.bit, value: *value, span: (from, to) });
             }
         }
     }
@@ -74,8 +76,8 @@ fn join_slots(doc: &Doc, list: Vec<Event>) -> Vec<Event> {
     let mut open: std::collections::HashMap<(&str, u64), usize> = Default::default();
     let mut out: Vec<Event> = Vec::with_capacity(list.len());
     for e in list {
-        let c = &doc.channels[e.channel];
-        if let Some(table) = c.lookup.as_deref().filter(|_| c.style == Style::State) {
+        let c = e.channel.map(|i| &doc.channels[i]).filter(|c| c.style == Style::State);
+        if let Some(table) = c.and_then(|c| c.lookup.as_deref()) {
             let key = (table, e.value.to_bits());
             if let Some(before) = open.get(&key).map(|i| &mut out[*i])
                 && before.span.1 >= e.span.0
@@ -91,29 +93,44 @@ fn join_slots(doc: &Doc, list: Vec<Event>) -> Vec<Event> {
     out
 }
 
+fn channel<'a>(doc: &'a Doc, e: &Event) -> Option<&'a Channel> {
+    e.channel.map(|i| &doc.channels[i])
+}
+
 fn text(doc: &Doc, e: &Event) -> String {
-    let c = &doc.channels[e.channel];
+    let Some(c) = channel(doc, e) else {
+        return format!("Clock set back by {}", axis::duration(e.value));
+    };
     match e.bit {
         Some(bit) => {
             let state = c.bit_state(bit, true).map(|s| format!(": {s}")).unwrap_or_default();
             c.bit_name(bit) + &state
         }
+        None if is_plain_switch(doc, c, e) => c.name.clone(),
         None => plots::describe(doc, c, e.value),
     }
 }
 
-fn detail<'a>(doc: &'a Doc, e: &Event) -> Option<&'a str> {
-    doc.detail(&doc.channels[e.channel], e.value).filter(|_| e.bit.is_none())
+/// The value of a switch without texts says no more than that it is on.
+fn is_plain_switch(doc: &Doc, c: &Channel, e: &Event) -> bool {
+    let switch = |c: &Channel| c.shown().is_some_and(|s| s.lanes.iter().any(|l| s.is_switch(l)));
+    c.style == Style::State && switch(c) && doc.label(c, e.value).is_none()
 }
 
-fn name<'a>(c: &'a Channel, e: &Event) -> &'a str {
+fn detail<'a>(doc: &'a Doc, e: &Event) -> Option<&'a str> {
+    doc.detail(channel(doc, e)?, e.value).filter(|_| e.bit.is_none())
+}
+
+fn name<'a>(doc: &'a Doc, e: &Event) -> &'a str {
     // The name of a bit usually says enough.
-    if e.bit.is_some_and(|b| c.bits.contains_key(&b)) { "" } else { &c.name }
+    let named = |c: &&Channel| e.bit.is_some_and(|b| c.bits.contains_key(&b)) || is_plain_switch(doc, c, e);
+    let c = channel(doc, e).filter(|c| !named(c));
+    c.map_or("", |c| &c.name)
 }
 
 fn matches(doc: &Doc, e: &Event, needle: &str) -> bool {
     let has = |s: &str| s.to_lowercase().contains(needle);
-    has(&doc.channels[e.channel].name) || has(&text(doc, e)) || detail(doc, e).is_some_and(has)
+    channel(doc, e).is_some_and(|c| has(&c.name)) || has(&text(doc, e)) || detail(doc, e).is_some_and(has)
 }
 
 /// The list, for a panel below the plots. Returns whether to close it.
@@ -156,7 +173,7 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme) -> bo
             paint(doc, st.row, e, ui, theme, row, r.hovered());
             if r.hovered() {
                 st.mark = Some(e.span);
-                st.focus = Some(e.channel);
+                st.focus = e.channel;
             }
             if r.clicked() {
                 go = Some(e.span);
@@ -174,7 +191,6 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme) -> bo
 
 fn paint(doc: &Doc, cursor: Option<usize>, e: &Event, ui: &Ui, theme: &Theme, row: Rect, hovered: bool) {
     let Some(x) = &doc.x else { return };
-    let c = &doc.channels[e.channel];
     let now = cursor.and_then(|row| x.values.get(row)).is_some_and(|at| (e.span.0..=e.span.1).contains(at));
     if hovered || now {
         let strength = if hovered { 0.9 } else { 0.5 };
@@ -202,9 +218,10 @@ fn paint(doc: &Doc, cursor: Option<usize>, e: &Event, ui: &Ui, theme: &Theme, ro
     };
     put(length, small(), theme.subtext, 86.0);
     let mut text = text(doc, e);
-    let name = name(c, e);
+    let name = name(doc, e);
     let dot = pos2(left + 4.0, row.center().y);
-    ui.painter().circle_filled(dot, 3.5, theme.ink(c.lane_ink(e.bit)));
+    let ink = channel(doc, e).map_or(theme.warning(), |c| theme.ink(c.lane_ink(e.bit)));
+    ui.painter().circle_filled(dot, 3.5, ink);
     left += 16.0;
     let mut put = |text: String, color| {
         let room = row.right() - left - 8.0;

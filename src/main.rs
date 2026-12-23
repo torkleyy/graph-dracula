@@ -12,6 +12,7 @@ mod expr;
 mod gpu;
 mod icon;
 mod layout;
+mod limits;
 mod names;
 mod par;
 mod plots;

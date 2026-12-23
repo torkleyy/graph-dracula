@@ -59,6 +59,7 @@ You can also drop files onto the window. Several files open as tabs.
 | ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
 | ⌘/Ctrl + E | List the events |
 | Ctrl + Tab | Next file, with Shift the previous one |
+| Right-click an axis | Type exact limits; time zone and clock of the x axis |
 | Click a name | Edit the channel: colour, formula, unit, style, axis |
 | Click a swatch | Show or hide the channel |
 | Click the name of the x axis | Use another column |
@@ -91,6 +92,10 @@ columns = ["voltage", "current"]
 delimiter = ";"
 decimal = ","
 header = true
+
+[time]                              # optional
+zone = "local"                      # or "utc", "+02:00"; otherwise as in the file
+shift = "-1h"                       # corrects a clock that was wrong
 
 [[plot]]                            # one per plot, from top to bottom
 height = 1.5                        # relative to the others
@@ -135,6 +140,9 @@ A config can also
 - **say more about a code**: `21 = { text = "Overcurrent", detail = "Check the wiring" }`. The list of events shows it.
 - **have texts in several languages**: `name = { en = "Supply air", de = "Zuluft" }`, and in the same way for labels,
   bits and lookups. The system decides, or `language = "de"` in `settings.toml`.
+
+Times that jump back are either sorted, if the rows are out of order, or go on where the clock was set back. The
+data decides, or `backwards = "sort"` or `"continue"` under `[time]`.
 
 ### Formulas
 

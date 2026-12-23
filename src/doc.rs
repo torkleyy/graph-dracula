@@ -1,14 +1,17 @@
 //! One open file: its data, x axis, channels and plots.
 
 use crate::{
-    axis::XKind,
-    config::{self, AxisConfig, BitDetails, ChannelConfig, Config, Entry, Match, Names, PlotConfig, Side, Style, Text},
+    axis::{self, XKind},
+    config::{
+        self, AxisConfig, BitDetails, ChannelConfig, Config, Entry, Match, Names, PlotConfig, Side, Style, Text,
+        TimeConfig,
+    },
     csv::{self, Data, Table},
     expr::{self, Expr, Scope},
     par,
     series::{self, Runs, Series},
     theme::Ink,
-    time::{SEC, Stamp},
+    time::{self, Backwards, SEC, Stamp, Zone},
 };
 use std::{
     cmp::Reverse,
@@ -46,6 +49,10 @@ pub struct XAxis {
     pub note: Option<String>,
     /// The file spells out UTC offsets.
     pub zoned: bool,
+    /// Times jump back somewhere in the file.
+    pub turned: bool,
+    /// Where the clock was set back, in seconds, if time goes on there.
+    pub jumps: Vec<(f64, f64)>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -207,6 +214,8 @@ pub struct Doc {
     pub plots: Vec<Plot>,
     lookups: BTreeMap<String, HashMap<i64, Entry>>,
     pub configs: Vec<Config>,
+    /// How to read the times: as the config says, until changed by hand.
+    pub time: TimeConfig,
     /// The config in use, or an empty one for the automatic layout.
     pub config: Config,
     pub messages: Vec<String>,
@@ -377,7 +386,7 @@ fn median_step(x: &[f64]) -> f64 {
     d.get(d.len() / 2).copied().unwrap_or(1.0)
 }
 
-fn build_x(t: &Table, stats: &[Stats], source: XSource) -> Result<XAxis, String> {
+fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Result<XAxis, String> {
     let mut x = XAxis {
         source,
         name: "Row".into(),
@@ -390,8 +399,10 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource) -> Result<XAxis, String>
         decimals: 0,
         note: None,
         zoned: false,
+        turned: false,
+        jumps: Vec::new(),
     };
-    let (ns, offset, dated): (Vec<i64>, i32, bool) = match source {
+    let (mut ns, offset, dated): (Vec<i64>, i32, bool) = match source {
         XSource::Row => {
             x.values = Arc::new((0..t.rows).map(|i| i as f64).collect());
             return Ok(x);
@@ -454,10 +465,29 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource) -> Result<XAxis, String>
         }
     };
 
+    if let Some(shift) = time.shift.filter(|_| dated) {
+        ns.iter_mut().filter(|v| **v != i64::MIN).for_each(|v| *v = v.saturating_add(shift.0));
+    }
     let mut keep: Vec<u32> = (0..ns.len() as u32).filter(|i| ns[*i as usize] != i64::MIN).collect();
     let skipped = ns.len() - keep.len();
+    x.turned = keep.windows(2).any(|w| ns[w[0] as usize] > ns[w[1] as usize]);
+    let mut ordered = !x.turned;
+    let mut jumps = Vec::new();
+    if x.turned {
+        let mut kept: Vec<i64> = keep.iter().map(|i| ns[*i as usize]).collect();
+        if time.backwards.unwrap_or_else(|| time::choose(&kept)) == Backwards::Continue {
+            let seconds: Vec<f64> = kept.iter().map(|v| v.abs_diff(kept[0]) as f64 / SEC as f64).collect();
+            jumps = time::go_on(&mut kept, (median_step(&seconds) * SEC as f64) as i64);
+            keep.iter().zip(kept).for_each(|(i, v)| ns[*i as usize] = v);
+            let by = axis::duration((jumps[0].by as f64 / SEC as f64).round());
+            x.note = Some(match jumps.len() {
+                1 => format!("The clock was set back by {by}; time goes on there"),
+                n => format!("The clock was set back {n} times, first by {by}; time goes on there"),
+            });
+            ordered = true;
+        }
+    }
     let at = |i: &u32| ns[*i as usize];
-    let ordered = keep.windows(2).all(|w| at(&w[0]) <= at(&w[1]));
     if !ordered {
         keep.sort_by_key(at);
         x.note = Some("Rows were sorted by time".into());
@@ -469,7 +499,9 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource) -> Result<XAxis, String>
     let base_ns = if dated { keep.first().map_or(0, |i| at(i).div_euclid(SEC) * SEC) } else { 0 };
     // No time is before the base, and the distance may be too large for i64.
     let values: Vec<f64> = keep.iter().map(|i| at(i).abs_diff(base_ns) as f64 / SEC as f64).collect();
-    x.kind = XKind::Time { base_ns, offset, dated };
+    x.jumps = jumps.iter().map(|j| (values[j.row], j.by as f64 / SEC as f64)).collect();
+    let zone = time.zone.filter(|_| dated).unwrap_or(Zone::Fixed(offset));
+    x.kind = XKind::Time { base_ns, zone, dated };
     x.step = median_step(&values);
     x.values = Arc::new(values);
     x.order = (!ordered || skipped > 0).then_some(keep);
@@ -566,6 +598,7 @@ pub struct Arrangement {
     /// The channels and plots, if they differ from what `config` says.
     edited: Option<(Vec<NamedChannel>, Vec<Plot>)>,
     x: Option<Vec<String>>,
+    time: TimeConfig,
 }
 
 /// Why a file did not open.
@@ -653,6 +686,7 @@ impl Doc {
             lookups: BTreeMap::new(),
             configs,
             config: Config::default(),
+            time: TimeConfig::default(),
             messages: Vec::new(),
             load_time: Duration::ZERO,
             untouched: Vec::new(),
@@ -682,7 +716,8 @@ impl Doc {
             self.messages.push(format!("The config wants “{x}” as x axis, but the file has no such column"));
         }
         let source = wanted.map(XSource::Column).or_else(|| detect_x(&self.table, &self.stats));
-        self.x = source.and_then(|s| build_x(&self.table, &self.stats, s).ok());
+        self.time = config.time.clone();
+        self.x = source.and_then(|s| build_x(&self.table, &self.stats, s, &self.time).ok());
         self.lookups = config
             .lookups
             .iter()
@@ -710,6 +745,7 @@ impl Doc {
             config: self.config.clone(),
             edited: (!same).then(|| (channels(), self.plots.clone())),
             x: self.x_names(),
+            time: self.time.clone(),
         }
     }
 
@@ -724,6 +760,9 @@ impl Doc {
     }
 
     fn restore(&mut self, a: &Arrangement) {
+        if a.time != self.time {
+            self.set_time(a.time.clone());
+        }
         let find = |name: &String| self.columns.iter().position(|c| c == name);
         let x = a.x.as_ref().filter(|names| Some(*names) != self.x_names().as_ref());
         let source = x.and_then(|names| match names.as_slice() {
@@ -783,7 +822,7 @@ impl Doc {
 
     /// Chooses the x axis by hand and lays out the plots again.
     pub fn set_x(&mut self, source: XSource) {
-        match build_x(&self.table, &self.stats, source) {
+        match build_x(&self.table, &self.stats, source, &self.time) {
             Ok(x) => {
                 let automatic = self.x.is_none();
                 self.x = Some(x);
@@ -796,6 +835,17 @@ impl Doc {
                 self.view = self.full_view();
             }
             Err(e) => self.messages.push(e),
+        }
+    }
+
+    /// Reads the times differently, and keeps what is in view if the rows stay in order.
+    pub fn set_time(&mut self, time: TimeConfig) {
+        let before = std::mem::replace(&mut self.time, time);
+        let Some(source) = self.x.as_ref().map(|x| x.source) else { return };
+        let view = self.view;
+        self.set_x(source);
+        if before.backwards == self.time.backwards {
+            self.view = view;
         }
     }
 
@@ -1499,6 +1549,7 @@ impl Doc {
             x: x.or_else(|| self.config.x.clone()),
             rule,
             csv: self.config.csv.clone(),
+            time: self.time.clone(),
             plots: plots.collect(),
             channels,
             lookups: self.config.lookups.clone(),
@@ -1721,6 +1772,29 @@ mod tests {
         assert_eq!(**x(&d).values, [0.0, 2.0, 4.0]);
         assert_eq!(**d.column(2), [10.0, 30.0, 50.0]);
         assert!(x(&d).note.as_ref().unwrap().contains("sorted"));
+    }
+
+    #[test]
+    fn time_goes_on_where_the_clock_was_set_back() {
+        let time = |i: i32| format!("2025-01-01 {:02}:{:02}:{:02}", i / 3600, i / 60 % 60, i % 60);
+        let at = |i: i32| time(if i < 600 { 600 + i } else { i });
+        let src = "time,v\n".to_owned() + &(0..1200).map(|i| format!("{},{i}\n", at(i))).collect::<String>();
+        let mut d = doc(&src, "");
+        assert_eq!((x(&d).jumps.as_slice(), x(&d).turned), (&[(600.0, 600.0)][..], true));
+        assert_eq!((d.view, d.column(1)[600]), ((0.0, 1199.0), 600.0));
+        assert!(x(&d).note.as_ref().unwrap().contains("set back by 10 min"));
+        d.set_time(TimeConfig { backwards: Some(Backwards::Sort), ..Default::default() });
+        assert_eq!((x(&d).jumps.len(), d.column(1)[1]), (0, 600.0));
+        // It is saved, too.
+        assert!(toml::to_string(&d.to_config("x")).unwrap().contains("backwards = \"sort\""));
+    }
+
+    #[test]
+    fn times_are_corrected_and_moved_to_a_zone() {
+        let src = "time,v\n2025-07-01 10:00:00,1\n2025-07-01 10:00:10,2\n";
+        let d = doc(src, "[time]\nzone = \"local\"\nshift = \"-30min\"");
+        assert_eq!(axis::write_x(x(&d).kind, 10.0, 1.0, 0), "2025-07-01 11:30:10");
+        assert!(Config::parse("[time]\nzone = \"Berlin\"").unwrap_err().contains("no time zone"));
     }
 
     #[test]
