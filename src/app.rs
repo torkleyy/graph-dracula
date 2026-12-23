@@ -2,38 +2,48 @@
 
 use crate::{
     config::{self, Config, Settings},
-    doc::Doc,
+    doc::{Doc, Open},
     gpu::Gpu,
     layout::{self, medium},
     names,
     plots::{self, Env, PlotState},
     theme::{self, Choice, Theme},
+    watch::{self, Stamp, Watch},
 };
 use eframe::{
-    egui::{self, Align, Key, Layout, Modifiers, RichText, Ui, vec2},
+    egui::{self, Align, Align2, Button, Color32, FontId, Key, Layout, Modifiers, RichText, Sense, Ui, pos2, vec2},
     glow,
 };
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
+    time::Instant,
 };
 
-const CONTROLS: [(&str, &str); 11] = [
-    ("Left drag", "Pan"),
-    ("Right drag", "Zoom to a box"),
-    ("Shift + right drag", "Zoom to a range on x only"),
+const MOUSE: [(&str, &str); 7] = [
     ("Scroll, pinch", "Zoom at the pointer"),
-    ("Shift + scroll", "Zoom x only"),
-    ("Sideways scroll", "Pan x"),
-    ("On an axis", "All of these act on that axis only"),
-    ("Double-click", "Reset the plot or axis"),
-    ("Click a channel name", "Edit the channel"),
-    ("Click its swatch", "Show or hide the channel"),
-    ("Drag its name", "Move the channel to another plot"),
+    ("Drag, sideways scroll", "Pan"),
+    ("Shift + drag, right drag", "Zoom to a box or a range"),
+    ("Double-click", "Reset"),
+    ("Any of these on an axis", "Only that axis"),
+    ("Click a name, its swatch", "Edit or hide the channel"),
+    ("Drag a name", "Move it to another plot"),
+];
+const KEYS: [(&str, &str); 8] = [
+    ("O", "Open files"),
+    ("W", "Close the file"),
+    ("R", "Reload the file and configs"),
+    ("S", "Save the view as a config"),
+    ("C", "Copy the view as an image"),
+    ("Y", "Fit y to the visible range"),
+    ("0", "Reset the zoom"),
+    ("⇥", "Next file, with Shift the previous one"),
 ];
 
+type Loaded = mpsc::Receiver<(Stamp, Result<Doc, String>)>;
+
 enum Body {
-    Loading(mpsc::Receiver<Result<Doc, String>>),
+    Loading(Instant, Loaded),
     Failed(String),
     Ready(Box<Doc>),
 }
@@ -43,6 +53,29 @@ struct Tab {
     path: PathBuf,
     body: Body,
     plots: PlotState,
+    /// The file as it was when it was read.
+    stamp: Stamp,
+    /// The changed file while it is read, and the revision of the document at that time.
+    next: Option<(u64, Loaded)>,
+}
+
+/// Steps to a picture of the view.
+#[derive(Default, PartialEq)]
+enum Copying {
+    #[default]
+    No,
+    /// Menus need one frame to close.
+    Soon,
+    /// The view is drawn without the pointer's traces, and the renderer is asked for it.
+    Now,
+    /// It may take a later frame, so the view stays like that until the picture is there.
+    Waiting,
+}
+
+impl Copying {
+    fn is_clean(&self) -> bool {
+        matches!(self, Self::Now | Self::Waiting)
+    }
 }
 
 pub struct App {
@@ -56,6 +89,13 @@ pub struct App {
     save_as: Option<String>,
     show_controls: bool,
     toast: Option<(String, f64)>,
+    watch: Watch,
+    copying: Copying,
+    /// The finished picture comes from the renderer.
+    picture: Arc<Mutex<Option<egui::ColorImage>>>,
+    logo: egui::TextureHandle,
+    window_title: String,
+    size: Option<[f32; 2]>,
     #[cfg(feature = "script")]
     script: crate::script::Script,
 }
@@ -81,6 +121,12 @@ impl App {
             save_as: None,
             show_controls: false,
             toast: None,
+            watch: Watch::new(&cc.egui_ctx),
+            copying: Copying::No,
+            picture: Arc::default(),
+            logo: logo(&cc.egui_ctx),
+            window_title: String::new(),
+            size: None,
             #[cfg(feature = "script")]
             script: crate::script::Script::from_env(),
         };
@@ -92,7 +138,12 @@ impl App {
 
     fn open(&mut self, ctx: &egui::Context, path: PathBuf, config: Option<PathBuf>) {
         let path = std::path::absolute(&path).unwrap_or(path);
-        let tab = Tab { id: self.next_id, body: load(ctx, &path, config), path, plots: PlotState::default() };
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.active = i;
+            return;
+        }
+        let body = Body::Loading(Instant::now(), load(ctx, &path, config.map_or(Open::Matching, Open::Config)));
+        let tab = Tab { id: self.next_id, path, body, plots: PlotState::default(), stamp: None, next: None };
         self.next_id += 1;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
@@ -115,40 +166,152 @@ impl App {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         for tab in &mut self.tabs {
-            let Body::Loading(rx) = &tab.body else { continue };
+            let Body::Loading(_, rx) = &tab.body else { continue };
             tab.body = match rx.try_recv() {
-                Ok(Ok(doc)) => {
-                    self.settings.remember(&tab.path);
-                    Body::Ready(Box::new(doc))
+                Ok((stamp, doc)) => {
+                    tab.stamp = stamp;
+                    match doc {
+                        Ok(doc) => {
+                            self.settings.remember(&tab.path);
+                            Body::Ready(Box::new(doc))
+                        }
+                        Err(e) => {
+                            // The start page should not offer what is gone.
+                            self.settings.recent.retain(|p| stamp.is_some() || *p != tab.path);
+                            Body::Failed(e)
+                        }
+                    }
                 }
-                Ok(Err(e)) => Body::Failed(e),
                 Err(mpsc::TryRecvError::Disconnected) => Body::Failed("Loading stopped unexpectedly.".into()),
                 Err(mpsc::TryRecvError::Empty) => continue,
             };
         }
+        self.follow_changes(ctx);
+    }
+
+    /// Reads files again that were written since, and keeps the view.
+    fn follow_changes(&mut self, ctx: &egui::Context) {
+        let changed = self.watch.changed();
+        for tab in &mut self.tabs {
+            let doc = match &mut tab.body {
+                Body::Ready(doc) => doc,
+                Body::Failed(_) if changed.contains(&tab.path) => {
+                    tab.body = Body::Loading(Instant::now(), load(ctx, &tab.path, Open::Matching));
+                    continue;
+                }
+                _ => continue,
+            };
+            // The channels must not change under an open editor or a dragged name.
+            if !tab.plots.names.is_idle() || ctx.input(|i| i.pointer.any_down()) {
+                continue;
+            }
+            if let Some((revision, rx)) = &tab.next {
+                match rx.try_recv() {
+                    // Changes from the meantime would be lost, so this has to start over.
+                    Ok(_) if *revision != doc.revision => {}
+                    Ok((stamp, new)) => {
+                        tab.stamp = stamp;
+                        match new {
+                            Ok(mut new) => {
+                                new.resume(doc);
+                                **doc = new;
+                            }
+                            Err(e) => {
+                                let text = format!("Could not reload {}: {e}", title(&tab.path));
+                                self.toast = Some((text, ctx.input(|i| i.time) + 4.0));
+                            }
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {}
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                }
+                tab.next = None;
+            } else if changed.contains(&tab.path) {
+                let how = Open::Again(Box::new(doc.arrangement()));
+                tab.next = Some((doc.revision, load(ctx, &tab.path, how)));
+            }
+        }
+        let idle = |t: &&Tab| t.next.is_none() && !matches!(t.body, Body::Loading(..));
+        self.watch.set(self.tabs.iter().filter(idle).map(|t| (t.path.clone(), t.stamp)).collect());
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.save_as.is_some() || self.show_controls {
+            return;
+        }
         let press = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
         if press(Key::O) {
             self.open_dialog(ctx);
         }
-        if press(Key::Y) {
-            self.settings.fit_y ^= true;
-        }
         if self.tabs.is_empty() {
             return;
+        }
+        let count = self.tabs.len();
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)) {
+            self.active = (self.active + count - 1) % count;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab)) {
+            self.active = (self.active + 1) % count;
         }
         if press(Key::W) {
             self.close(self.active);
         } else if press(Key::R) {
             self.reload(ctx);
-        } else if press(Key::Num0)
-            && let Body::Ready(doc) = &mut self.tabs[self.active].body
+        } else if press(Key::Y) {
+            self.toggle_fit();
+            let text = if self.settings.fit_y { "y fits the visible range" } else { "y fits all the data" };
+            self.toast = Some((text.into(), ctx.input(|i| i.time) + 1.5));
+        } else if let Tab { body: Body::Ready(doc), plots, .. } = &mut self.tabs[self.active]
+            && doc.x.is_some()
         {
-            plots::reset(doc);
+            if press(Key::Num0) {
+                plots::reset(doc, plots);
+            } else if press(Key::S) {
+                self.save_as = Some(config_name(doc));
+            }
+            // In a text field, this copies the text.
+            let copy = |i: &egui::InputState| i.events.contains(&egui::Event::Copy);
+            if ctx.input(copy) && ctx.memory(|m| m.focused().is_none()) {
+                self.copying = Copying::Soon;
+            }
+        }
+    }
+
+    fn toggle_fit(&mut self) {
+        self.settings.fit_y ^= true;
+        if let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active) {
+            plots::free_y(doc, plots);
+        }
+    }
+
+    /// Takes a picture of `view` in this frame, and puts the last one on the clipboard.
+    fn copy_picture(&mut self, ctx: &egui::Context, view: egui::Rect) {
+        match self.copying {
+            Copying::No => {}
+            Copying::Waiting => ctx.request_repaint(),
+            Copying::Soon => {
+                self.copying = Copying::Now;
+                ctx.request_repaint();
+            }
+            Copying::Now => {
+                self.copying = Copying::Waiting;
+                let (slot, ctx2, scale) = (self.picture.clone(), ctx.clone(), ctx.pixels_per_point());
+                let done = move |image: Arc<egui::ColorImage>| {
+                    *slot.lock().unwrap() = Some(image.region(&view, Some(scale)));
+                    ctx2.request_repaint();
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(done)));
+            }
+        }
+        if let Some(image) = self.picture.lock().unwrap().take() {
+            self.copying = Copying::No;
+            // A script should not touch the clipboard of whoever runs it.
+            #[cfg(feature = "script")]
+            crate::script::save(&config::dir().join("copy.bmp"), &image);
+            #[cfg(not(feature = "script"))]
+            ctx.copy_image(image);
+            self.toast = Some(("Copied the view as an image".into(), ctx.input(|i| i.time) + 2.0));
         }
     }
 
@@ -158,8 +321,9 @@ impl App {
             Body::Ready(d) => d.config.path.clone(),
             _ => None,
         };
-        tab.body = load(ctx, &tab.path, config);
-        tab.plots = PlotState::default();
+        let how = config.map_or(Open::Matching, Open::Config);
+        tab.body = Body::Loading(Instant::now(), load(ctx, &tab.path, how));
+        (tab.plots, tab.next) = (PlotState::default(), None);
     }
 
     fn top_bar(&mut self, ui: &mut Ui, theme: &Theme) {
@@ -194,14 +358,15 @@ impl App {
                                 let name = RichText::new(title(&tab.path)).font(medium(13.0)).color(if on {
                                     theme.text
                                 } else {
-                                    theme.overlay
+                                    theme.subtext
                                 });
                                 let r = ui.button(name).on_hover_text(tab.path.display().to_string());
                                 if r.clicked() {
                                     self.active = i;
                                 }
                                 let cross = RichText::new("×").color(theme.overlay);
-                                if r.middle_clicked() || (on && ui.button(cross).clicked()) {
+                                if r.middle_clicked() || (on && ui.button(cross).on_hover_text(shortcut("W")).clicked())
+                                {
                                     close = Some(i);
                                 }
                             }
@@ -217,25 +382,43 @@ impl App {
     /// Laid out from the right.
     fn menus(&mut self, ui: &mut Ui, theme: &Theme) {
         if ui.button("?").on_hover_text("Controls").clicked() {
-            self.show_controls ^= true;
+            self.show_controls = true;
         }
         ui.menu_button("View", |ui| {
-            ui.spacing_mut().button_padding.x = 6.0;
-            ui.label(RichText::new("Layout").color(theme.overlay));
+            ui.set_width(228.0);
+            heading(ui, theme, "Layout");
             for (l, name, what) in layout::Layout::ALL {
-                ui.radio_value(&mut self.settings.layout, l, name).on_hover_text(what);
+                if choice(ui, self.settings.layout == l, name).on_hover_text(what).clicked() {
+                    self.settings.layout = l;
+                }
             }
-            ui.separator();
-            ui.checkbox(&mut self.settings.fit_y, "Fit y to visible x range").on_hover_text(shortcut("Y"));
-            if let Some(Tab { body: Body::Ready(doc), .. }) = self.tabs.get_mut(self.active)
-                && ui.button("Reset zoom").on_hover_text(shortcut("0")).clicked()
+            if let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
+                && doc.x.is_some()
             {
-                plots::reset(doc);
+                ui.separator();
+                let reset = ui.add(Button::new("Reset zoom").shortcut_text(shortcut("0"))).clicked();
+                if reset {
+                    plots::reset(doc, plots);
+                }
+                let mark = if self.settings.fit_y { "✓ " } else { "" };
+                let fit = Button::new(format!("{mark}Fit y to visible range")).shortcut_text(shortcut("Y"));
+                let what = "The y axes follow the part of the data that is in view";
+                if ui.add(fit).on_hover_text(what).clicked() {
+                    self.toggle_fit();
+                }
+                if ui.add(Button::new("Copy as image").shortcut_text(shortcut("C"))).clicked() {
+                    self.copying = Copying::Soon;
+                }
             }
             ui.separator();
-            ui.label(RichText::new("Catppuccin").color(theme.overlay));
+            heading(ui, theme, "Theme");
             for (c, name) in Choice::ALL {
-                ui.radio_value(&mut self.settings.theme, c, name);
+                let r = choice(ui, self.settings.theme == c, name);
+                let dark = ui.input(|i| i.raw.system_theme) != Some(egui::Theme::Light);
+                sample(ui, c.theme(dark), r.rect);
+                if r.clicked() {
+                    self.settings.theme = c;
+                }
             }
         });
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
@@ -245,13 +428,13 @@ impl App {
         let auto = doc.config == Config::default();
         let label = if auto { "Config: automatic".to_owned() } else { format!("Config: {}", doc.config.name) };
         ui.menu_button(label, |ui| {
-            if ui.radio(auto, "Automatic").clicked() {
+            ui.set_min_width(210.0);
+            if choice(ui, auto, "Automatic").clicked() {
                 apply = Some(Config::default());
             }
             for c in &doc.configs {
                 let on = doc.config.path == c.path && !auto;
-                if ui
-                    .radio(on, &c.name)
+                if choice(ui, on, &c.name)
                     .on_hover_text(c.path.as_ref().map_or(String::new(), |p| p.display().to_string()))
                     .clicked()
                 {
@@ -259,24 +442,23 @@ impl App {
                 }
             }
             ui.separator();
-            if ui.button("Save view as config …").clicked() {
-                let stem = Path::new(&doc.file).file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                self.save_as = Some(if auto { stem } else { doc.config.name.clone() });
+            if ui.add(Button::new("Save view as config …").shortcut_text(shortcut("S"))).clicked() {
+                self.save_as = Some(config_name(doc));
             }
             if ui.button("Open config folder").clicked() {
                 let _ = std::fs::create_dir_all(config::config_dir());
                 reveal(&config::config_dir());
             }
-            reload = ui.button("Reload file and configs").on_hover_text(shortcut("R")).clicked();
+            reload = ui.add(Button::new("Reload file and configs").shortcut_text(shortcut("R"))).clicked();
         });
         if let Some(c) = apply {
             // The format may be part of the config, so read the file again if it differs.
             if c.csv == doc.config.csv {
                 doc.apply(c);
             } else if let Some(p) = c.path {
-                tab.body = load(ui.ctx(), &tab.path, Some(p));
+                tab.body = Body::Loading(Instant::now(), load(ui.ctx(), &tab.path, Open::Config(p)));
             }
-            tab.plots = PlotState::default();
+            (tab.plots, tab.next) = (PlotState::default(), None);
         } else if reload {
             self.reload(&ui.ctx().clone());
         }
@@ -293,13 +475,14 @@ impl App {
             Some(p) if doc.config.name == name.trim() => p.clone(),
             _ => config::config_dir().join(format!("{safe}.toml")),
         };
-        let modal = egui::Modal::new(egui::Id::unique("save")).show(ctx, |ui| {
+        let modal = dialog(ctx, "save").show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading("Save view as config");
-            ui.add_space(4.0);
+            ui.label(RichText::new("Save view as config").font(layout::semibold(16.0)).color(theme.text));
+            ui.add_space(2.0);
             ui.label("Used automatically for files that have the same columns.");
-            ui.add_space(6.0);
-            let edit = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+            ui.add_space(10.0);
+            let field = egui::TextEdit::singleline(name).margin(vec2(10.0, 6.0)).hint_text("Name");
+            let edit = ui.add(field.desired_width(f32::INFINITY));
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 save = true;
             } else if !edit.has_focus() && ctx.memory(|m| m.focused().is_none()) {
@@ -307,15 +490,16 @@ impl App {
             }
             if target.exists() {
                 let file = title(&target);
+                ui.add_space(4.0);
                 ui.colored_label(
                     theme.warning(),
                     format!("{file} exists and will be replaced, including its comments."),
                 );
             }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                save |= ui.add_enabled(!safe.is_empty(), egui::Button::new("Save")).clicked();
-                done = ui.button("Cancel").clicked();
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                save |= ui.add_enabled(!safe.is_empty(), primary(theme, "Save")).clicked();
+                done = ui.add(Button::new("Cancel").min_size(vec2(72.0, 28.0))).clicked();
             });
         });
         if save && !safe.is_empty() {
@@ -339,25 +523,39 @@ impl App {
 
     fn overlays(&mut self, ctx: &egui::Context, theme: &Theme) {
         self.save_dialog(ctx, theme);
-        let window = egui::Window::new("Controls").open(&mut self.show_controls).resizable(false).collapsible(false);
-        window.pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
-            egui::Grid::new("controls").num_columns(2).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
-                for (keys, what) in CONTROLS {
-                    ui.colored_label(theme.text, keys);
-                    ui.label(what);
-                    ui.end_row();
+        if self.show_controls {
+            let modal = dialog(ctx, "controls").show(ctx, |ui| {
+                ui.set_width(430.0);
+                let keys = KEYS.map(|(k, what)| {
+                    let key = if k == "⇥" { "Ctrl + Tab".to_owned() } else { shortcut(k) };
+                    (key, what)
+                });
+                let mouse = MOUSE.map(|(k, what)| (k.to_owned(), what));
+                for (n, (name, rows)) in [("Mouse", &mouse[..]), ("Keyboard", &keys[..])].into_iter().enumerate() {
+                    ui.add_space(if n > 0 { 14.0 } else { 0.0 });
+                    ui.label(RichText::new(name).font(layout::semibold(15.0)).color(theme.text));
+                    ui.add_space(4.0);
+                    egui::Grid::new(name).num_columns(2).min_col_width(190.0).spacing(vec2(18.0, 5.0)).show(ui, |ui| {
+                        for (keys, what) in rows {
+                            ui.colored_label(theme.text, keys);
+                            ui.label(*what);
+                            ui.end_row();
+                        }
+                    });
                 }
             });
-        });
-        if let Some((text, until)) = &self.toast {
+            self.show_controls = !modal.should_close();
+        }
+        if let Some((text, until)) = self.toast.as_ref().filter(|_| !self.copying.is_clean()) {
             let left = until - ctx.input(|i| i.time);
             if left <= 0.0 {
                 self.toast = None;
             } else {
-                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -44.0)).show(
+                egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -56.0)).show(
                     ctx,
                     |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text));
+                        let frame = egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(14, 8));
+                        frame.show(ui, |ui| ui.colored_label(theme.text, text));
                     },
                 );
                 ctx.request_repaint_after_secs(left as f32);
@@ -366,38 +564,53 @@ impl App {
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let r = ctx.content_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
-            p.rect_filled(r, 0.0, theme.crust.gamma_multiply(0.8));
-            p.text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                "Drop to open",
-                egui::FontId::proportional(22.0),
-                theme.text,
-            );
+            p.rect_filled(r, 0.0, theme.crust.gamma_multiply(0.85));
+            let edge = egui::Stroke::new(2.0, theme.accent());
+            p.rect(r.shrink(14.0), 14.0, theme.accent().gamma_multiply(0.06), edge, egui::StrokeKind::Inside);
+            p.text(r.center(), Align2::CENTER_CENTER, "Drop to open", layout::semibold(22.0), theme.text);
         }
     }
 
     fn welcome(&mut self, ui: &mut Ui, theme: &Theme) {
+        const ROW: f32 = 30.0;
         let mut pick = None;
+        let recent = self.settings.recent.len() as f32;
+        let height = 236.0 + if recent > 0.0 { 44.0 + recent * ROW } else { 0.0 };
         ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.28);
-            ui.label(RichText::new("Graph Dracula").font(layout::semibold(28.0)).color(theme.accent()));
-            ui.add_space(6.0);
-            ui.label("Drop CSV files here, or");
-            ui.add_space(6.0);
-            if ui.add(egui::Button::new("Open files …").fill(theme.surface0)).clicked() {
+            ui.add_space(((ui.available_height() - height) * 0.42).max(8.0));
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(88.0, 88.0)));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Graph Dracula").font(layout::semibold(28.0)).color(theme.text));
+            ui.add_space(2.0);
+            ui.label("Drop CSV files here to plot them");
+            ui.add_space(14.0);
+            if ui.add(primary(theme, "Open files …")).on_hover_text(shortcut("O")).clicked() {
                 self.open_dialog(&ui.ctx().clone());
             }
-            if !self.settings.recent.is_empty() {
-                ui.add_space(22.0);
-                ui.label(RichText::new("Recent").color(theme.overlay));
+            if recent > 0.0 {
+                ui.add_space(26.0);
+                ui.label(RichText::new("Recent").font(medium(12.0)).color(theme.overlay));
+                ui.add_space(2.0);
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for p in &self.settings.recent {
-                    if ui.add(egui::Button::new(title(p)).frame(false)).on_hover_text(p.display().to_string()).clicked()
-                    {
+                    let (row, r) = ui.allocate_exact_size(vec2(440.0, ROW), Sense::click());
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         pick = Some(p.clone());
                     }
+                    if ui.rect_contains_pointer(row) {
+                        ui.painter().rect_filled(row, 6.0, theme.surface0);
+                    }
+                    let name = names::cut(ui, title(p), medium(13.0), theme.text, 260.0);
+                    let at = |x: f32, g: &egui::Galley| pos2(x, row.center().y - g.size().y / 2.0);
+                    let room = row.width() - name.size().x - 44.0;
+                    ui.painter().galley(at(row.left() + 12.0, &name), name, theme.text);
+                    let folder = p.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+                    let folder = names::cut(ui, folder.into_owned(), FontId::proportional(12.0), theme.overlay, room);
+                    ui.painter().galley(at(row.right() - 12.0 - folder.size().x, &folder), folder, theme.overlay);
                 }
-            }
+            });
         });
         if let Some(p) = pick {
             self.open(&ui.ctx().clone(), p, None);
@@ -405,14 +618,84 @@ impl App {
     }
 }
 
-fn load(ctx: &egui::Context, path: &Path, config: Option<PathBuf>) -> Body {
+/// Says why a file did not open. Returns whether to try again and whether to close it.
+fn failure(ui: &mut Ui, theme: &Theme, path: &Path, reason: &str) -> (bool, bool) {
+    let (mut again, mut close) = (false, false);
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.34);
+        let head = format!("{} did not open", title(path));
+        ui.label(RichText::new(head).font(layout::semibold(20.0)).color(theme.text));
+        ui.add_space(4.0);
+        ui.colored_label(theme.error(), reason);
+        ui.label(RichText::new(path.display().to_string()).size(12.0).color(theme.overlay));
+        ui.add_space(14.0);
+        // Centred by hand, as a row does not know its width in advance.
+        ui.allocate_ui(vec2(168.0, 28.0), |ui| {
+            ui.horizontal(|ui| {
+                close = ui.add(Button::new("Close").min_size(vec2(80.0, 28.0)).fill(theme.surface0)).clicked();
+                again = ui.add(primary(theme, "Try again").min_size(vec2(80.0, 28.0))).clicked();
+            });
+        });
+    });
+    (again, close)
+}
+
+/// A button for the main action.
+fn primary(theme: &Theme, text: &str) -> Button<'static> {
+    let ink = if theme.dark { theme.crust } else { Color32::WHITE };
+    let text = RichText::new(text).font(medium(13.0)).color(ink);
+    Button::new(text).fill(theme.accent()).min_size(vec2(72.0, 28.0))
+}
+
+fn dialog(ctx: &egui::Context, id: &str) -> egui::Modal {
+    let frame = egui::Frame::window(&ctx.global_style()).inner_margin(20.0);
+    egui::Modal::new(egui::Id::unique(id)).frame(frame).backdrop_color(Color32::from_black_alpha(110))
+}
+
+fn heading(ui: &mut Ui, theme: &Theme, text: &str) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(format!("  {text}")).font(medium(11.0)).color(theme.overlay));
+}
+
+/// A line of a menu of which one is chosen.
+fn choice(ui: &mut Ui, on: bool, text: &str) -> egui::Response {
+    ui.add(Button::selectable(on, text))
+}
+
+/// A few colours of a theme, at the right end of its line in the menu.
+fn sample(ui: &Ui, theme: &Theme, row: egui::Rect) {
+    let inks = [theme.accent(), theme.warning(), theme.ink(theme::Ink::series(7)), theme.ink(theme::Ink::series(0))];
+    let size = vec2(12.0 * inks.len() as f32 + 6.0, 14.0);
+    let card = egui::Rect::from_min_size(pos2(row.right() - size.x - 7.0, row.center().y - 7.0), size);
+    let edge = egui::Stroke::new(1.0, theme.surface1);
+    ui.painter().rect(card, 5.0, theme.base, edge, egui::StrokeKind::Inside);
+    for (n, ink) in inks.into_iter().enumerate() {
+        ui.painter().circle_filled(card.left_center() + vec2(9.0 + 12.0 * n as f32, 0.0), 3.5, ink);
+    }
+}
+
+fn logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let icon = crate::icon();
+    let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+    ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
+}
+
+/// The name to suggest for a config of the current view.
+fn config_name(doc: &Doc) -> String {
+    let stem = || Path::new(&doc.file).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    if doc.config == Config::default() { stem() } else { doc.config.name.clone() }
+}
+
+fn load(ctx: &egui::Context, path: &Path, how: Open) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let (ctx, path) = (ctx.clone(), path.to_owned());
     std::thread::spawn(move || {
-        let _ = tx.send(Doc::open(&path, config.as_deref()));
+        // From before reading, so that a change in the meantime is noticed.
+        let stamp = watch::stamp(&path);
+        let _ = tx.send((stamp, Doc::open(&path, &how)));
         ctx.request_repaint();
     });
-    Body::Loading(rx)
+    rx
 }
 
 fn shortcut(key: &str) -> String {
@@ -487,7 +770,7 @@ impl eframe::App for App {
             theme.apply(&ctx, layout);
             self.applied = Some((theme, layout));
         }
-        self.poll();
+        self.poll(&ctx);
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
             self.open(&ctx, f.path().to_owned(), None);
         }
@@ -501,23 +784,36 @@ impl eframe::App for App {
             let frame = egui::Frame::new().fill(window);
             egui::CentralPanel::default().frame(frame).show(ui, |ui| self.welcome(ui, theme));
         } else {
-            let env =
-                Env { theme, gpu: &self.gpu, fit_y: self.settings.fit_y, layout, doc_id: self.tabs[self.active].id };
+            let env = Env {
+                theme,
+                gpu: &self.gpu,
+                fit_y: self.settings.fit_y,
+                layout,
+                clean: self.copying.is_clean(),
+                doc_id: self.tabs[self.active].id,
+            };
+            let (mut again, mut close) = (false, false);
             let tab = &mut self.tabs[self.active];
             let mut column = self.settings.names_width.unwrap_or(names::COLUMN);
             let frame = egui::Frame::new().fill(window);
-            egui::CentralPanel::default().frame(frame).show(ui, |ui| match &mut tab.body {
-                Body::Loading(_) => {
+            let view = egui::CentralPanel::default().frame(frame).show(ui, |ui| match &mut tab.body {
+                // Most files are there before a spinner would do more than flicker.
+                Body::Loading(since, _) if since.elapsed().as_millis() < 150 => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Body::Loading(..) => {
                     ui.centered_and_justified(|ui| ui.add(egui::Spinner::new().size(28.0).color(theme.accent())));
                 }
-                Body::Failed(e) => {
-                    ui.centered_and_justified(|ui| {
-                        ui.colored_label(theme.error(), format!("{}\n{e}", tab.path.display()))
-                    });
-                }
+                Body::Failed(e) => (again, close) = failure(ui, theme, &tab.path, e),
                 Body::Ready(doc) if doc.x.is_none() => names::choose_x(doc, ui, theme),
                 Body::Ready(doc) => plots::show(doc, &mut tab.plots, ui, &env, &mut column),
             });
+            self.copy_picture(&ctx, view.response.rect);
+            if again {
+                self.reload(&ctx);
+            } else if close {
+                self.close(self.active);
+            }
             if column != self.settings.names_width.unwrap_or(names::COLUMN) {
                 self.settings.names_width = Some(column);
             }
@@ -525,6 +821,17 @@ impl eframe::App for App {
                 self.toast = Some((format!("The plot renderer failed: {e}"), f64::INFINITY));
             }
         }
+        let name = self.tabs.get(self.active).map_or("Graph Dracula".to_owned(), |t| title(&t.path));
+        if self.window_title != name {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(name.clone()));
+            self.window_title = name;
+        }
+        ctx.input(|i| {
+            let v = i.viewport();
+            if v.maximized != Some(true) && v.fullscreen != Some(true) {
+                self.size = v.inner_rect.map(|r| [r.width().round(), r.height().round()]).or(self.size);
+            }
+        });
         // Not in every frame of a drag.
         if self.settings != self.saved && !ctx.input(|i| i.pointer.any_down()) {
             self.settings.save();
@@ -535,12 +842,13 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&glow::Context>) {
+        self.settings.window = self.size.or(self.settings.window);
         self.settings.save();
     }
 
     #[cfg(feature = "script")]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        let busy = self.tabs.iter().any(|t| matches!(t.body, Body::Loading(_)));
+        let busy = self.tabs.iter().any(|t| matches!(t.body, Body::Loading(..)) || t.next.is_some());
         self.script.feed(ctx, raw, busy, &mut self.settings);
     }
 }

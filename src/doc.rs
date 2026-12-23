@@ -39,6 +39,8 @@ pub struct XAxis {
     pub sorted: bool,
     /// Typical distance between samples.
     pub step: f64,
+    /// Decimals of the numbers in the file.
+    pub decimals: u8,
     pub note: Option<String>,
     /// The file spells out UTC offsets.
     pub zoned: bool,
@@ -83,8 +85,14 @@ impl Channel {
         self.cache.as_ref()?.as_ref().ok().filter(|_| self.visible)
     }
 
+    /// What is wrong with the formula. One that is still empty is not wrong yet.
     pub fn error(&self) -> Option<&str> {
-        self.cache.as_ref()?.as_ref().err().map(String::as_str)
+        self.cache.as_ref()?.as_ref().err().filter(|_| !self.is_blank()).map(String::as_str)
+    }
+
+    /// A new formula in which nothing has been typed.
+    pub fn is_blank(&self) -> bool {
+        matches!(&self.source, Source::Formula(f) if f.trim().is_empty())
     }
 
     /// The value to show at a row. Events only count where they happen.
@@ -138,6 +146,8 @@ pub struct Doc {
     pub config: Config,
     pub messages: Vec<String>,
     pub load_time: Duration,
+    /// The view as laid out at first, to tell whether the user changed it.
+    untouched: Config,
     pub view: Range,
     /// Bumped whenever cached drawings may be stale.
     pub revision: u64,
@@ -290,6 +300,7 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource) -> Result<XAxis, String>
         order: None,
         sorted: true,
         step: 1.0,
+        decimals: 0,
         note: None,
         zoned: false,
     };
@@ -334,6 +345,7 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource) -> Result<XAxis, String>
                     let Some(scale) = epoch_scale(&c.name, &stats[i]) else {
                         x.sorted = v.windows(2).all(|w| w[0] <= w[1]);
                         x.step = median_step(v);
+                        x.decimals = c.decimals;
                         x.values = v.clone();
                         if !x.sorted && stats[i].filled < v.len() {
                             // Rows without x cannot be placed, and would hide an ordered axis.
@@ -395,25 +407,65 @@ fn short_names(names: &[String]) -> Vec<String> {
 
 // ---------------------------------------------------------------- document
 
+/// How the channels of a file are arranged.
+pub struct Arrangement {
+    config: Config,
+    /// The view as a config, if it differs from what `config` says.
+    edited: Option<Config>,
+    x: Option<XSource>,
+}
+
+/// Where the config for a file comes from.
+pub enum Open {
+    /// The one that matches best.
+    Matching,
+    Config(PathBuf),
+    /// The file was open already.
+    Again(Box<Arrangement>),
+}
+
+/// The reason for a failure in plain words.
+fn explain(e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "The file does not exist.".into(),
+        std::io::ErrorKind::PermissionDenied => "You have no permission to read this file.".into(),
+        std::io::ErrorKind::IsADirectory => "This is a folder.".into(),
+        _ => e.to_string(),
+    }
+}
+
 impl Doc {
-    /// Reads a file and picks its config. `forced` replaces the automatic choice.
-    pub fn open(path: &Path, forced: Option<&Path>) -> Result<Self, String> {
+    pub fn open(path: &Path, how: &Open) -> Result<Self, String> {
         let start = Instant::now();
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let bytes = std::fs::read(path).map_err(explain)?;
         let (configs, mut messages) = config::available(Some(path));
         let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mut table = csv::load(&bytes, &Default::default())?;
         let names = |t: &Table| t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-        let chosen = match forced {
-            Some(p) => Some(Config::load(p)?),
-            None => config::choose(&configs, &file, &names(&table)).cloned(),
+        let chosen = match how {
+            Open::Matching => config::choose(&configs, &file, &names(&table)).cloned(),
+            Open::Config(p) => Some(Config::load(p)?),
+            Open::Again(a) => Some(a.config.clone()),
         };
         let config = chosen.unwrap_or_default();
         if !config.csv.is_empty() {
             table = csv::load(&bytes, &config.csv)?;
         }
         drop(bytes);
+        if table.rows == 0 {
+            return Err("The file has a header, but no rows.".into());
+        }
         let mut doc = Self::new(path.to_owned(), file, table, config, configs);
+        if let Open::Again(a) = how {
+            if let Some(edited) = &a.edited {
+                doc.apply(edited.clone());
+                // The next reload has to restore the changes as well.
+                (doc.config, doc.untouched) = (a.config.clone(), Config::default());
+            }
+            if let Some(x) = a.x.filter(|x| doc.x.as_ref().map(|x| x.source) != Some(*x)) {
+                doc.set_x(x);
+            }
+        }
         doc.messages.append(&mut messages);
         doc.load_time = start.elapsed();
         Ok(doc)
@@ -436,6 +488,7 @@ impl Doc {
             config: Config::default(),
             messages: Vec::new(),
             load_time: Duration::ZERO,
+            untouched: Config::default(),
             view: (0.0, 1.0),
             revision: 0,
         };
@@ -475,6 +528,41 @@ impl Doc {
         self.layout();
         self.refresh();
         self.view = self.full_view();
+        self.untouched = self.to_config("");
+    }
+
+    /// What to restore when the file is read again.
+    pub fn arrangement(&self) -> Arrangement {
+        let now = self.to_config("");
+        let x = self.x.as_ref().map(|x| x.source);
+        Arrangement { config: self.config.clone(), edited: (now != self.untouched).then_some(now), x }
+    }
+
+    /// Takes over the zoom from before the file was read again. A view that reached the end follows it.
+    pub fn resume(&mut self, old: &Doc) {
+        // Cached drawings of the old data must not be used for this one.
+        self.revision = old.revision + 1;
+        let same_x = |a: &XAxis, b: &XAxis| a.source == b.source && a.sorted == b.sorted;
+        let (Some(x), Some(before)) = (&self.x, &old.x) else { return };
+        if !same_x(x, before) {
+            return;
+        }
+        let shift = match (x.kind, before.kind) {
+            (XKind::Time { base_ns: new, .. }, XKind::Time { base_ns: old, .. }) => (old - new) as f64 / SEC as f64,
+            _ => 0.0,
+        };
+        let (full, was) = (self.full_view(), old.full_view());
+        if old.view != was {
+            let follow = if x.sorted && old.view.1 >= was.1 { full.1 - (was.1 + shift) } else { 0.0 };
+            self.view = (old.view.0 + shift + follow, old.view.1 + shift + follow);
+        }
+        if self.plots.len() == old.plots.len() {
+            for (new, old) in self.plots.iter_mut().zip(&old.plots) {
+                for (a, b) in new.axes.iter_mut().zip(&old.axes).filter(|(_, b)| b.manual) {
+                    (a.view, a.manual) = (b.view, true);
+                }
+            }
+        }
     }
 
     /// Chooses the x axis by hand and lays out the plots again.
@@ -1118,7 +1206,9 @@ mod tests {
 
     #[test]
     fn samples_open() {
-        let open = |f: &str| Doc::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join(f), None).unwrap();
+        let open = |f: &str| {
+            Doc::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join(f), &Open::Matching).unwrap()
+        };
         let ride = open("e-bike/ride_2025-06-14.csv");
         assert_eq!((ride.config.name.as_str(), ride.plots.len(), ride.table.rows), ("E-bike", 3, 3600));
         assert!(ride.messages.is_empty(), "{:?}", ride.messages);
@@ -1245,6 +1335,45 @@ mod tests {
         let again = doc(SOURCE, &text);
         assert_eq!(again.to_config("Saved"), saved);
         assert_eq!(find(&again, "Voltage").ink, find(&d, "Voltage").ink);
+    }
+
+    #[test]
+    fn a_reload_keeps_the_view() {
+        let path = std::env::temp_dir().join(format!("graph-dracula-{}.csv", std::process::id()));
+        let write = |from: i32, to: i32| {
+            let rows: String = (from..to).map(|i| format!("2025-01-01 00:00:{i:02},{},{}\n", i * i, i * 2)).collect();
+            std::fs::write(&path, format!("time,a,b\n{rows}")).unwrap();
+        };
+        let again = |d: &Doc| {
+            let mut new = Doc::open(&path, &Open::Again(Box::new(d.arrangement()))).unwrap();
+            new.resume(d);
+            new
+        };
+        write(0, 11);
+        let mut d = Doc::open(&path, &Open::Matching).unwrap();
+        assert!(d.arrangement().edited.is_none());
+        write(0, 21);
+        d = again(&d);
+        assert_eq!(d.view, (0.0, 20.0), "everything stays in view");
+        d.view = (2.0, 5.0);
+        let b = d.channels.iter().position(|c| c.name == "b").unwrap();
+        d.rename(b, "double".into(), &[]);
+        d.move_to(b, 1);
+        // The first rows are gone, and the times count from a later one.
+        write(1, 31);
+        for _ in 0..2 {
+            d = again(&d);
+            assert_eq!(d.view, (1.0, 4.0), "the same times");
+            assert_eq!((find(&d, "double").plot, d.plots.len()), (Some(1), 2));
+            assert_eq!(d.config, Config::default());
+        }
+        d.view = (19.0, 29.0);
+        write(1, 41);
+        assert_eq!(again(&d).view, (29.0, 39.0), "follows the end");
+        std::fs::write(&path, "time,a,b\n").unwrap();
+        assert!(Doc::open(&path, &Open::Matching).is_err_and(|e| e.contains("no rows")));
+        std::fs::remove_file(&path).unwrap();
+        assert!(Doc::open(&path, &Open::Matching).is_err_and(|e| e.contains("does not exist")));
     }
 
     #[test]

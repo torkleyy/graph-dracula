@@ -12,8 +12,7 @@ use crate::{
 };
 use eframe::{
     egui::{
-        self, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-        Ui, pos2, vec2,
+        self, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
     },
     egui_glow,
 };
@@ -28,6 +27,10 @@ const FONT: f32 = 11.5;
 const STRIP: f32 = 21.0;
 /// The longest name of a lane left of the plots.
 const LANE_NAME: f32 = 110.0;
+/// A box thinner than this only selects a range of the longer side.
+const THIN: f32 = 12.0;
+/// Seconds that a jump to another view takes.
+const GLIDE: f64 = 0.18;
 
 /// What the pointer acts on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -45,10 +48,37 @@ pub struct PlotState {
     pub row: Option<usize>,
     /// Channel to emphasise in the next frame, set while hovering its name.
     pub focus: Option<usize>,
+    /// The channel whose line or lane is under the pointer.
+    pub near: Option<usize>,
+    /// The view from before a jump that happened in this frame.
+    jump: Option<View>,
+    glide: Option<Glide>,
     /// Width of the widest label of the left and the right axes in the last frame.
     ticks: [f32; 2],
     pub names: names::State,
     scenes: HashMap<usize, Arc<Scene>>,
+}
+
+/// The ranges of x and of the y axes of every plot.
+#[derive(Clone, PartialEq)]
+struct View {
+    x: Range,
+    y: Vec<[Range; 2]>,
+}
+
+impl View {
+    fn of(doc: &Doc) -> Self {
+        Self { x: doc.view, y: doc.plots.iter().map(|p| [p.axes[0].view, p.axes[1].view]).collect() }
+    }
+}
+
+/// A short animation after a jump, so that one sees where the new view lies in the old one.
+struct Glide {
+    start: f64,
+    from: View,
+    to: View,
+    /// As set in the last frame. If the view differs, the user has moved it since.
+    last: View,
 }
 
 pub struct Env<'a> {
@@ -56,6 +86,8 @@ pub struct Env<'a> {
     pub gpu: &'a Arc<Mutex<Gpu>>,
     pub fit_y: bool,
     pub layout: Layout,
+    /// For a picture: without the pointer's traces and the buttons.
+    pub clean: bool,
     /// Distinguishes the textures of several open files.
     pub doc_id: u64,
 }
@@ -129,9 +161,61 @@ fn limit_x(doc: &Doc, want: Range) -> Range {
     (want.0 + shift, want.1 + shift)
 }
 
-pub fn reset(doc: &mut Doc) {
+pub fn reset(doc: &mut Doc, st: &mut PlotState) {
+    st.jump = Some(View::of(doc));
     doc.view = doc.full_view();
+    free_y(doc, st);
+}
+
+/// Lets all y axes follow the data again.
+pub fn free_y(doc: &mut Doc, st: &mut PlotState) {
+    st.jump.get_or_insert_with(|| View::of(doc));
     doc.plots.iter_mut().flat_map(|p| &mut p.axes).for_each(|a| a.manual = false);
+}
+
+/// Fits the y axes that the user did not move, and plays the animation after a jump.
+fn settle_views(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, width: u32) {
+    let now = ui.input(|i| i.time);
+    if let Some(from) = st.jump.take() {
+        let to = View::of(doc);
+        st.glide = Some(Glide { start: now, last: from.clone(), from, to });
+    } else if st.glide.as_ref().is_some_and(|g| g.last != View::of(doc)) {
+        st.glide = None;
+    }
+    let progress = st.glide.as_ref().map_or(1.0, |g| ((now - g.start) / GLIDE).clamp(0.0, 1.0));
+    let eased = 1.0 - (1.0 - progress).powi(3);
+    let mix = |a: Range, b: Range| if eased < 1.0 { (lerp((a.0, b.0), eased), lerp((a.1, b.1), eased)) } else { b };
+    if let Some(g) = &st.glide {
+        doc.view = mix(g.from.x, g.to.x);
+    }
+    let Some(x) = &doc.x else { return };
+    let sorted = x.sorted;
+    // Fits to where the glide ends, or the scale would move twice.
+    let end = st.glide.as_ref().map_or(doc.view, |g| g.to.x);
+    let rows = (env.fit_y && sorted).then(|| {
+        let map = XMap::new(&x.values, end, width, sorted);
+        (map.first, map.last)
+    });
+    for p in 0..doc.plots.len() {
+        for side in [Side::Left, Side::Right] {
+            let k = side as usize;
+            let glide = st.glide.as_ref().and_then(|g| Some((g.from.y.get(p)?[k], g.to.y.get(p)?[k])));
+            let axis = &doc.plots[p].axes[k];
+            let target = match glide {
+                Some((_, to)) if axis.manual => to,
+                None if axis.manual => axis.view,
+                _ => doc.fitted(p, side, rows),
+            };
+            doc.plots[p].axes[k].view = glide.map_or(target, |(from, _)| mix(from, target));
+        }
+    }
+    if progress < 1.0 {
+        let last = View::of(doc);
+        st.glide.as_mut().unwrap().last = last;
+        ui.ctx().request_repaint();
+    } else {
+        st.glide = None;
+    }
 }
 
 /// `column` is the width of the names, which can be dragged.
@@ -147,7 +231,7 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     (m.left, m.right) = (widen(m.left, ticks[0]), widen(m.right, ticks[1]));
     let full = Rect::from_min_max(all.min + vec2(m.pad, 6.0), all.max - vec2(m.pad, m.pad));
     let names = if m.column { column.clamp(150.0, (all.width() * 0.4).max(150.0)).round() } else { 0.0 };
-    if m.cards && full.height() / (doc.plots.len() as f32) < 190.0 {
+    if !m.column && full.height() / (doc.plots.len() as f32) < 190.0 {
         m.header = names::COMPACT;
     }
     st.names.beside = full.left() + names;
@@ -156,31 +240,23 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let left = if m.column { m.left } else { m.left.max(lane_names(doc, ui)) };
     let x0 = snap(full.left() + names + left);
     let x1 = snap(full.right() - if has_right { m.right } else { m.margin }).max(x0 + 40.0);
-    let strip = if has_events && !m.cards { STRIP } else { 0.0 };
+    let strip = if has_events && m.column { STRIP } else { 0.0 };
     let body = Rect::from_min_max(full.min + vec2(names, strip), full.max);
     let rects = arrange(doc, body, x0, x1, &m, snap);
     let x_axis = Rect::from_min_max(pos2(x0, full.bottom() - m.x_axis), pos2(x1, full.bottom()));
     paint_cards(ui, env, &m, &rects, body.with_min_y(full.top()), full);
 
-    let hover = interact(doc, st, ui, env, &rects, x_axis);
+    let hover = interact(doc, st, ui, &rects, x_axis).filter(|_| !env.clean);
 
     let width = ((x1 - x0) * ppp).round() as u32;
+    settle_views(doc, st, ui, env, width);
     let Some(x) = &doc.x else { return };
     let values = x.values.clone();
     let map = XMap::new(&values, doc.view, width, x.sorted);
-    for p in 0..doc.plots.len() {
-        for side in [Side::Left, Side::Right] {
-            if env.fit_y {
-                let rows = (map.first, map.last);
-                doc.plots[p].axes[side as usize].view = doc.fitted(p, side, x_sorted(doc).then_some(rows));
-            } else if !doc.plots[p].axes[side as usize].manual {
-                doc.plots[p].axes[side as usize].view = doc.fitted(p, side, None);
-            }
-        }
-    }
 
     let cursor = hover.filter(|(t, _)| !matches!(t, Target::Y(..)));
     st.row = cursor.and_then(|(_, pos)| nearest_row(doc, &map, &rects, pos, x0, ppp));
+    st.near = cursor.zip(st.row).and_then(|((_, pos), row)| nearest_channel(doc, &rects, pos, row));
     for (p, r) in rects.iter().enumerate() {
         paint_plot(doc, st, ui, env, p, r, &map, ppp);
     }
@@ -188,8 +264,8 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
         ui.ctx().request_repaint();
     }
     let focus = st.focus.take();
-    // A pill with the time covers labels of the x axis, except where the readout has the time.
-    let pill = st.row.filter(|_| !m.framed).zip(doc.x.as_ref()).map(|(row, x)| {
+    // A pill with the time covers labels of the x axis.
+    let pill = st.row.zip(doc.x.as_ref()).map(|(row, x)| {
         let half = time_text(ui.painter(), x, map.x[row], Color32::WHITE).size().x / 2.0 + 7.0;
         (x0 + map.px(map.x[row]) as f32 / ppp, half)
     });
@@ -202,13 +278,12 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
         match env.layout {
             Layout::Tracks => {
                 let x = egui::Rangef::new(full.left(), full.left() + names - 10.0);
-                names::track(doc, st, ui, env.theme, p, r, x);
+                names::track(doc, st, ui, env.theme, p, r, x, rest.filter(|_| !env.clean));
             }
-            Layout::Paper => names::legend(doc, st, ui, env.theme, p, r),
             Layout::Instrument => names::readouts(doc, st, ui, env.theme, p, r, rest),
         }
     }
-    if m.column {
+    if m.column && !env.clean {
         let foot = Rect::from_min_size(pos2(full.left() + 4.0, full.bottom() - 32.0), vec2(names - 14.0, 26.0));
         names::foot(doc, st, ui, env.theme, foot);
         let edge = Rect::from_x_y_ranges(full.left() + names - 8.0..=full.left() + names, full.y_range());
@@ -230,12 +305,8 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
 
     paint_zoom_box(st, ui, env, &rects, x_axis);
     // The names may have changed the channels, and with them the lanes.
-    if let Some((Target::Plot(p), pos)) = hover
-        && st.zoom_box.is_none()
-        && p < doc.plots.len()
-        && rects.len() == doc.plots.len()
-    {
-        paint_cursor(doc, st, ui, env, &rects, p, pos, &map, ppp);
+    if matches!(hover, Some((Target::Plot(_), _))) && st.zoom_box.is_none() && rects.len() == doc.plots.len() {
+        paint_cursor(doc, st, ui, env, &rects, &map, ppp);
     }
 }
 
@@ -268,7 +339,7 @@ fn paint_cards(ui: &Ui, env: &Env, m: &Metrics, rects: &[PlotRects], panel: Rect
             let y = ((w[0].area.bottom() + w[1].area.top()) / 2.0).round();
             ui.painter().hline(full.x_range(), y, edge);
         }
-    } else if m.cards {
+    } else {
         rects.iter().for_each(|r| card(Rect::from_min_max(r.header.min, pos2(full.right(), r.area.bottom() + 12.0))));
     }
 }
@@ -324,18 +395,18 @@ fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, m: &Metrics, snap: impl Fn(f
 
 // ---------------------------------------------------------------- input
 
-fn interact(
-    doc: &mut Doc,
-    st: &mut PlotState,
-    ui: &Ui,
-    env: &Env,
-    rects: &[PlotRects],
-    x_axis: Rect,
-) -> Option<(Target, Pos2)> {
-    let base = Id::unique(("plots", env.doc_id));
+fn interact(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: Rect) -> Option<(Target, Pos2)> {
+    let base = Id::unique("plots");
     let mut areas = vec![(Target::X, x_axis)];
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        st.zoom_box = None;
+    }
+    let mut top = rects.first().map_or(0.0, |r| r.header.top());
     for (p, r) in rects.iter().enumerate() {
-        areas.push((Target::Plot(p), r.area));
+        // Neighbours share the gap between them, so that the pointer never falls out of the plots.
+        let bottom = rects.get(p + 1).map_or(r.area.bottom(), |n| (r.area.bottom() + n.header.top()) / 2.0);
+        areas.push((Target::Plot(p), Rect::from_x_y_ranges(r.area.x_range(), top..=bottom)));
+        top = bottom;
         if r.lines.height() > 0.0 {
             let left = Rect::from_min_max(pos2(r.header.left(), r.lines.top()), r.lines.left_bottom());
             let right = Rect::from_min_max(r.lines.right_top(), pos2(r.header.right(), r.lines.bottom()));
@@ -348,7 +419,7 @@ fn interact(
     let mut hover = None;
     for (target, rect) in areas {
         let r = ui.interact(rect, base.with(target), Sense::click_and_drag());
-        act(doc, st, ui, env, rects, x_axis, target, &r);
+        act(doc, st, ui, rects, x_axis, target, &r);
         if let Some(pos) = r.hover_pos().filter(|p| rect.contains(*p)) {
             hover = Some((target, pos));
         }
@@ -361,88 +432,83 @@ fn interact(
     hover
 }
 
-#[allow(clippy::too_many_arguments)]
-fn act(
-    doc: &mut Doc,
-    st: &mut PlotState,
-    ui: &Ui,
-    env: &Env,
-    rects: &[PlotRects],
-    x_axis: Rect,
-    target: Target,
-    r: &Response,
-) {
+fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: Rect, target: Target, r: &Response) {
     let (shift, scroll, pinch) = ui.input(|i| (i.modifiers.shift, i.smooth_scroll_delta(), i.zoom_delta()));
-    // The axes a gesture on this target moves. Shift limits it to x.
     let moves_x = !matches!(target, Target::Y(..));
     let y_axes: Vec<(usize, Side)> = match target {
         Target::Plot(p) => vec![(p, Side::Left), (p, Side::Right)],
         Target::Y(p, side) => vec![(p, side)],
         Target::X => Vec::new(),
     };
-    let y_axes = |only_x: bool| if only_x || env.fit_y { &[][..] } else { &y_axes[..] };
+    // Over time, y stays as it is while x moves, or the lines would soon be out of sight. Curves move freely.
+    let moves_y = matches!(target, Target::Y(..)) || !x_sorted(doc);
 
     if r.double_clicked() {
+        st.jump = Some(View::of(doc));
         if moves_x {
             doc.view = doc.full_view();
         }
-        y_axes(false).iter().for_each(|(p, s)| doc.plots[*p].axes[*s as usize].manual = false);
+        y_axes.iter().for_each(|(p, s)| doc.plots[*p].axes[*s as usize].manual = false);
         return;
     }
-    if r.dragged_by(egui::PointerButton::Primary) {
+
+    let boxed = shift && r.drag_started_by(egui::PointerButton::Primary);
+    if boxed || r.drag_started_by(egui::PointerButton::Secondary) {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        st.zoom_box = origin.map(|o| (target, o));
+    }
+    if r.dragged_by(egui::PointerButton::Primary) && st.zoom_box.is_none() {
         let d = r.drag_delta();
         if moves_x && d.x != 0.0 {
             let by = d.x as f64 / x_axis.width() as f64 * (doc.view.1 - doc.view.0);
             doc.view = limit_x(doc, (doc.view.0 - by, doc.view.1 - by));
         }
         if d.y != 0.0 {
-            for (p, s) in y_axes(false) {
+            for (p, s) in &y_axes {
                 let a = &mut doc.plots[*p].axes[*s as usize];
-                let by = d.y as f64 / rects[*p].lines.height().max(1.0) as f64 * (a.view.1 - a.view.0);
-                a.view = (a.view.0 + by, a.view.1 + by);
-                a.manual = true;
-            }
-        }
-    }
-
-    if r.drag_started_by(egui::PointerButton::Secondary) {
-        let origin = ui.input(|i| i.pointer.press_origin());
-        st.zoom_box = origin.map(|o| (target, o));
-    }
-    if r.drag_stopped_by(egui::PointerButton::Secondary)
-        && let Some((t, from)) = st.zoom_box.take()
-        && let Some(to) = r.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
-        && t == target
-    {
-        let b = Rect::from_two_pos(from, to);
-        if moves_x && b.width() > 4.0 {
-            let at = |x: f32| lerp(doc.view, ((x - x_axis.left()) / x_axis.width()).clamp(0.0, 1.0) as f64);
-            doc.view = limit_x(doc, (at(b.left()), at(b.right())));
-        }
-        if b.height() > 4.0 {
-            for (p, s) in y_axes(shift) {
-                let lines = rects[*p].lines;
-                let a = &mut doc.plots[*p].axes[*s as usize];
-                let at = |y: f32| lerp(a.view, ((lines.bottom() - y) / lines.height()).clamp(0.0, 1.0) as f64);
-                let (lo, hi) = (at(b.bottom()), at(b.top()));
-                if hi > lo {
-                    a.view = (lo, hi);
+                // An axis that was zoomed has more to show above and below.
+                if moves_y || a.manual {
+                    let by = d.y as f64 / rects[*p].lines.height().max(1.0) as f64 * (a.view.1 - a.view.0);
+                    a.view = (a.view.0 + by, a.view.1 + by);
                     a.manual = true;
                 }
             }
         }
     }
+    if r.drag_stopped()
+        && let Some((t, from)) = st.zoom_box.filter(|b| b.0 == target)
+        && let Some(to) = r.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
+    {
+        st.zoom_box = None;
+        let b = Rect::from_two_pos(from, to);
+        let (in_x, in_y) = box_sides(t, b);
+        if in_x || in_y {
+            st.jump = Some(View::of(doc));
+        }
+        if in_x {
+            let at = |x: f32| lerp(doc.view, ((x - x_axis.left()) / x_axis.width()).clamp(0.0, 1.0) as f64);
+            doc.view = limit_x(doc, (at(b.left()), at(b.right())));
+        }
+        for (p, s) in y_axes.iter().filter(|_| in_y) {
+            let lines = rects[*p].lines;
+            let a = &mut doc.plots[*p].axes[*s as usize];
+            let at = |y: f32| lerp(a.view, ((lines.bottom() - y) / lines.height()).clamp(0.0, 1.0) as f64);
+            let (lo, hi) = (at(b.bottom()), at(b.top()));
+            if hi > lo {
+                a.view = (lo, hi);
+                a.manual = true;
+            }
+        }
+    }
 
     let Some(pos) = r.hover_pos().filter(|p| r.rect.contains(*p)) else { return };
-    // With shift held, the system may report vertical scrolling as horizontal.
-    let turn = if shift { scroll.x + scroll.y } else { scroll.y };
-    let factor = (-turn as f64 * 0.0035).exp() / pinch as f64;
+    let factor = (-scroll.y as f64 * 0.0035).exp() / pinch as f64;
     if factor != 1.0 {
         if moves_x {
             let at = unlerp((x_axis.left() as f64, x_axis.right() as f64), pos.x as f64);
             doc.view = limit_x(doc, zoom(doc.view, at, factor));
         }
-        for (p, s) in y_axes(shift) {
+        for (p, s) in y_axes.iter().filter(|_| moves_y) {
             let lines = rects[*p].lines;
             let at = ((lines.bottom() - pos.y) / lines.height().max(1.0)).clamp(0.0, 1.0) as f64;
             let a = &mut doc.plots[*p].axes[*s as usize];
@@ -453,9 +519,19 @@ fn act(
             }
         }
     }
-    if !shift && moves_x && scroll.x != 0.0 {
+    // With shift held, a mouse wheel scrolls sideways, too.
+    if moves_x && scroll.x != 0.0 {
         let by = scroll.x as f64 / x_axis.width() as f64 * (doc.view.1 - doc.view.0);
         doc.view = limit_x(doc, (doc.view.0 - by, doc.view.1 - by));
+    }
+}
+
+/// Whether a box zooms x and y. A flat or narrow one selects a range along its longer side.
+fn box_sides(target: Target, b: Rect) -> (bool, bool) {
+    match target {
+        Target::Plot(_) => (b.width() >= THIN, b.height() >= THIN),
+        Target::X => (b.width() > 4.0, false),
+        Target::Y(..) => (false, b.height() > 4.0),
     }
 }
 
@@ -480,6 +556,24 @@ fn nearest_row(doc: &Doc, map: &XMap, rects: &[PlotRects], pos: Pos2, x0: f32, p
         }
     }
     best.1
+}
+
+/// The channel that the pointer is on: a lane, or the closest line.
+fn nearest_channel(doc: &Doc, rects: &[PlotRects], pos: Pos2, row: usize) -> Option<usize> {
+    let (p, r) = rects.iter().enumerate().find(|(_, r)| r.area.contains(pos))?;
+    if let Some((i, ..)) = r.lanes.iter().find(|l| l.2.contains(pos)) {
+        return Some(*i);
+    }
+    let lines = doc.channels.iter().enumerate().filter(|(_, c)| c.on(p) && c.style.on_axis() && c.shown().is_some());
+    let distance = |c: &Channel| (line_y(doc, p, r, c, row) - pos.y).abs();
+    let close = lines.map(|(i, c)| (distance(c), i)).filter(|(d, _)| *d < 24.0);
+    close.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i)| i)
+}
+
+/// Where a line is at a row; NaN if there is no value.
+fn line_y(doc: &Doc, p: usize, r: &PlotRects, c: &Channel, row: usize) -> f32 {
+    let view = doc.plots[p].axes[c.side as usize].view;
+    r.lines.bottom() - unlerp(view, c.at(row)) as f32 * r.lines.height()
 }
 
 // ---------------------------------------------------------------- painting
@@ -510,16 +604,13 @@ fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r
     let theme = env.theme;
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let (m, t) = (env.layout.metrics(), env.layout.tones(theme));
-    if m.framed {
-        painter.rect_filled(r.area, m.radius, t.plot);
-    }
     let grid = Stroke::new(1.0, t.grid);
     let line_x = |x: f32| (x * ppp).floor() / ppp + 0.5 / ppp;
 
     let kind = doc.x.as_ref().unwrap().kind;
     for tick in axis::x_ticks(kind, doc.view.0, doc.view.1, r.area.width() as f64 / 90.0) {
         let x = r.area.left() + unlerp(doc.view, tick.at) as f32 * r.area.width();
-        if !m.cards && (r.area.left() + 4.0..r.area.right() - 4.0).contains(&x) {
+        if m.column && (r.area.left() + 4.0..r.area.right() - 4.0).contains(&x) {
             painter.vline(line_x(x), r.lines.y_range(), grid);
         }
     }
@@ -532,19 +623,21 @@ fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r
             // Only one axis draws grid lines; two sets would not line up.
             let lines = side == Side::Left || !both[0].1;
             let ink = axis_ink(doc, theme, p, side);
-            let tick_ink = ink.filter(|_| !m.framed).unwrap_or(t.tick);
+            let tick_ink = ink.unwrap_or(t.tick);
             let (unit_x, unit_align) = match side {
                 Side::Left => (r.area.left() - 9.0, Align2::RIGHT_CENTER),
                 Side::Right => (r.area.right() + 9.0, Align2::LEFT_CENTER),
             };
             let unit = axis_label(doc, p, side);
             // The readouts of cards have the unit already.
-            let has_unit = !unit.is_empty() && !m.cards;
+            let has_unit = !unit.is_empty() && m.column;
             if has_unit {
                 let y = r.lines.top() + 7.0;
                 painter.text(pos2(unit_x, y), unit_align, unit, medium(FONT), ink.unwrap_or(t.tick));
             }
-            for tick in axis::number_ticks(view.0, view.1, (r.lines.height() as f64 / 31.0).max(2.0)) {
+            // Tall plots do not need a label every few millimetres.
+            let height = r.lines.height() as f64;
+            for tick in axis::number_ticks(view.0, view.1, (height / 31.0).min(3.0 + height / 70.0).max(2.0)) {
                 let y = r.lines.bottom() - unlerp(view, tick.at) as f32 * r.lines.height();
                 if lines && y < r.lines.bottom() - 2.0 && y > r.lines.top() + 2.0 {
                     let s = if tick.at == 0.0 { Stroke::new(1.0, t.zero) } else { grid };
@@ -609,9 +702,6 @@ fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r
         let font = FontId::proportional(13.0);
         painter.text(r.area.center(), Align2::CENTER_CENTER, "No visible channels", font, theme.overlay);
     }
-    if m.framed {
-        painter.rect_stroke(r.area, m.radius, Stroke::new(1.0, t.edge), StrokeKind::Outside);
-    }
 }
 
 struct BlockLabel {
@@ -661,7 +751,7 @@ fn build_scene(
             let (color, alpha): (Color32, f32) = match value {
                 _ if resting => (env.theme.surface1, if dark { 0.22 } else { 0.25 }),
                 None => (theme_ink(env.theme, c), 0.7),
-                Some(_) if two_state => (theme_ink(env.theme, c), if m.cards { 0.95 } else { 0.7 }),
+                Some(_) if two_state => (theme_ink(env.theme, c), if !m.column { 0.95 } else { 0.7 }),
                 Some(v) => {
                     let rank = cache.states.partition_point(|s| *s < v);
                     (env.theme.ink(crate::theme::Ink::series(rank)), if dark { 0.34 } else { 0.3 })
@@ -695,14 +785,7 @@ fn build_scene(
 
     // Resting blocks go first, so that they never cover a short active one.
     rest.append(&mut blocks);
-    let mut scene = Scene {
-        key,
-        size,
-        line_height,
-        blocks: rest,
-        radius: if m.framed { m.radius * ppp } else { 0.0 },
-        ..Default::default()
-    };
+    let mut scene = Scene { key, size, line_height, blocks: rest, ..Default::default() };
     let markers = map.sparse_samples(9.0 * ppp as f64);
     let mut order: Vec<usize> = (0..doc.channels.len()).filter(|i| doc.channels[*i].on(p)).collect();
     // The emphasised line goes on top.
@@ -725,7 +808,7 @@ fn build_scene(
             1.0
         };
         let points = from..scene.points.len();
-        if m.cards && x_sorted(doc) {
+        if !m.column && x_sorted(doc) {
             let [r, g, b, a] = color;
             // The areas of many lines would add up to a haze.
             let depth = if env.theme.dark { 0.22 } else { 0.16 } * (3.0 / lines as f32).min(1.0).powi(2);
@@ -765,8 +848,8 @@ fn theme_ink(theme: &Theme, c: &Channel) -> Color32 {
 }
 
 /// The x position at the cursor, without the date.
-fn time_text(painter: &egui::Painter, x: &XAxis, at: f64, ink: Color32) -> std::sync::Arc<egui::Galley> {
-    let text = axis::x_value(x.kind, at, x.step);
+fn time_text(painter: &egui::Painter, x: &XAxis, at: f64, ink: Color32) -> Arc<egui::Galley> {
+    let text = axis::x_value(x.kind, at, x.step, x.decimals);
     let time = text.rsplit_once(' ').map_or(text.as_str(), |t| t.1);
     painter.layout_no_wrap(time.to_owned(), medium(12.0), ink)
 }
@@ -790,7 +873,7 @@ fn paint_x_axis(doc: &Doc, ui: &Ui, env: &Env, rects: &[PlotRects], r: Rect, ful
             let text = painter.layout_no_wrap(sub, font.clone(), theme.overlay);
             let left = (at - text.size().x / 2.0).clamp(full.left() + 4.0, full.right() - text.size().x - 4.0);
             let under_pill = |(x, half): (f32, f32)| left < x + half + 6.0 && left + text.size().x > x - half - 6.0;
-            if left > free && !(m.cards && pill.is_some_and(under_pill)) {
+            if left > free && !pill.is_some_and(under_pill) {
                 free = left + text.size().x + 8.0;
                 painter.galley(pos2(left, bottom + m.x_label + 15.0), text, theme.overlay);
             }
@@ -798,15 +881,18 @@ fn paint_x_axis(doc: &Doc, ui: &Ui, env: &Env, rects: &[PlotRects], r: Rect, ful
     }
     if x.kind == axis::XKind::Number {
         let unit = if x.unit.is_empty() { String::new() } else { format!(" ({})", x.unit) };
-        let at = pos2(r.center().x, bottom + m.x_label + 15.0);
-        painter.text(at, Align2::CENTER_TOP, format!("{}{unit}", x.name), font, theme.overlay);
+        let name = painter.layout_no_wrap(format!("{}{unit}", x.name), font, theme.overlay);
+        let half_name = name.size().x / 2.0;
+        if pill.is_none_or(|(x, half)| (x - r.center().x).abs() > half + half_name + 6.0) {
+            painter.galley(pos2(r.center().x - half_name, bottom + m.x_label + 15.0), name, theme.overlay);
+        }
     }
 }
 
 /// Dashed lines through all plots, with a tag above the first or, on cards, at its top.
 fn paint_events(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], map: &XMap, ppp: f32) {
     let (theme, t) = (env.theme, env.layout.tones(env.theme));
-    let above = !env.layout.metrics().cards;
+    let above = env.layout.metrics().column;
     let painter = ui.painter();
     for i in 0..doc.channels.len() {
         let c = &doc.channels[i];
@@ -847,9 +933,8 @@ fn paint_events(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, rects: &[
             } else {
                 Rect::from_min_size(pos2(x, top.area.top()), size)
             };
-            let under = if above && !env.layout.metrics().column { t.window } else { t.plot };
             let hovered = names::react(doc, st, ui, tag, None, ("event", i, n), i);
-            painter.rect_filled(tag, 4.0, under.lerp_to_gamma(color, if hovered { 0.3 } else { 0.18 }));
+            painter.rect_filled(tag, 4.0, t.plot.lerp_to_gamma(color, if hovered { 0.3 } else { 0.18 }));
             painter.with_clip_rect(tag).galley(tag.min + vec2(6.0, (17.0 - text.size().y) / 2.0), text, ink);
         }
     }
@@ -858,22 +943,18 @@ fn paint_events(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, rects: &[
 fn paint_zoom_box(st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], x_axis: Rect) {
     let Some((target, from)) = st.zoom_box else { return };
     let Some(to) = ui.input(|i| i.pointer.latest_pos()) else { return };
-    let only_x = ui.input(|i| i.modifiers.shift) || env.fit_y;
-    let mut b = Rect::from_two_pos(from, to);
+    let b = Rect::from_two_pos(from, to);
     let accent = env.theme.accent();
     let mut boxes = Vec::new();
-    match target {
-        Target::Plot(p) if !only_x => boxes.push(b.intersect(rects[p].area)),
+    let (x, y) = (b.x_range().intersection(x_axis.x_range()), b.y_range());
+    match (target, box_sides(target, b)) {
+        (Target::Plot(p), (true, true)) if p < rects.len() => boxes.push(b.intersect(rects[p].area)),
         // An x range applies to all plots, so show it on all of them.
-        Target::Plot(_) | Target::X => {
-            b = b
-                .intersect(Rect::everything_right_of(x_axis.left()))
-                .intersect(Rect::everything_left_of(x_axis.right()));
-            boxes.extend(rects.iter().map(|r| Rect::from_x_y_ranges(b.x_range(), r.area.y_range())));
+        (_, (true, _)) => boxes.extend(rects.iter().map(|r| Rect::from_x_y_ranges(x, r.area.y_range()))),
+        (Target::Plot(p) | Target::Y(p, _), (_, true)) if p < rects.len() => {
+            boxes.push(Rect::from_x_y_ranges(rects[p].lines.x_range(), y).intersect(rects[p].lines))
         }
-        Target::Y(p, _) => {
-            boxes.push(Rect::from_x_y_ranges(rects[p].lines.x_range(), b.y_range()).intersect(rects[p].lines))
-        }
+        _ => {}
     }
     for b in boxes {
         ui.painter().rect(
@@ -886,146 +967,31 @@ fn paint_zoom_box(st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], x_axi
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_cursor(
-    doc: &Doc,
-    st: &PlotState,
-    ui: &Ui,
-    env: &Env,
-    rects: &[PlotRects],
-    p: usize,
-    pos: Pos2,
-    map: &XMap,
-    ppp: f32,
-) {
-    let (Some(row), Some(x)) = (st.row, &doc.x) else { return };
+/// A line through all plots at the pointer, with a dot on every line and the time below.
+fn paint_cursor(doc: &Doc, st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], map: &XMap, ppp: f32) {
+    let (Some(row), Some(x), Some(last)) = (st.row, &doc.x, rects.last()) else { return };
     let (theme, m, t) = (env.theme, env.layout.metrics(), env.layout.tones(env.theme));
     let painter = ui.painter();
     let at = map.x[row];
-    let sx = rects[p].area.left() + map.px(at) as f32 / ppp;
-    let on_screen = rects[p].area.x_range().expand(1.0).contains(sx);
-    if on_screen {
-        for r in rects {
-            painter.vline(sx, r.area.y_range(), Stroke::new(1.0, theme.overlay.gamma_multiply(0.8)));
-        }
-    }
-
-    // Dots on every line; the one next to the pointer is emphasised in the readout.
-    let mut closest = (24.0, None);
-    for (q, r) in rects.iter().enumerate() {
-        for (i, c) in doc.channels.iter().enumerate().filter(|(_, c)| c.on(q)) {
-            if c.shown().is_none() {
-                continue;
-            }
-            if let Some((_, _, lane)) = r.lanes.iter().find(|(l, _, rect)| *l == i && rect.y_range().contains(pos.y)) {
-                if q == p && lane.contains(pos) {
-                    closest = (0.0, Some(i));
-                }
-                continue;
-            }
-            let v = c.at(row);
-            if !c.style.on_axis() || v.is_nan() {
-                continue;
-            }
-            let view = doc.plots[q].axes[c.side as usize].view;
-            let y = r.lines.bottom() - unlerp(view, v) as f32 * r.lines.height();
-            if on_screen && r.lines.y_range().contains(y) {
-                painter.circle(pos2(sx, y), 4.5, theme.ink(c.ink), Stroke::new(2.0, t.plot));
-            }
-            let d = (y - pos.y).abs();
-            if q == p && d < closest.0 {
-                closest = (d, Some(i));
-            }
-        }
-    }
-
-    if !m.framed {
-        // The values stand next to the names, so only the time is needed here.
-        let ink = if theme.dark { theme.crust } else { Color32::WHITE };
-        let text = time_text(painter, x, at, ink);
-        let Some(last) = rects.last().filter(|_| on_screen) else { return };
-        let center = pos2(sx, last.area.bottom() + m.x_label + 7.5);
-        let pill = Rect::from_center_size(center, text.size() + vec2(14.0, 6.0));
-        painter.rect_filled(pill, 6.0, theme.text);
-        painter.galley(pill.center() - text.size() / 2.0, text, ink);
+    let sx = last.area.left() + map.px(at) as f32 / ppp;
+    if !last.area.x_range().expand(1.0).contains(sx) {
         return;
     }
-
-    if !st.names.is_idle() {
-        // The editor stands there.
-        return;
-    }
-    struct Entry {
-        ink: Option<Color32>,
-        name: String,
-        value: String,
-        strong: bool,
-    }
-    let mut entries = Vec::new();
-    for (i, c) in doc.channels.iter().enumerate().filter(|(_, c)| c.on(p) || c.style == Style::Events) {
-        let Some(cache) = c.shown() else { continue };
-        let v = c.at(row);
-        if c.style == Style::Events && v.is_nan() {
-            continue;
-        }
-        let strong = closest.1 == Some(i);
-        let (ink, value) = (Some(theme.ink(c.ink)), describe(doc, c, v));
-        entries.push(Entry { ink, name: c.name.clone(), value, strong });
-        if c.style == Style::Bits && !v.is_nan() {
-            let set = cache.lanes.iter().filter_map(|l| l.bit).filter(|b| v as i64 as u64 >> b & 1 == 1);
-            for bit in set.take(12) {
-                let name = c.bits.get(&bit).cloned().unwrap_or_else(|| format!("bit {bit}"));
-                entries.push(Entry { ink: None, name, value: String::new(), strong });
+    for (p, r) in rects.iter().enumerate() {
+        painter.vline(sx, r.area.y_range(), Stroke::new(1.0, theme.overlay.gamma_multiply(0.8)));
+        for (i, c) in doc.channels.iter().enumerate() {
+            let y = line_y(doc, p, r, c, row);
+            if c.on(p) && c.style.on_axis() && c.shown().is_some() && r.lines.y_range().contains(y) {
+                let size = if st.near == Some(i) { 5.5 } else { 4.5 };
+                painter.circle(pos2(sx, y), size, theme.ink(c.ink), Stroke::new(2.0, t.plot));
             }
         }
     }
-    let extra = entries.len().saturating_sub(28);
-    entries.truncate(28);
-
-    let font = FontId::proportional(12.0);
-    let title = painter.layout_no_wrap(axis::x_value(x.kind, at, x.step), medium(12.0), theme.text);
-    let color = |e: &Entry| if e.strong { theme.text } else { theme.subtext };
-    let rows: Vec<_> = entries
-        .iter()
-        .map(|e| {
-            let name = painter.layout(e.name.clone(), font.clone(), color(e), 260.0);
-            let value = painter.layout(e.value.clone(), medium(12.0), theme.text, 260.0);
-            let height = name.size().y.max(value.size().y) + 3.0;
-            (e, name, value, height)
-        })
-        .collect();
-    let names = rows.iter().map(|r| r.1.size().x).fold(0.0, f32::max);
-    let values = rows.iter().map(|r| r.2.size().x).fold(0.0, f32::max);
-    let width = (names + values + 34.0).max(title.size().x) + 20.0;
-    let height = 34.0 + rows.iter().map(|r| r.3).sum::<f32>() + if extra > 0 { 16.0 } else { 0.0 };
-
-    let screen = ui.ctx().content_rect().shrink(6.0);
-    let mut min = pos + vec2(18.0, 14.0);
-    if min.x + width > screen.right() {
-        min.x = pos.x - width - 18.0;
-    }
-    min.y = min.y.min(screen.bottom() - height).max(screen.top());
-    let card = Rect::from_min_size(min, vec2(width, height));
-    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("readout")));
-    painter.add(ui.visuals().popup_shadow.as_shape(card, CornerRadius::same(8)));
-    painter.rect(card, 8.0, t.plot.gamma_multiply(0.97), Stroke::new(1.0, t.edge), StrokeKind::Inside);
-    painter.galley(card.min + vec2(10.0, 7.0), title, theme.text);
-    let mut y = card.top() + 28.0;
-    for r in &rows {
-        let (e, name, value, height) = r;
-        if e.strong {
-            let band = Rect::from_min_size(pos2(card.left() + 4.0, y - 1.5), vec2(width - 8.0, *height));
-            painter.rect_filled(band, 4.0, t.grid);
-        }
-        if let Some(ink) = e.ink {
-            let dot = Rect::from_min_size(pos2(card.left() + 10.0, y + 3.5), vec2(8.0, 8.0));
-            painter.rect_filled(dot, 2.5, ink);
-        }
-        painter.galley(pos2(card.left() + 24.0, y), name.clone(), theme.subtext);
-        painter.galley(pos2(card.right() - 10.0 - value.size().x, y), value.clone(), theme.subtext);
-        y += height;
-    }
-    if extra > 0 {
-        painter.text(pos2(card.left() + 24.0, y), Align2::LEFT_TOP, format!("+{extra} more"), font, theme.overlay);
-    }
+    // The values stand next to the names, so only the time is needed here.
+    let ink = if theme.dark { theme.crust } else { Color32::WHITE };
+    let text = time_text(painter, x, at, ink);
+    let center = pos2(sx, last.area.bottom() + m.x_label + 7.5);
+    let pill = Rect::from_center_size(center, text.size() + vec2(14.0, 6.0));
+    painter.rect_filled(pill, 6.0, theme.text);
+    painter.galley(pill.center() - text.size() / 2.0, text, ink);
 }

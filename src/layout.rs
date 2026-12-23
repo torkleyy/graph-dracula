@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum Layout {
     #[default]
+    // Settings may still have a layout that no longer exists.
+    #[serde(alias = "paper")]
     Tracks,
-    Paper,
     Instrument,
 }
 
@@ -34,12 +35,9 @@ pub struct Metrics {
     /// From the last plot down to the labels of the x axis.
     pub x_label: f32,
     pub half_width: f32,
-    /// The names stand in a column left of the plots.
+    /// The names stand in a column left of the plots. Otherwise every plot is a card with readouts,
+    /// gradients and glow.
     pub column: bool,
-    /// Every plot has its own frame, and the readout follows the pointer.
-    pub framed: bool,
-    /// Every plot is a card with readouts, gradients and glow.
-    pub cards: bool,
 }
 
 pub struct Tones {
@@ -52,9 +50,8 @@ pub struct Tones {
 }
 
 impl Layout {
-    pub const ALL: [(Layout, &'static str, &'static str); 3] = [
+    pub const ALL: [(Layout, &'static str, &'static str); 2] = [
         (Layout::Tracks, "Tracks", "Names and values next to their lines and lanes"),
-        (Layout::Paper, "Paper", "Plots fill the window, with floating legends and values at the pointer"),
         (Layout::Instrument, "Instrument", "Large values above each plot"),
     ];
 
@@ -74,25 +71,6 @@ impl Layout {
                 x_label: 7.0,
                 half_width: 0.85,
                 column: true,
-                framed: false,
-                cards: false,
-            },
-            Layout::Paper => Metrics {
-                pad: 14.0,
-                left: 58.0,
-                right: 46.0,
-                margin: 2.0,
-                header: 0.0,
-                gap: 14.0,
-                radius: 7.0,
-                lane: 20.0,
-                bit_pad: 0.1,
-                x_axis: 40.0,
-                x_label: 7.0,
-                half_width: 0.95,
-                column: false,
-                framed: true,
-                cards: false,
             },
             Layout::Instrument => Metrics {
                 pad: 12.0,
@@ -108,8 +86,6 @@ impl Layout {
                 x_label: 17.0,
                 half_width: 1.0,
                 column: false,
-                framed: false,
-                cards: true,
             },
         }
     }
@@ -119,9 +95,6 @@ impl Layout {
         let white = Color32::WHITE;
         let (window, plot, grid, zero, edge) = match (self, t.dark) {
             (Layout::Tracks, true) => (t.crust, t.base, mix(t.base, t.surface0, 0.55), t.surface1, t.surface0),
-            (Layout::Paper, true) => {
-                (t.base, mix(t.crust, t.mantle, 0.4), mix(t.base, t.surface0, 0.65), t.surface2, t.surface1)
-            }
             (Layout::Instrument, true) => {
                 let plot = mix(t.crust, t.mantle, 0.6);
                 let grid = mix(plot, t.surface0, 0.5);
@@ -131,14 +104,11 @@ impl Layout {
             (Layout::Tracks, false) => {
                 (mix(t.mantle, t.base, 0.3), white, mix(t.base, white, 0.2), t.surface1, t.crust)
             }
-            (Layout::Paper, false) => {
-                (mix(t.base, white, 0.3), white, mix(t.mantle, white, 0.1), t.surface2, t.surface0)
-            }
             (Layout::Instrument, false) => {
                 (mix(t.mantle, t.base, 0.4), white, mix(t.base, white, 0.2), t.surface1, mix(t.crust, white, 0.3))
             }
         };
-        Tones { window, plot, grid, zero, edge, tick: if self == Layout::Paper { t.subtext } else { t.overlay } }
+        Tones { window, plot, grid, zero, edge, tick: t.overlay }
     }
 }
 

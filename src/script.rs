@@ -2,8 +2,9 @@
 //!
 //! `GRAPH_DRACULA_SCRIPT` names a file with one command per line:
 //! `move x y`, `down left|right`, `up left|right`, `tap` (both in one frame), `scroll dx dy`, `shift on|off`, `cmd KEY`,
-//! `key KEY`, `text …`, `set theme|layout NAME`, `size w h`, `wait FRAMES`, `shot file.bmp`, `bench FRAMES`
+//! `ctrl KEY`, `key KEY`, `text …`, `set theme|layout NAME`, `size w h`, `wait FRAMES`, `shot file.bmp`, `bench FRAMES`
 //! (zooms in and out, prints CPU times), `quit`. Each runs in its own frame, once all files are loaded.
+//! Copying the view writes `copy.bmp` next to the settings instead of using the clipboard.
 
 use crate::config::Settings;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, ViewportCommand, pos2, vec2};
@@ -96,12 +97,19 @@ impl Script {
             },
             "size" => ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(number(0), number(1)))),
             "text" => raw.events.push(Event::Text(line[5..].to_owned())),
-            "cmd" | "key" => {
+            "cmd" | "ctrl" | "key" => {
                 if let Some(key) = args.first().and_then(|k| Key::from_name(k)) {
                     let cmd = command == "cmd";
                     let mac_cmd = cmd && cfg!(target_os = "macos");
-                    let modifiers = Modifiers { command: cmd, mac_cmd, ..self.modifiers };
+                    // Outside macOS, both are the same key.
+                    let ctrl = command == "ctrl" || (cmd && !mac_cmd);
+                    let command = cmd || (ctrl && !cfg!(target_os = "macos"));
+                    let modifiers = Modifiers { ctrl, command, mac_cmd, ..self.modifiers };
                     raw.events.push(Event::ModifiersChanged(modifiers));
+                    // Systems report this one as a wish instead of a key.
+                    if cmd && key == Key::C {
+                        raw.events.push(Event::Copy);
+                    }
                     for pressed in [true, false] {
                         raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
                     }
@@ -112,9 +120,7 @@ impl Script {
                 *self.pending.lock().unwrap() = true;
                 let (path, pending) = (args.join(" "), self.pending.clone());
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
-                    if let Err(e) = std::fs::write(&path, bmp(&image)) {
-                        eprintln!("{path}: {e}");
-                    }
+                    save(path.as_ref(), &image);
                     *pending.lock().unwrap() = false;
                 })));
             }
@@ -138,6 +144,12 @@ impl Script {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
+    }
+}
+
+pub fn save(path: &std::path::Path, image: &egui::ColorImage) {
+    if let Err(e) = std::fs::write(path, bmp(image)) {
+        eprintln!("{}: {e}", path.display());
     }
 }
 
