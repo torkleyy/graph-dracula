@@ -19,6 +19,16 @@ pub struct Line {
     /// RGBA, not premultiplied.
     pub color: [f32; 4],
     pub half_width: f32,
+    /// Width of the falloff at the edge in pixels; 1 is a crisp line, more a glow.
+    pub softness: f32,
+}
+
+/// The area below a line, fading out towards the bottom.
+pub struct Fill {
+    /// Part of `Scene::points`.
+    pub points: Range<usize>,
+    /// RGBA at the top of the plot, not premultiplied.
+    pub color: [f32; 4],
 }
 
 #[repr(C)]
@@ -38,7 +48,10 @@ pub struct Scene {
     pub line_height: i32,
     pub points: Vec<crate::draw::Point>,
     pub lines: Vec<Line>,
+    pub fills: Vec<Fill>,
     pub blocks: Vec<Block>,
+    /// Corner radius of the plot.
+    pub radius: f32,
 }
 
 struct Target {
@@ -49,6 +62,7 @@ struct Target {
 
 struct Pipeline {
     lines: glow::Program,
+    fills: glow::Program,
     line_vao: glow::VertexArray,
     blocks: glow::Program,
     block_vao: glow::VertexArray,
@@ -105,13 +119,42 @@ in vec2 pos;
 flat in vec4 ends;
 flat in float strength;
 uniform float half_width;
+uniform float softness;
 uniform vec4 slot;
 out vec4 result;
 void main() {
     vec2 d = ends.zw - ends.xy;
     vec2 p = pos - ends.xy;
     float h = clamp(dot(p, d) / max(dot(d, d), 1e-6), 0.0, 1.0);
-    result = slot * strength * clamp(half_width + 0.5 - length(p - d * h), 0.0, 1.0);
+    float c = clamp((half_width + 0.5 - length(p - d * h)) / softness, 0.0, 1.0);
+    result = slot * strength * (softness > 1.0 ? c * c : c);
+}";
+
+const FILL_VS: &str = "
+in vec3 a;
+in vec3 b;
+uniform vec2 size;
+uniform float floor_y;
+out float y;
+void main() {
+    if (a.x > 1e20 || b.x > 1e20) {
+        gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+        y = 0.0;
+        return;
+    }
+    vec2 p = (gl_VertexID & 1) == 0 ? a.xy : b.xy;
+    y = (gl_VertexID >> 1) == 0 ? p.y : floor_y;
+    gl_Position = vec4(p.x / size.x * 2.0 - 1.0, 1.0 - y / size.y * 2.0, 0.0, 1.0);
+}";
+
+const FILL_FS: &str = "
+in float y;
+uniform float floor_y;
+uniform vec4 tint;
+out vec4 result;
+void main() {
+    float alpha = tint.a * clamp(1.0 - y / floor_y, 0.0, 1.0);
+    result = vec4(tint.rgb * alpha, alpha);
 }";
 
 const BLOCK_VS: &str = "
@@ -167,10 +210,14 @@ void main() {
 
 const COPY_FS: &str = "
 uniform sampler2D layer;
+uniform vec2 size;
+uniform float radius;
 in vec2 uv;
 out vec4 result;
 void main() {
-    result = texture(layer, uv);
+    vec2 q = abs(uv - 0.5) * size - size * 0.5 + radius;
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    result = texture(layer, uv) * clamp(0.5 - d, 0.0, 1.0);
 }";
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -275,6 +322,7 @@ impl Pipeline {
             };
             Ok(Self {
                 lines: program(gl, header, LINE_VS, LINE_FS, &["a", "b"])?,
+                fills: program(gl, header, FILL_VS, FILL_FS, &["a", "b"])?,
                 line_vao: vao(3, 12)?,
                 blocks: program(gl, header, BLOCK_VS, BLOCK_FS, &["rect", "color"])?,
                 block_vao: vao(4, 32)?,
@@ -318,6 +366,22 @@ impl Pipeline {
                 self.coverage = Target::new(gl, size)?;
             }
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&scene.points), glow::STREAM_DRAW);
+            target.begin(gl, scene.size);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(0, h - scene.line_height, w, scene.line_height);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            gl.use_program(Some(self.fills));
+            gl.uniform_2_f32(uniform(self.fills, "size").as_ref(), w as f32, h as f32);
+            gl.uniform_1_f32(uniform(self.fills, "floor_y").as_ref(), scene.line_height as f32);
+            gl.bind_vertex_array(Some(self.line_vao));
+            for f in &scene.fills {
+                let offset = f.points.start as i32 * 12;
+                gl.uniform_4_f32_slice(uniform(self.fills, "tint").as_ref(), &f.color);
+                gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, offset);
+                gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 12, offset + 12);
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, f.points.len().saturating_sub(1) as i32);
+            }
             for group in scene.lines.chunks(4) {
                 self.coverage.begin(gl, scene.size);
                 gl.disable(glow::SCISSOR_TEST);
@@ -338,6 +402,7 @@ impl Pipeline {
                     colors[i * 4..][..4].copy_from_slice(&line.color);
                     gl.uniform_4_f32_slice(uniform(self.lines, "slot").as_ref(), &slot);
                     gl.uniform_1_f32(uniform(self.lines, "half_width").as_ref(), line.half_width);
+                    gl.uniform_1_f32(uniform(self.lines, "softness").as_ref(), line.softness);
                     gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, offset);
                     gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 12, offset + 12);
                     gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, segments);
@@ -417,6 +482,8 @@ impl Gpu {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(layer.target.texture));
             gl.uniform_1_i32(gl.get_uniform_location(pipeline.copy, "layer").as_ref(), 0);
+            gl.uniform_2_f32(gl.get_uniform_location(pipeline.copy, "size").as_ref(), w as f32, h as f32);
+            gl.uniform_1_f32(gl.get_uniform_location(pipeline.copy, "radius").as_ref(), scene.radius);
             gl.bind_vertex_array(Some(pipeline.empty_vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 

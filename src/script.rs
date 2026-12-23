@@ -1,9 +1,11 @@
 //! Scripted input and screenshots for visual checks (`--features script`).
 //!
 //! `GRAPH_DRACULA_SCRIPT` names a file with one command per line:
-//! `move x y`, `down left|right`, `up left|right`, `scroll dx dy`, `shift on|off`, `cmd KEY`,
-//! `text …`, `shot file.bmp`, `bench FRAMES` (zooms in and out, prints CPU times), `quit`. Each runs in its own frame, once all files are loaded.
+//! `move x y`, `down left|right`, `up left|right`, `tap` (both in one frame), `scroll dx dy`, `shift on|off`, `cmd KEY`,
+//! `key KEY`, `text …`, `set theme|layout NAME`, `size w h`, `wait FRAMES`, `shot file.bmp`, `bench FRAMES`
+//! (zooms in and out, prints CPU times), `quit`. Each runs in its own frame, once all files are loaded.
 
+use crate::config::Settings;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, ViewportCommand, pos2, vec2};
 use std::{
     collections::VecDeque,
@@ -28,7 +30,7 @@ impl Script {
         Self { commands, settle: 12, ..Default::default() }
     }
 
-    pub fn feed(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, busy: bool) {
+    pub fn feed(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, busy: bool, settings: &mut Settings) {
         if self.commands.is_empty() {
             return;
         }
@@ -67,6 +69,12 @@ impl Script {
                 pressed: command == "down",
                 modifiers: self.modifiers,
             }),
+            "tap" => raw.events.extend([true, false].map(|pressed| Event::PointerButton {
+                pos: self.pointer,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: self.modifiers,
+            })),
             "scroll" => {
                 raw.events.push(Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
@@ -81,10 +89,18 @@ impl Script {
                 self.modifiers.shift = args == ["on"];
                 raw.events.push(Event::ModifiersChanged(self.modifiers));
             }
+            "set" => match (args.first(), toml::from_str::<Settings>(&format!("{} = {:?}", args[0], args[1]))) {
+                (Some(&"theme"), Ok(s)) => settings.theme = s.theme,
+                (Some(&"layout"), Ok(s)) => settings.layout = s.layout,
+                (_, e) => eprintln!("{line}: {:?}", e.err()),
+            },
+            "size" => ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(number(0), number(1)))),
             "text" => raw.events.push(Event::Text(line[5..].to_owned())),
-            "cmd" => {
+            "cmd" | "key" => {
                 if let Some(key) = args.first().and_then(|k| Key::from_name(k)) {
-                    let modifiers = Modifiers { command: true, mac_cmd: cfg!(target_os = "macos"), ..self.modifiers };
+                    let cmd = command == "cmd";
+                    let mac_cmd = cmd && cfg!(target_os = "macos");
+                    let modifiers = Modifiers { command: cmd, mac_cmd, ..self.modifiers };
                     raw.events.push(Event::ModifiersChanged(modifiers));
                     for pressed in [true, false] {
                         raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
@@ -102,6 +118,7 @@ impl Script {
                     *pending.lock().unwrap() = false;
                 })));
             }
+            "wait" => self.settle = number(0) as u32,
             "bench" => (self.bench, self.times) = (number(0) as usize, Vec::new()),
             "quit" => ctx.send_viewport_cmd(ViewportCommand::Close),
             other => eprintln!("Unknown script command: {other}"),

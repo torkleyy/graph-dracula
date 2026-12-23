@@ -13,6 +13,8 @@ A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Li
   labelled blocks, and sparse comments become markers.
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
+- **Three layouts**: Tracks with names and values beside each plot, Paper with legends in the plots, and
+  Instrument with large readouts.
 - **Catppuccin** themes: Latte, Frappé, Macchiato and Mocha, or following the system.
 
 ## Install
@@ -47,10 +49,13 @@ You can also drop files onto the window. Several files open as tabs.
 | Any of these on an axis | Only that axis |
 | Double-click | Reset the plot or axis |
 | ⌘/Ctrl + O, W, R | Open, close, reload |
-| ⌘/Ctrl + B, Y, 0 | Sidebar, fit y to the visible range, reset the view |
+| ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
+| Click a name | Edit the channel: colour, formula, unit, style, axis |
+| Click a swatch | Show or hide the channel |
+| Drag a name | Move the channel to another plot, or below the last for a new one |
 
-In the sidebar, click a swatch to show or hide a channel, click a name to edit it, and drag it to move it
-to another plot.
+**View** has the layouts and themes. Hidden channels and new formulas are under **+ more** below the names in
+Tracks, and under **Channels** in the top bar in the other layouts.
 
 ## Configs
 
@@ -139,5 +144,5 @@ Copyright © 2026 Thomas Schaller
 Graph Dracula is free software under the [GNU General Public License](LICENSE), version 3 or, at your option,
 any later version. It comes without any warranty.
 
-The interface uses a subset of the [Inter](https://rsms.me/inter/) font, which is under the
-[SIL Open Font License](assets/Inter-LICENSE.txt).
+The interface uses a subset of [IBM Plex Sans](https://github.com/IBM/plex), renamed as its license asks. It is
+under the [SIL Open Font License](assets/Sans-LICENSE.txt).

@@ -1,5 +1,6 @@
 //! Catppuccin palettes (https://catppuccin.com, MIT) and their mapping onto egui.
 
+use crate::layout::Layout;
 use eframe::egui::{self, Color32, CornerRadius, Stroke, epaint::Shadow};
 use serde::{Deserialize, Serialize};
 
@@ -54,9 +55,6 @@ impl Choice {
         }
     }
 }
-
-/// Text on top of an accent colour; dark reads best on the accents of all flavours.
-pub const ON_INK: Color32 = Color32::from_rgb(0x11, 0x11, 0x1b);
 
 pub struct Theme {
     pub dark: bool,
@@ -180,11 +178,12 @@ impl Theme {
         self.accents[6]
     }
 
-    pub fn apply(&self, ctx: &egui::Context) {
+    pub fn apply(&self, ctx: &egui::Context, layout: Layout) {
+        let tones = layout.tones(self);
         let mut v = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         let accent = self.accent();
-        v.panel_fill = self.mantle;
-        v.window_fill = self.base;
+        v.panel_fill = tones.window;
+        v.window_fill = tones.plot;
         v.window_stroke = Stroke::new(1.0, self.surface1);
         v.window_corner_radius = CornerRadius::same(10);
         v.menu_corner_radius = CornerRadius::same(8);
@@ -204,7 +203,7 @@ impl Theme {
         let w = &mut v.widgets;
         for (s, bg, border, fg) in [
             (&mut w.noninteractive, self.mantle, self.surface0, self.subtext),
-            (&mut w.inactive, self.surface0, Color32::TRANSPARENT, self.text),
+            (&mut w.inactive, Color32::TRANSPARENT, Color32::TRANSPARENT, self.text),
             (&mut w.hovered, self.surface1, Color32::TRANSPARENT, self.text),
             (&mut w.active, self.surface2, Color32::TRANSPARENT, self.text),
             (&mut w.open, self.surface1, Color32::TRANSPARENT, self.text),
@@ -216,6 +215,8 @@ impl Theme {
             s.corner_radius = CornerRadius::same(6);
             s.expansion = 0.0;
         }
+        // Buttons are plain text until hovered, but an empty checkbox has to be visible.
+        w.inactive.bg_fill = self.surface1;
         ctx.set_theme(if self.dark { egui::Theme::Dark } else { egui::Theme::Light });
         ctx.all_styles_mut(|s| {
             s.visuals = v.clone();
@@ -235,12 +236,20 @@ impl Theme {
     }
 }
 
+/// Three weights of a subset of IBM Plex Sans. Its digits all have the same width.
 pub fn fonts() -> egui::FontDefinitions {
     let mut f = egui::FontDefinitions::empty();
-    let inter = egui::FontData::from_static(include_bytes!("../assets/Inter-subset.ttf"));
-    f.font_data.insert("Inter".into(), inter.into());
+    let files = [
+        ("regular", &include_bytes!("../assets/Sans-Regular.ttf")[..]),
+        ("medium", &include_bytes!("../assets/Sans-Medium.ttf")[..]),
+        ("semibold", &include_bytes!("../assets/Sans-SemiBold.ttf")[..]),
+    ];
+    for (name, data) in files {
+        f.font_data.insert(name.into(), egui::FontData::from_static(data).into());
+        f.families.insert(egui::FontFamily::Name(name.into()), vec![name.into()]);
+    }
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        f.families.insert(family, vec!["Inter".into()]);
+        f.families.insert(family, vec!["regular".into()]);
     }
     f
 }

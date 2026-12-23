@@ -303,7 +303,9 @@ pub struct Settings {
     pub theme: crate::theme::Choice,
     /// Keep the y axes fitted to the visible x range.
     pub fit_y: bool,
-    pub hide_sidebar: bool,
+    pub layout: crate::layout::Layout,
+    /// Width of the names in the layout with a column.
+    pub names_width: Option<f32>,
     pub recent: Vec<PathBuf>,
 }
 

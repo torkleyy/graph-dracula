@@ -59,5 +59,5 @@ GRAPH_DRACULA_SCRIPT=target/shots/bench.txt GRAPH_DRACULA_DIR=target/shots/setti
   cargo run --release --features script -- target/big.csv
 ```
 
-It prints the CPU time per frame while zooming: a median of about 2 ms on an Apple silicon Mac. The status bar shows
-the load time, about 0.15 s.
+It prints the CPU time per frame while zooming: a median of about 2 ms on an Apple silicon Mac. Hover over
+the row count in the top bar to see the load time, about 0.15 s.

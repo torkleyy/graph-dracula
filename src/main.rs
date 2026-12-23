@@ -9,12 +9,13 @@ mod doc;
 mod draw;
 mod expr;
 mod gpu;
+mod layout;
+mod names;
 mod par;
 mod plots;
 #[cfg(feature = "script")]
 mod script;
 mod series;
-mod sidebar;
 mod theme;
 mod time;
 

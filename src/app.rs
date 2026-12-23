@@ -4,8 +4,9 @@ use crate::{
     config::{self, Config, Settings},
     doc::Doc,
     gpu::Gpu,
+    layout::{self, medium},
+    names,
     plots::{self, Env, PlotState},
-    sidebar::{self, SidebarState},
     theme::{self, Choice, Theme},
 };
 use eframe::{
@@ -17,7 +18,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
 };
 
-const CONTROLS: [(&str, &str); 9] = [
+const CONTROLS: [(&str, &str); 11] = [
     ("Left drag", "Pan"),
     ("Right drag", "Zoom to a box"),
     ("Shift + right drag", "Zoom to a range on x only"),
@@ -26,7 +27,9 @@ const CONTROLS: [(&str, &str); 9] = [
     ("Sideways scroll", "Pan x"),
     ("On an axis", "All of these act on that axis only"),
     ("Double-click", "Reset the plot or axis"),
-    ("Click a legend name", "Hide the channel"),
+    ("Click a channel name", "Edit the channel"),
+    ("Click its swatch", "Show or hide the channel"),
+    ("Drag its name", "Move the channel to another plot"),
 ];
 
 enum Body {
@@ -40,7 +43,6 @@ struct Tab {
     path: PathBuf,
     body: Body,
     plots: PlotState,
-    sidebar: SidebarState,
 }
 
 pub struct App {
@@ -49,7 +51,7 @@ pub struct App {
     next_id: u64,
     settings: Settings,
     saved: Settings,
-    applied: Option<*const Theme>,
+    applied: Option<(*const Theme, layout::Layout)>,
     gpu: Arc<Mutex<Gpu>>,
     save_as: Option<String>,
     show_controls: bool,
@@ -90,13 +92,7 @@ impl App {
 
     fn open(&mut self, ctx: &egui::Context, path: PathBuf, config: Option<PathBuf>) {
         let path = std::path::absolute(&path).unwrap_or(path);
-        let tab = Tab {
-            id: self.next_id,
-            body: load(ctx, &path, config),
-            path,
-            plots: PlotState::default(),
-            sidebar: SidebarState::default(),
-        };
+        let tab = Tab { id: self.next_id, body: load(ctx, &path, config), path, plots: PlotState::default() };
         self.next_id += 1;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
@@ -139,9 +135,6 @@ impl App {
         if press(Key::O) {
             self.open_dialog(ctx);
         }
-        if press(Key::B) {
-            self.settings.hide_sidebar ^= true;
-        }
         if press(Key::Y) {
             self.settings.fit_y ^= true;
         }
@@ -167,32 +160,48 @@ impl App {
         };
         tab.body = load(ctx, &tab.path, config);
         tab.plots = PlotState::default();
-        tab.sidebar = SidebarState::default();
     }
 
     fn top_bar(&mut self, ui: &mut Ui, theme: &Theme) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
             if ui.button("Open").on_hover_text(shortcut("O")).clicked() {
                 self.open_dialog(&ctx);
+            }
+            if !self.settings.layout.metrics().column
+                && let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
+                && doc.x.is_some()
+            {
+                names::menu(doc, plots, ui, theme, "Channels", true);
+            }
+            if !self.tabs.is_empty() {
+                let (line, _) = ui.allocate_exact_size(vec2(13.0, 16.0), egui::Sense::hover());
+                ui.painter().vline(line.center().x, line.y_range(), egui::Stroke::new(1.0, theme.surface1));
             }
             let mut close = None;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.menus(ui, theme);
+                if let Some(Tab { body: Body::Ready(doc), .. }) = self.tabs.get(self.active) {
+                    status(doc, ui, theme);
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
                             for (i, tab) in self.tabs.iter().enumerate() {
                                 let on = i == self.active;
-                                let name =
-                                    RichText::new(title(&tab.path)).color(if on { theme.text } else { theme.overlay });
-                                let r = ui.selectable_label(on, name).on_hover_text(tab.path.display().to_string());
+                                let name = RichText::new(title(&tab.path)).font(medium(13.0)).color(if on {
+                                    theme.text
+                                } else {
+                                    theme.overlay
+                                });
+                                let r = ui.button(name).on_hover_text(tab.path.display().to_string());
                                 if r.clicked() {
                                     self.active = i;
                                 }
-                                if r.middle_clicked() || (on && ui.small_button("×").clicked()) {
+                                let cross = RichText::new("×").color(theme.overlay);
+                                if r.middle_clicked() || (on && ui.button(cross).clicked()) {
                                     close = Some(i);
                                 }
                             }
@@ -211,9 +220,12 @@ impl App {
             self.show_controls ^= true;
         }
         ui.menu_button("View", |ui| {
-            let mut sidebar = !self.settings.hide_sidebar;
-            ui.checkbox(&mut sidebar, "Channel list").on_hover_text(shortcut("B"));
-            self.settings.hide_sidebar = !sidebar;
+            ui.spacing_mut().button_padding.x = 6.0;
+            ui.label(RichText::new("Layout").color(theme.overlay));
+            for (l, name, what) in layout::Layout::ALL {
+                ui.radio_value(&mut self.settings.layout, l, name).on_hover_text(what);
+            }
+            ui.separator();
             ui.checkbox(&mut self.settings.fit_y, "Fit y to visible x range").on_hover_text(shortcut("Y"));
             if let Some(Tab { body: Body::Ready(doc), .. }) = self.tabs.get_mut(self.active)
                 && ui.button("Reset zoom").on_hover_text(shortcut("0")).clicked()
@@ -233,7 +245,7 @@ impl App {
         let auto = doc.config == Config::default();
         let label = if auto { "Config: automatic".to_owned() } else { format!("Config: {}", doc.config.name) };
         ui.menu_button(label, |ui| {
-            if ui.radio(auto, "Automatic layout").clicked() {
+            if ui.radio(auto, "Automatic").clicked() {
                 apply = Some(Config::default());
             }
             for c in &doc.configs {
@@ -264,7 +276,6 @@ impl App {
             } else if let Some(p) = c.path {
                 tab.body = load(ui.ctx(), &tab.path, Some(p));
             }
-            tab.sidebar = SidebarState::default();
             tab.plots = PlotState::default();
         } else if reload {
             self.reload(&ui.ctx().clone());
@@ -370,11 +381,11 @@ impl App {
         let mut pick = None;
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.28);
-            ui.label(RichText::new("Graph Dracula").size(28.0).color(theme.accent()));
+            ui.label(RichText::new("Graph Dracula").font(layout::semibold(28.0)).color(theme.accent()));
             ui.add_space(6.0);
             ui.label("Drop CSV files here, or");
             ui.add_space(6.0);
-            if ui.button("Open files …").clicked() {
+            if ui.add(egui::Button::new("Open files …").fill(theme.surface0)).clicked() {
                 self.open_dialog(&ui.ctx().clone());
             }
             if !self.settings.recent.is_empty() {
@@ -419,6 +430,7 @@ fn reveal(dir: &Path) {
     let _ = std::process::Command::new(tool).arg(dir).spawn();
 }
 
+/// What is known about the file, laid out from the right.
 fn status(doc: &Doc, ui: &mut Ui, theme: &Theme) {
     let f = &doc.table.format;
     let delimiter = match f.delimiter {
@@ -447,19 +459,22 @@ fn status(doc: &Doc, ui: &mut Ui, theme: &Theme) {
         parts.push(format!("UTC{}{h:02}:{m:02}", if offset < 0 { '-' } else { '+' }));
     }
     parts.push(format!("loaded in {} ms", doc.load_time.as_millis()));
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(parts.join("  ·  ")).size(11.5).color(theme.overlay));
-        let mut notes: Vec<&str> = doc.messages.iter().map(String::as_str).collect();
-        notes.extend(doc.x.as_ref().and_then(|x| x.note.as_deref()));
-        if let Some(first) = notes.first() {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let more = if notes.len() > 1 { format!("  (+{})", notes.len() - 1) } else { String::new() };
-                let line = first.lines().next().unwrap_or_default();
-                let text = RichText::new(format!("{line}{more}")).size(11.5).color(theme.warning());
-                ui.add(egui::Label::new(text).truncate()).on_hover_text(notes.join("\n"));
-            });
-        }
-    });
+    let faint = |t: String| egui::Label::new(RichText::new(t).size(12.0).color(theme.overlay));
+    ui.add_space(8.0);
+    ui.add(faint(parts[0].clone())).on_hover_text(parts.join("\n"));
+    let mut notes: Vec<&str> = doc.messages.iter().map(String::as_str).collect();
+    notes.extend(doc.x.as_ref().and_then(|x| x.note.as_deref()));
+    if let Some(first) = notes.first() {
+        let more = if notes.len() > 1 { format!("  (+{})", notes.len() - 1) } else { String::new() };
+        let line = first.lines().next().unwrap_or_default();
+        let text = RichText::new(format!("{line}{more}")).size(12.0).color(theme.warning());
+        ui.add_space(8.0);
+        ui.scope(|ui| {
+            // The tabs come next and need room, too.
+            ui.set_max_width(ui.available_width() * 0.6);
+            ui.add(egui::Label::new(text).truncate()).on_hover_text(notes.join("\n"));
+        });
+    }
 }
 
 impl eframe::App for App {
@@ -467,9 +482,10 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let system_dark = ctx.input(|i| i.raw.system_theme) != Some(egui::Theme::Light);
         let theme = self.settings.theme.theme(system_dark);
-        if self.applied != Some(std::ptr::from_ref(theme)) {
-            theme.apply(&ctx);
-            self.applied = Some(theme);
+        let layout = self.settings.layout;
+        if self.applied != Some((std::ptr::from_ref(theme), layout)) {
+            theme.apply(&ctx, layout);
+            self.applied = Some((theme, layout));
         }
         self.poll();
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
@@ -477,27 +493,19 @@ impl eframe::App for App {
         }
         self.shortcuts(&ctx);
 
-        let bar = egui::Frame::new().fill(theme.mantle).inner_margin(egui::Margin::symmetric(8, 5));
-        egui::Panel::top("top").frame(bar).show(ui, |ui| self.top_bar(ui, theme));
+        let window = layout.tones(theme).window;
+        let bar = egui::Frame::new().fill(window).inner_margin(egui::Margin::symmetric(8, 5));
+        egui::Panel::top("top").frame(bar).show_separator_line(false).show(ui, |ui| self.top_bar(ui, theme));
         self.overlays(&ctx, theme);
         if self.tabs.is_empty() {
-            let frame = egui::Frame::new().fill(theme.mantle);
+            let frame = egui::Frame::new().fill(window);
             egui::CentralPanel::default().frame(frame).show(ui, |ui| self.welcome(ui, theme));
         } else {
-            let env = Env { theme, gpu: &self.gpu, fit_y: self.settings.fit_y, doc_id: self.tabs[self.active].id };
+            let env =
+                Env { theme, gpu: &self.gpu, fit_y: self.settings.fit_y, layout, doc_id: self.tabs[self.active].id };
             let tab = &mut self.tabs[self.active];
-            // Set again below by whatever is hovered.
-            tab.plots.focus = None;
-            if let Body::Ready(doc) = &mut tab.body {
-                egui::Panel::bottom("status")
-                    .frame(bar.inner_margin(egui::Margin::symmetric(10, 3)))
-                    .show(ui, |ui| status(doc, ui, theme));
-                if !self.settings.hide_sidebar && doc.x.is_some() {
-                    let side = egui::Panel::left("channels").frame(bar).default_size(270.0).size_range(200.0..=520.0);
-                    side.show(ui, |ui| sidebar::show(doc, &mut tab.sidebar, &mut tab.plots, ui, theme));
-                }
-            }
-            let frame = egui::Frame::new().fill(theme.mantle);
+            let mut column = self.settings.names_width.unwrap_or(names::COLUMN);
+            let frame = egui::Frame::new().fill(window);
             egui::CentralPanel::default().frame(frame).show(ui, |ui| match &mut tab.body {
                 Body::Loading(_) => {
                     ui.centered_and_justified(|ui| ui.add(egui::Spinner::new().size(28.0).color(theme.accent())));
@@ -507,14 +515,18 @@ impl eframe::App for App {
                         ui.colored_label(theme.error(), format!("{}\n{e}", tab.path.display()))
                     });
                 }
-                Body::Ready(doc) if doc.x.is_none() => sidebar::choose_x(doc, ui, theme),
-                Body::Ready(doc) => plots::show(doc, &mut tab.plots, ui, &env),
+                Body::Ready(doc) if doc.x.is_none() => names::choose_x(doc, ui, theme),
+                Body::Ready(doc) => plots::show(doc, &mut tab.plots, ui, &env, &mut column),
             });
+            if column != self.settings.names_width.unwrap_or(names::COLUMN) {
+                self.settings.names_width = Some(column);
+            }
             if let Some(e) = self.gpu.lock().ok().and_then(|g| g.error.clone()) {
                 self.toast = Some((format!("The plot renderer failed: {e}"), f64::INFINITY));
             }
         }
-        if self.settings != self.saved {
+        // Not in every frame of a drag.
+        if self.settings != self.saved && !ctx.input(|i| i.pointer.any_down()) {
             self.settings.save();
             self.saved = self.settings.clone();
         }
@@ -529,6 +541,6 @@ impl eframe::App for App {
     #[cfg(feature = "script")]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let busy = self.tabs.iter().any(|t| matches!(t.body, Body::Loading(_)));
-        self.script.feed(ctx, raw, busy);
+        self.script.feed(ctx, raw, busy, &mut self.settings);
     }
 }

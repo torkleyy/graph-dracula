@@ -222,6 +222,7 @@ fn month_ticks(lo: f64, hi: f64, day0: i64, shift: f64, max: f64) -> Vec<Tick> {
 /// The full x position for tooltips, with sub-seconds only if the data needs them.
 pub fn x_value(kind: XKind, x: f64, step: f64) -> String {
     match kind {
+        XKind::Number if step >= 1.0 && step.fract() == 0.0 && x.fract() == 0.0 => value(x, Some(0), 0, step),
         XKind::Number => value(x, None, 6, step.max(x.abs() * 1e-6) * 10.0),
         XKind::Time { base_ns, offset, dated } => {
             let decimals =
@@ -289,5 +290,7 @@ mod tests {
         assert_eq!(value(f64::NAN, None, 3, 1.0), "–");
         assert_eq!(value(-0.0001, None, 6, 5000.0), "0.0");
         assert_eq!(value(1234567.0, Some(0), 0, 1.0), "1\u{a0}234\u{a0}567");
+        assert_eq!(x_value(XKind::Number, 525.0, 1.0), "525");
+        assert_eq!(x_value(XKind::Number, 0.525, 0.005), "0.52500");
     }
 }
