@@ -14,6 +14,8 @@ use std::{
 
 /// Text columns with more distinct values than this are not kept.
 const MAX_LABELS: usize = 1 << 16;
+/// The endings that are offered when choosing files.
+pub const ENDINGS: [&str; 5] = ["csv", "tsv", "txt", "dat", "log"];
 const DELIMITERS: [u8; 5] = *b",;\t| ";
 /// Up to here, f64 holds every whole number.
 const EXACT: f64 = (1u64 << 53) as f64;

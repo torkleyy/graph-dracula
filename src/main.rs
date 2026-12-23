@@ -11,6 +11,7 @@ mod events;
 mod expr;
 mod gpu;
 mod icon;
+mod join;
 mod layout;
 mod limits;
 mod names;
@@ -34,8 +35,9 @@ use std::{path::PathBuf, process::ExitCode};
 
 #[cfg(not(target_arch = "wasm32"))]
 const USAGE: &str = "\
-Usage: graph-dracula [--config FILE] [CSV …]
+Usage: graph-dracula [--join] [--config FILE] [CSV or folder …]
 
+  --join          show the files as one timeline, as is done with those in a folder
   --config FILE   use this config instead of choosing one by its [match] rules
   --version       print the version
   --help          print this text";
@@ -56,6 +58,7 @@ fn main() {
 fn main() -> ExitCode {
     let mut files = Vec::new();
     let mut config = None;
+    let mut join = false;
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|a| a == report::SHOW).is_some() {
         report::dialog(&args.next().unwrap_or_default().to_string_lossy());
@@ -72,6 +75,7 @@ fn main() -> ExitCode {
                 println!("graph-dracula {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
+            Some("--join" | "-j") => join = true,
             Some("--config" | "-c") => match args.next() {
                 Some(p) => config = Some(PathBuf::from(p)),
                 None => return refuse("--config needs a file"),
@@ -88,7 +92,7 @@ fn main() -> ExitCode {
     #[cfg(feature = "script")]
     let viewport = viewport.with_active(false);
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
-    let app = Box::new(|cc: &eframe::CreationContext| Ok(Box::new(app::App::new(cc, files, config)) as Box<_>));
+    let app = Box::new(|cc: &eframe::CreationContext| Ok(Box::new(app::App::new(cc, files, config, join)) as Box<_>));
     match eframe::run_native("Graph Dracula", options, app) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

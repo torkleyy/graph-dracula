@@ -48,7 +48,8 @@ pub fn start() {
         let canvas: HtmlCanvasElement = document().get_element_by_id("app").expect("a canvas").unchecked_into();
         let options =
             eframe::WebOptions { webgl_context_option: eframe::WebGlContextOption::WebGl2, ..Default::default() };
-        let app = Box::new(|cc: &eframe::CreationContext| Ok(Box::new(App::new(cc, Vec::new(), None)) as Box<_>));
+        let app =
+            Box::new(|cc: &eframe::CreationContext| Ok(Box::new(App::new(cc, Vec::new(), None, false)) as Box<_>));
         match runner.start(canvas.clone(), options, app).await {
             Ok(()) => {
                 say("");
