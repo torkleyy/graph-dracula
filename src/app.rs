@@ -1286,6 +1286,7 @@ fn status(doc: &Doc, loading: bool, ui: &mut Ui, theme: &Theme) {
         });
     }
     parts.push(format!("loaded in {} ms", doc.load_time.as_millis()));
+    parts.extend(doc.remarks.iter().cloned());
     let faint = |t: String| egui::Label::new(RichText::new(t).size(12.0).color(theme.overlay));
     ui.add_space(8.0);
     let first = if loading { "Loading …".to_owned() } else { parts[0].clone() };

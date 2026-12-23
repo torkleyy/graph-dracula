@@ -791,16 +791,18 @@ fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r
             let lines = side == Side::Left || !both[0].1;
             let ink = axis_ink(doc, theme, p, side);
             let tick_ink = ink.unwrap_or(theme.overlay);
-            let (unit_x, unit_align) = match side {
-                Side::Left => (r.area.left() - 9.0, Align2::RIGHT_CENTER),
-                Side::Right => (r.area.right() + 9.0, Align2::LEFT_CENTER),
-            };
             let unit = axis_label(doc, p, side);
             // The readouts of cards have the unit already.
             let has_unit = !unit.is_empty() && m.column;
             if has_unit {
-                let y = r.lines.top() + 7.0;
-                painter.text(pos2(unit_x, y), unit_align, unit, medium(FONT), ink.unwrap_or(theme.overlay));
+                let ink = ink.unwrap_or(theme.overlay);
+                let unit = names::cut(ui, unit, medium(FONT), ink, r.area.width() * 0.45);
+                // One that is too long for the space beside the plot reaches into it.
+                let x = match side {
+                    Side::Left => (r.area.left() - 9.0 - unit.size().x).max(r.header.left() + 10.0),
+                    Side::Right => (r.area.right() + 9.0).min(r.header.right() - 10.0 - unit.size().x),
+                };
+                painter.galley(pos2(x, r.lines.top() + 7.0 - unit.size().y / 2.0), unit, ink);
             }
             // Tall plots do not need a label every few millimetres.
             let height = r.lines.height() as f64;

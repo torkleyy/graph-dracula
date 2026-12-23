@@ -236,6 +236,8 @@ pub struct Doc {
     /// The server that the rows are from, if it was no file.
     pub feed: Option<Box<crate::source::Feed>>,
     pub messages: Vec<String>,
+    /// What is good to know, but no problem.
+    pub remarks: Vec<String>,
     pub load_time: Duration,
     /// The channels as laid out at first, to tell whether the user changed them.
     untouched: (Vec<Channel>, Vec<Plot>),
@@ -847,6 +849,7 @@ impl Doc {
             time: TimeConfig::default(),
             feed: None,
             messages: Vec::new(),
+            remarks: Vec::new(),
             load_time: Duration::ZERO,
             untouched: Default::default(),
             view: (0.0, 1.0),
@@ -859,6 +862,7 @@ impl Doc {
     /// Lays out the file as `config` says; an empty config means the automatic layout.
     pub fn apply(&mut self, config: Config) {
         self.messages.clear();
+        self.remarks.clear();
         for c in self.table.columns.iter().filter(|c| c.bad > 0) {
             self.messages.push(format!(
                 "{}: {} cells are not {}",
@@ -1103,7 +1107,8 @@ impl Doc {
 
     fn config_layout(&mut self, shorts: &[String]) {
         let mut used = vec![false; self.columns.len()];
-        let mut missing = Vec::new();
+        // A config for many devices names more than one of them has.
+        let (mut missing, mut inherited) = (Vec::new(), Vec::new());
         let absent = self.absent();
         for (n, c) in self.config.channels.clone().into_iter().enumerate() {
             let found: Vec<Source> = match (&c.column, &c.formula) {
@@ -1117,7 +1122,8 @@ impl Doc {
                     };
                     let hit = any.iter().map(|p| config::find_columns(p, &self.columns)).find(|h| !h.is_empty());
                     if hit.is_none() {
-                        missing.push(any.first().cloned().unwrap_or_default());
+                        let list = if c.inherited { &mut inherited } else { &mut missing };
+                        list.push(any.first().cloned().unwrap_or_default());
                     }
                     hit.into_iter().flatten().filter(|i| self.plottable(*i)).map(Source::Column).collect()
                 }
@@ -1164,12 +1170,14 @@ impl Doc {
                 self.channels.push(ch);
             }
         }
-        if !missing.is_empty() {
-            let list = missing[..missing.len().min(4)].join(", ");
-            let more = if missing.len() > 4 { ", …" } else { "" };
-            let columns = if missing.len() == 1 { "column is" } else { "columns are" };
-            self.messages.push(format!("{} configured {columns} not in this file: {list}{more}", missing.len()));
-        }
+        let tell = |all: &[String], what: &str| {
+            let list = all[..all.len().min(4)].join(", ");
+            let more = if all.len() > 4 { ", …" } else { "" };
+            let columns = if all.len() == 1 { "column is" } else { "columns are" };
+            (!all.is_empty()).then(|| format!("{} {what} {columns} not in this file: {list}{more}", all.len()))
+        };
+        self.messages.extend(tell(&missing, "configured"));
+        self.remarks.extend(tell(&inherited, "included"));
         for i in (0..self.columns.len()).filter(|i| !used[*i]) {
             if self.plottable(i) {
                 self.channels.push(self.channel(i, &shorts[i]));
@@ -2313,6 +2321,12 @@ mod tests {
         assert_eq!(shown, ["Other", "Wrong"]);
         assert!(find(&d, "Wrong").error().is_some());
         assert_eq!(d.messages, ["1 configured column is not in this file: p"]);
+        // What a shared config has for other devices is nothing to warn about.
+        let mut config = Config::parse(config).unwrap();
+        config.channels[0].inherited = true;
+        let d = Doc::for_tests(csv::load(SOURCE.as_bytes(), &Default::default()).unwrap(), config);
+        assert!(d.messages.is_empty());
+        assert_eq!(d.remarks, ["1 included column is not in this file: p"]);
     }
 
     #[test]

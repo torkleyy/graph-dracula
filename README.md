@@ -197,7 +197,7 @@ Empty cells stay empty. `min` and `max` ignore them as long as one of their chan
 
 ```sh
 cargo test
-cargo build --release                               # one file, about 4.5 MB
+cargo build --release                               # one file, about 6 MB
 cargo run --example generate                        # rewrites the synthetic files in samples/
 cargo run --example generate -- 3000000 big.csv     # a large file for speed tests
 ```

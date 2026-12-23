@@ -359,6 +359,9 @@ pub enum Names {
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChannelConfig {
+    /// From an included config, which may be meant for other files as well.
+    #[serde(skip)]
+    pub inherited: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<Names>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -401,6 +404,7 @@ impl ChannelConfig {
             name => name.or(base.name),
         };
         Self {
+            inherited: !source && base.inherited,
             column,
             formula,
             name,
@@ -555,6 +559,7 @@ impl Config {
         let mut columns = base.rule.columns;
         columns.extend(self.rule.columns.into_iter().filter(|c| !columns.contains(c)).collect::<Vec<_>>());
         let mut channels = base.channels;
+        channels.iter_mut().for_each(|c| c.inherited = true);
         let mut changed = vec![false; channels.len()];
         for c in self.channels {
             match (0..changed.len()).find(|i| !changed[*i] && c.is_named_like(&channels[*i])) {
@@ -824,6 +829,7 @@ mod tests {
         assert!(matches!(&supply.column, Some(Names::Any(v)) if v.len() == 2));
         assert_eq!(supply.name.as_ref().unwrap().get(), "Supply");
         assert_eq!(c.channels[1].bits.len(), 2);
+        assert_eq!(c.channels.iter().map(|c| c.inherited).collect::<Vec<_>>(), [true, true, false]);
         assert_eq!(c.lookups["errors"]["2"].text().get(), "Zwei");
         assert_eq!(c.lookups["errors"].len(), 2);
 
