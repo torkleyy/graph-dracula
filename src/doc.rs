@@ -14,8 +14,9 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 pub type Range = (f64, f64);
 
@@ -493,6 +494,7 @@ pub enum Open {
 }
 
 /// The reason in plain words.
+#[cfg(not(target_arch = "wasm32"))]
 fn explain(e: std::io::Error) -> Failure {
     let text = match e.kind() {
         std::io::ErrorKind::NotFound => "The file does not exist.".into(),
@@ -504,9 +506,14 @@ fn explain(e: std::io::Error) -> Failure {
 }
 
 impl Doc {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path, how: &Open) -> Result<Self, Failure> {
         let start = Instant::now();
-        let bytes = std::fs::read(path).map_err(explain)?;
+        Self::read(path, std::fs::read(path).map_err(explain)?, how, start)
+    }
+
+    /// Reads the content of a file whose loading began at `start`.
+    pub fn read(path: &Path, bytes: Vec<u8>, how: &Open, start: Instant) -> Result<Self, Failure> {
         let (configs, mut messages) = config::available(Some(path));
         let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mut table = csv::load(&bytes, &Default::default())?;

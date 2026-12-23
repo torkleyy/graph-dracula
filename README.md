@@ -1,6 +1,7 @@
 # Graph Dracula
 
-A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Linux.
+A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Linux, and in the browser at
+[graph.torkleyy.com](https://graph.torkleyy.com).
 
 ![An e-bike ride with speed, power, motor temperature, error codes and status bits](docs/screenshot.png)
 
@@ -30,6 +31,11 @@ Or build it with a recent stable [Rust](https://rustup.rs):
 ```sh
 cargo install --locked --git https://github.com/torkleyy/graph-dracula
 ```
+
+### In the browser
+
+[graph.torkleyy.com](https://graph.torkleyy.com) needs no installation, only a browser with WebGL 2. Your files
+stay on your computer. It cannot follow changes to a file or save configs, and it loads large files more slowly.
 
 ## Use
 
@@ -135,6 +141,13 @@ cargo run --example generate                        # rewrites the synthetic fil
 cargo run --example generate -- 3000000 big.csv     # a large file for speed tests
 ```
 
+The web version is built with [Trunk](https://trunkrs.dev), and every push to `main` publishes it:
+
+```sh
+rustup target add wasm32-unknown-unknown
+trunk serve --release
+```
+
 `--features script` adds scripted input, screenshots and frame timing for visual checks; see
 [`src/script.rs`](src/script.rs). `GRAPH_DRACULA_DIR` moves the settings and configs elsewhere.
 
@@ -150,5 +163,5 @@ Graph Dracula is free software under the [GNU General Public License](LICENSE), 
 any later version. It comes without any warranty.
 
 The interface uses a subset of [IBM Plex Sans](https://github.com/IBM/plex), renamed as its license asks. It is
-under the [SIL Open Font License](assets/Sans-LICENSE.txt). `THIRD-PARTY.txt` in the release archives has the
-licenses of the libraries.
+under the [SIL Open Font License](assets/Sans-LICENSE.txt). `THIRD-PARTY.txt` in the release archives and
+[licenses.txt](https://graph.torkleyy.com/licenses.txt) on the website have the licenses of the libraries.

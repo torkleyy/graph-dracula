@@ -13,9 +13,17 @@ script = []
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "system_fonts", "clipboard", "wayland", "x11"] }
-rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
+# The clock of the standard library, or the one of the browser.
+web-time = "1.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd = "0.18"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", features = ["Document", "File", "FileList", "HtmlCanvasElement", "HtmlInputElement", "Navigator", "Window"] }
 
 [lints.clippy]
 # Rows and columns are parallel arrays, which read best by index.
@@ -36,3 +44,8 @@ strip = true
 # The dependencies only draw the interface; this saves 1 MB and costs no measurable time.
 [profile.release.package."*"]
 opt-level = "s"
+
+# For the web version. Its tools have to see which features of WebAssembly are in use, and strip the rest themselves.
+[profile.web]
+inherits = "release"
+strip = false

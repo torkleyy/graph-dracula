@@ -179,6 +179,14 @@ pub fn find_columns(pattern: &str, columns: &[String]) -> Vec<usize> {
     (0..columns.len()).filter(|i| glob(pattern, &columns[*i])).collect()
 }
 
+/// The text of a config. In the browser, only the samples have one.
+fn read(path: &Path) -> io::Result<String> {
+    #[cfg(target_arch = "wasm32")]
+    return crate::web::sample_config(path).ok_or(io::ErrorKind::NotFound.into());
+    #[cfg(not(target_arch = "wasm32"))]
+    fs::read_to_string(path)
+}
+
 /// Lookup keys may be decimal or `0x` hex.
 pub fn code(key: &str) -> Option<i64> {
     let k = key.trim();
@@ -218,7 +226,7 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Self, String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let src = fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
+        let src = read(path).map_err(|e| format!("{name}: {e}"))?;
         let mut c = Self::parse(&src).map_err(|e| format!("{name}: {e}"))?;
         if c.name.is_empty() {
             c.name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -278,7 +286,8 @@ pub fn available(csv: Option<&Path>) -> (Vec<Config>, Vec<String>) {
         .filter(|p| p.extension().is_some_and(|e| e == "toml"))
         .collect();
     paths.sort();
-    if let Some(local) = csv.and_then(|p| p.parent()).map(|d| d.join(LOCAL_FILE)).filter(|p| p.is_file()) {
+    let exists = |p: &PathBuf| if cfg!(target_arch = "wasm32") { read(p).is_ok() } else { p.is_file() };
+    if let Some(local) = csv.and_then(|p| p.parent()).map(|d| d.join(LOCAL_FILE)).filter(exists) {
         paths.insert(0, local);
     }
     let (mut configs, mut errors) = (Vec::new(), Vec::new());
@@ -313,18 +322,26 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let src = crate::web::settings();
+        #[cfg(not(target_arch = "wasm32"))]
         let src = fs::read_to_string(dir().join("settings.toml")).unwrap_or_default();
         toml::from_str(&src).unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let _ = fs::create_dir_all(dir());
-        if let Ok(s) = toml::to_string(self) {
-            let _ = fs::write(dir().join("settings.toml"), s);
-        }
+        let Ok(s) = toml::to_string(self) else { return };
+        #[cfg(target_arch = "wasm32")]
+        crate::web::save_settings(&s);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = fs::create_dir_all(dir()).and_then(|()| fs::write(dir().join("settings.toml"), s));
     }
 
     pub fn remember(&mut self, path: &Path) {
+        // A page may not open a file again by itself.
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_owned());
         self.recent.truncate(8);

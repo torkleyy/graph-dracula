@@ -13,6 +13,7 @@ mod layout;
 mod names;
 mod par;
 mod plots;
+#[cfg(not(target_arch = "wasm32"))]
 mod report;
 #[cfg(feature = "script")]
 mod script;
@@ -20,10 +21,14 @@ mod series;
 mod theme;
 mod time;
 mod watch;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use eframe::egui;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{path::PathBuf, process::ExitCode};
 
+#[cfg(not(target_arch = "wasm32"))]
 const USAGE: &str = "\
 Usage: graph-dracula [--config FILE] [CSV …]
 
@@ -32,11 +37,18 @@ Usage: graph-dracula [--config FILE] [CSV …]
   --help          print this text";
 
 /// Ends the app because of a wrong option.
+#[cfg(not(target_arch = "wasm32"))]
 fn refuse(problem: &str) -> ExitCode {
     report::show(&format!("{problem}\n\n{USAGE}"));
     ExitCode::from(2)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    web::start();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> ExitCode {
     let mut files = Vec::new();
     let mut config = None;

@@ -1,0 +1,152 @@
+//! The version that runs in a web page: its start, the files the page was given, and its settings.
+
+use crate::{app::App, config};
+use eframe::{
+    egui,
+    wasm_bindgen::{JsCast, closure::Closure},
+    web::storage,
+};
+use js_sys::futures::spawn_local;
+use std::{
+    cell::RefCell,
+    panic,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+use web_sys::{Document, File, HtmlCanvasElement, HtmlInputElement};
+
+/// The key of the settings in the storage of the browser.
+const SETTINGS: &str = "graph-dracula";
+
+const SAMPLES: [(&str, &[u8]); 3] = [
+    ("samples/e-bike/ride_2025-06-14.csv", include_bytes!("../samples/e-bike/ride_2025-06-14.csv")),
+    ("samples/greenhouse.csv", include_bytes!("../samples/greenhouse.csv")),
+    ("samples/spring.tsv", include_bytes!("../samples/spring.tsv")),
+];
+
+thread_local! {
+    /// The files of the open tabs. Browsers only tell their names, so the paths here are made up.
+    static OPEN: RefCell<Vec<(PathBuf, File)>> = const { RefCell::new(Vec::new()) };
+    /// Files from the dialog that no tab has yet.
+    static PICKED: RefCell<Vec<File>> = const { RefCell::new(Vec::new()) };
+}
+
+fn document() -> Document {
+    web_sys::window().and_then(|w| w.document()).expect("a page")
+}
+
+pub fn start() {
+    spawn_local(async {
+        let runner = eframe::WebRunner::new();
+        // The one of the runner writes to the console.
+        let log = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            log(info);
+            let report = format!("Please report it at {}/issues", env!("CARGO_PKG_REPOSITORY"));
+            say(&format!("Graph Dracula stopped because of an internal error.\n\n{info}\n\n{report}"));
+        }));
+        let canvas: HtmlCanvasElement = document().get_element_by_id("app").expect("a canvas").unchecked_into();
+        let options =
+            eframe::WebOptions { webgl_context_option: eframe::WebGlContextOption::WebGl2, ..Default::default() };
+        let app = Box::new(|cc: &eframe::CreationContext| Ok(Box::new(App::new(cc, Vec::new(), None)) as Box<_>));
+        match runner.start(canvas.clone(), options, app).await {
+            Ok(()) => {
+                say("");
+                // For the keyboard shortcuts.
+                let _ = canvas.focus();
+            }
+            Err(e) => say(&format!("Graph Dracula could not start. It needs a browser with WebGL 2.\n\n{e:?}")),
+        }
+    });
+}
+
+/// Shows a text instead of the app, or the app if it is empty.
+fn say(text: &str) {
+    if let Some(e) = document().get_element_by_id("message") {
+        e.set_text_content(Some(text));
+    }
+}
+
+/// Lets the user choose files, which `arrived` returns later.
+pub fn pick(ctx: &egui::Context) {
+    let input: HtmlInputElement = document().create_element("input").expect("an element").unchecked_into();
+    input.set_type("file");
+    input.set_multiple(true);
+    let (ctx, from) = (ctx.clone(), input.clone());
+    let chosen = Closure::once_into_js(move || {
+        let files = from.files();
+        PICKED.with_borrow_mut(|p| p.extend(files.iter().flat_map(|l| (0..l.length()).filter_map(|i| l.get(i)))));
+        ctx.request_repaint();
+    });
+    input.set_onchange(Some(chosen.unchecked_ref()));
+    input.click();
+}
+
+/// Paths for the files that were dropped or chosen since the last call.
+pub fn arrived(ctx: &egui::Context) -> Vec<PathBuf> {
+    let mut files = PICKED.take();
+    ctx.input(|i| files.extend(i.raw.dropped_files.iter().filter_map(|f| f.web_file().cloned())));
+    files.into_iter().map(path_for).collect()
+}
+
+/// The path of a file that is open already, or a new one. Files from different folders may share a name.
+fn path_for(file: File) -> PathBuf {
+    let key = |f: &File| (f.name(), f.size().to_bits(), f.last_modified().to_bits());
+    OPEN.with_borrow_mut(|open| {
+        if let Some((path, _)) = open.iter().find(|(_, f)| key(f) == key(&file)) {
+            return path.clone();
+        }
+        let name = PathBuf::from(file.name());
+        let (stem, end) = (name.file_stem().unwrap_or_default(), name.extension().unwrap_or_default());
+        let numbered = (2..).map(|n| PathBuf::from(format!("{} ({n})", stem.display())).with_added_extension(end));
+        let mut paths = std::iter::once(name.clone()).chain(numbered);
+        let path = paths.find(|p| open.iter().all(|(o, _)| o != p)).expect("a free number");
+        open.push((path.clone(), file));
+        path
+    })
+}
+
+/// Has to be called when a tab closes.
+pub fn forget(path: &Path) {
+    OPEN.with_borrow_mut(|open| open.retain(|(p, _)| p != path));
+}
+
+pub async fn read(path: &Path) -> Result<Vec<u8>, String> {
+    if let Some((_, data)) = SAMPLES.iter().find(|(p, _)| Path::new(p) == path) {
+        return Ok(data.to_vec());
+    }
+    let file = OPEN.with_borrow(|open| open.iter().find(|(p, _)| p == path).map(|(_, f)| f.clone()));
+    let content = file.ok_or("The file is closed.")?.array_buffer();
+    let content =
+        content.await.map_err(|_| "The browser could not read this file. It may be a folder or too large.")?;
+    Ok(js_sys::Uint8Array::new(&content).to_vec())
+}
+
+pub fn samples() -> Vec<PathBuf> {
+    SAMPLES.iter().map(|(p, _)| p.into()).collect()
+}
+
+pub fn sample_config(path: &Path) -> Option<String> {
+    let ours = path == Path::new("samples/e-bike").join(config::LOCAL_FILE);
+    ours.then(|| include_str!("../samples/e-bike/graph-dracula.toml").into())
+}
+
+pub fn settings() -> String {
+    storage::local_storage_get(SETTINGS).unwrap_or_default()
+}
+
+pub fn save_settings(text: &str) {
+    storage::local_storage_set(SETTINGS, text);
+}
+
+pub fn set_title(title: &str) {
+    document().set_title(title);
+}
+
+pub fn is_mac() -> bool {
+    static MAC: LazyLock<bool> = LazyLock::new(|| {
+        let agent = web_sys::window().and_then(|w| w.navigator().user_agent().ok());
+        agent.is_some_and(|a| a.contains("Mac"))
+    });
+    *MAC
+}

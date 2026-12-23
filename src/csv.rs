@@ -652,11 +652,8 @@ fn parse_chunk<'a>(data: &'a [u8], format: &Format, kinds: &[Kind], rows: usize)
 /// Cuts the data at record boundaries, taking quoted line breaks into account.
 fn split(data: &[u8], parts: usize) -> Vec<&[u8]> {
     let size = data.len().div_ceil(parts.max(1)).max(1);
-    let quotes: Vec<usize> = std::thread::scope(|s| {
-        let jobs: Vec<_> =
-            data.chunks(size).map(|c| s.spawn(move || c.iter().map(|b| (*b == b'"') as usize).sum())).collect();
-        jobs.into_iter().map(|j| j.join().unwrap()).collect()
-    });
+    let chunks: Vec<_> = data.chunks(size).collect();
+    let quotes = par::map(chunks.len(), |k| chunks[k].iter().map(|b| (*b == b'"') as usize).sum::<usize>());
     let balanced = quotes.iter().sum::<usize>() % 2 == 0;
     let (mut out, mut from, mut inside) = (Vec::new(), 0, false);
     for (k, n) in quotes.iter().enumerate() {
@@ -677,8 +674,7 @@ fn split(data: &[u8], parts: usize) -> Vec<&[u8]> {
 
 /// One part of the data for each core.
 fn shares(data: &[u8]) -> Vec<&[u8]> {
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    split(data, (data.len() >> 19).clamp(1, cores))
+    split(data, (data.len() >> 19).clamp(1, par::cores()))
 }
 
 /// Reads a column of whole numbers again, without rounding. None if it holds other numbers, too.
@@ -706,15 +702,9 @@ fn parse_columns(data: &[u8], format: &Format, kinds: &[Kind]) -> (Vec<(Data, us
     let head = &data[..data.len().min(1 << 16)];
     let lines = head.iter().filter(|c| **c == b'\n').count().max(1);
     let line = head.len() as f64 / lines as f64;
-    let chunks: Vec<Vec<Buffer>> = std::thread::scope(|s| {
-        let jobs: Vec<_> = parts
-            .into_iter()
-            .map(|p| {
-                let rows = (p.len() as f64 / line * 1.05) as usize + 16;
-                s.spawn(move || parse_chunk(p, format, kinds, rows))
-            })
-            .collect();
-        jobs.into_iter().map(|j| j.join().unwrap()).collect()
+    let chunks = par::map(parts.len(), |k| {
+        let rows = (parts[k].len() as f64 / line * 1.05) as usize + 16;
+        parse_chunk(parts[k], format, kinds, rows)
     });
 
     // Turn chunks × columns into columns × chunks and join the columns in parallel.

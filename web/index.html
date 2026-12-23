@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Graph Dracula</title>
+    <meta name="description" content="A fast viewer for time series in CSV files. The files stay on your computer." />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <link rel="canonical" href="https://graph.torkleyy.com/" />
+    <link data-trunk rel="icon" href="icon.svg" />
+    <link data-trunk rel="rust" href="../Cargo.toml" data-bin="graph-dracula" data-wasm-opt="3" data-cargo-profile-release="web" />
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        background: #181825;
+        color: #cdd6f4;
+        font: 14px/1.5 system-ui, sans-serif;
+      }
+      #app {
+        display: block;
+        width: 100%;
+        height: 100%;
+        touch-action: none;
+      }
+      #message {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-content: center;
+        padding: 24px;
+        background: #181825;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        user-select: text;
+      }
+      #message:empty {
+        display: none;
+      }
+      @media (prefers-color-scheme: light) {
+        body,
+        #message {
+          background: #e6e9ef;
+          color: #4c4f69;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="app"></canvas>
+    <div id="message" role="status">Loading Graph Dracula …</div>
+    <script>
+      // Failures that the app cannot report itself, such as a missing file or too little memory.
+      const fail = (e) => {
+        const box = document.getElementById("message");
+        if (!box.textContent || box.textContent.startsWith("Loading"))
+          box.textContent = `Graph Dracula stopped. Reload the page to start it again.\n\n${e}`;
+      };
+      addEventListener("error", (e) => fail(e.message));
+      addEventListener("unhandledrejection", (e) => fail(e.reason));
+      // The app uses this shortcut, which opens the history in some browsers.
+      const keep = (e) => (e.metaKey || e.ctrlKey) && e.key === "y" && e.preventDefault();
+      addEventListener("keydown", keep, true);
+    </script>
+  </body>
+</html>

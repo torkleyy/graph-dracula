@@ -907,9 +907,12 @@ name = "graph-dracula"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "js-sys",
  "rfd",
  "serde",
  "toml",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
