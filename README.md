@@ -63,8 +63,10 @@ go by name. Rows with the same time become one, so it also works for devices tha
 | ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
 | ⌘/Ctrl + E | List the events |
 | Ctrl + Tab | Next file, with Shift the previous one |
-| Right-click an axis | Type exact limits; time zone and clock of the x axis |
-| Click a name | Edit the channel: colour, formula, unit, style, axis |
+| Right-click an axis | Type exact limits; ignore outliers; time zone and clock of the x axis |
+| Right-click a plot | Hide it |
+| Drag the gap between two plots | Change their heights; double-click evens them out |
+| Click a name | Edit the channel: colour, formula, unit, style, axis; show it in another plot, too |
 | Click a swatch | Show or hide the channel |
 | Click the name of the x axis | Use another column |
 | Drag a name | Move the channel to another plot, or below the last for a new one |
@@ -103,7 +105,9 @@ shift = "-1h"                       # corrects a clock that was wrong
 
 [[plot]]                            # one per plot, from top to bottom
 height = 1.5                        # relative to the others
+# visible = false                   # hides the plot until you show it
 left = { label = "V", min = 40.0, max = 60.0 }
+right = { ignore_outliers = true }  # single values far off do not flatten the lines
 
 [[channel]]
 column = ["voltage", "U_bat"]       # the first one present is used; * and ? work too

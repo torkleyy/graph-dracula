@@ -38,7 +38,7 @@ pub struct State {
 /// Whether there is something to list.
 pub fn possible(doc: &Doc) -> bool {
     let Some(x) = doc.x.as_ref().filter(|x| x.sorted) else { return false };
-    !x.jumps.is_empty() || doc.channels.iter().any(|c| !c.style.on_axis() && c.shown().is_some())
+    !x.jumps.is_empty() || doc.channels.iter().any(|c| !c.style.on_axis() && c.shown().is_some() && !doc.is_hidden(c))
 }
 
 /// Everything but the resting states, in the order in which it began.
@@ -47,7 +47,7 @@ fn collect(doc: &Doc) -> Vec<Event> {
     let jump = |(at, by): &(f64, f64)| Event { channel: None, bit: None, value: *by, span: (*at, *at) };
     let mut list: Vec<Event> = x.jumps.iter().map(jump).collect();
     for (channel, c) in doc.channels.iter().enumerate() {
-        let Some(cache) = c.shown() else { continue };
+        let Some(cache) = c.shown().filter(|_| !doc.is_hidden(c)) else { continue };
         for lane in &cache.lanes {
             let runs = &lane.runs;
             let end = |n: usize| match runs.start.get(n + 1) {

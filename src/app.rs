@@ -6,7 +6,7 @@ use crate::{
     events,
     gpu::Gpu,
     layout::{self, medium},
-    names,
+    limits, names,
     plots::{self, Env, PlotState},
     theme::{self, Choice, Theme},
     time::Zone,
@@ -27,7 +27,7 @@ const WEB: bool = cfg!(target_arch = "wasm32");
 /// The size of the logo on the start page, in points.
 const LOGO: usize = 88;
 
-const MOUSE: [(&str, &str); 9] = [
+const MOUSE: [(&str, &str); 11] = [
     ("Scroll, pinch", "Zoom at the pointer"),
     ("Drag, sideways scroll", "Pan"),
     ("Right drag, Shift + left drag", "Zoom to a range of x"),
@@ -35,6 +35,8 @@ const MOUSE: [(&str, &str); 9] = [
     ("Double-click", "Reset"),
     ("Any of these on an axis", "Only that axis"),
     ("Right-click an axis", "Exact limits, time zone"),
+    ("Right-click a plot", "Hide it"),
+    ("Drag the gap between plots", "Change their heights"),
     ("Click a name, its swatch", "Edit or hide the channel"),
     ("Drag a name", "Move it to another plot"),
 ];
@@ -645,6 +647,11 @@ impl App {
                     if ui.add(list).on_hover_text(what).clicked() {
                         self.settings.events ^= true;
                     }
+                }
+                if let Body::Ready(doc) = &mut self.tabs[self.active].body
+                    && doc.plots.iter().any(|p| p.hidden)
+                {
+                    limits::show_plots(doc, ui);
                 }
                 if ui.add(Button::new("Copy as image").shortcut_text(shortcut("C"))).clicked() {
                     self.copying = Copying::Soon;

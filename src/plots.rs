@@ -32,6 +32,8 @@ const LANE_NAME: f32 = 110.0;
 const MARGIN: f32 = 16.0;
 /// On curves, a box thinner than this only selects a range of the longer side.
 const THIN: f32 = 12.0;
+/// The lines of a plot cannot be made lower by hand.
+const LOWEST: f32 = 24.0;
 /// Seconds that a jump to another view takes.
 const GLIDE: f64 = 0.18;
 
@@ -134,6 +136,8 @@ pub struct Env<'a> {
 }
 
 pub struct PlotRects {
+    /// The index of the plot. Hidden ones have no rects.
+    pub plot: usize,
     pub header: Rect,
     /// Lines and lanes together.
     pub area: Rect,
@@ -141,6 +145,10 @@ pub struct PlotRects {
     pub lines: Rect,
     /// Channel, number of its lane, and where that is.
     pub lanes: Vec<(usize, usize, Rect)>,
+}
+
+fn rects_of(rects: &[PlotRects], plot: usize) -> &PlotRects {
+    rects.iter().find(|r| r.plot == plot).expect("a plot that is shown")
 }
 
 fn unlerp(r: Range, v: f64) -> f64 {
@@ -295,12 +303,13 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     (m.left, m.right) = (widen(m.left, ticks[0]), widen(m.right, ticks[1]));
     let full = Rect::from_min_max(all.min + vec2(m.pad, 6.0), all.max - vec2(m.pad, m.pad));
     let names = if m.column { column.clamp(150.0, (all.width() * 0.4).max(150.0)).round() } else { 0.0 };
-    if !m.column && full.height() / (doc.plots.len() as f32) < 190.0 {
+    if !m.column && full.height() / (doc.plots.iter().filter(|p| !p.hidden).count() as f32) < 190.0 {
         m.header = names::COMPACT;
     }
     st.names.beside = full.left() + names;
-    let has_right = doc.channels.iter().any(|c| c.shown().is_some() && c.side == Side::Right && c.style.on_axis());
-    let has_events = doc.channels.iter().any(|c| c.style == Style::Events && c.shown().is_some());
+    let seen = |c: &Channel| c.shown().is_some() && !doc.is_hidden(c);
+    let has_right = doc.channels.iter().any(|c| seen(c) && c.side == Side::Right && c.style.on_axis());
+    let has_events = doc.channels.iter().any(|c| c.style == Style::Events && seen(c));
     let left = if m.column { m.left } else { m.left.max(lane_names(doc, ui)) };
     let x0 = snap(full.left() + names + left);
     let x1 = snap(full.right() - if has_right { m.right } else { MARGIN }).max(x0 + 40.0);
@@ -321,8 +330,8 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let cursor = hover.filter(|(t, _)| !matches!(t, Target::Y(..)));
     st.row = cursor.and_then(|(_, pos)| nearest_row(doc, &map, &rects, pos, x0, ppp));
     st.near = cursor.zip(st.row).and_then(|((_, pos), row)| nearest_channel(doc, &rects, pos, row));
-    for (p, r) in rects.iter().enumerate() {
-        paint_plot(doc, st, ui, env, p, r, &map, ppp);
+    for r in &rects {
+        paint_plot(doc, st, ui, env, r.plot, r, &map, ppp);
     }
     if st.ticks != ticks {
         ui.ctx().request_repaint();
@@ -342,7 +351,8 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
 
     // Names come after the plots, since they react to the pointer first.
     let rest = x_sorted(doc).then(|| map.nearest(map.width)).flatten();
-    for (p, r) in rects.iter().enumerate() {
+    for r in &rects {
+        let p = r.plot;
         match env.layout {
             Layout::Tracks => {
                 let x = egui::Rangef::new(full.left(), full.left() + names - 10.0);
@@ -360,10 +370,10 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
             *column = at.x - full.left() + 4.0;
         }
     }
-    let bands: Vec<Rect> = rects
-        .iter()
-        .map(|r| Rect::from_min_max(pos2(full.left(), r.header.top()), pos2(full.right(), r.area.bottom())))
-        .collect();
+    let mut bands = vec![Rect::NOTHING; doc.plots.len()];
+    for r in rects.iter().filter(|r| r.plot < doc.plots.len()) {
+        bands[r.plot] = Rect::from_min_max(pos2(full.left(), r.header.top()), pos2(full.right(), r.area.bottom()));
+    }
     let below = Rect::from_min_max(pos2(full.left(), full.bottom() - m.x_axis), full.max);
     names::drop_target(doc, ui, env.theme, &bands, below);
     if !env.clean {
@@ -375,7 +385,9 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
 
     paint_zoom_box(st, ui, env, &rects, x_axis);
     // The names may have changed the channels, and with them the lanes.
-    if matches!(hover, Some((Target::Plot(_), _))) && st.zoom_box.is_none() && rects.len() == doc.plots.len() {
+    let shown = doc.plots.iter().enumerate().filter(|(_, p)| !p.hidden).map(|(p, _)| p);
+    let unchanged = shown.eq(rects.iter().map(|r| r.plot));
+    if matches!(hover, Some((Target::Plot(_), _))) && st.zoom_box.is_none() && unchanged {
         paint_cursor(doc, st, ui, env, &rects, &map, ppp);
     }
 }
@@ -432,15 +444,17 @@ fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, m: &Metrics, snap: impl Fn(f
             lanes[p].is_empty() || doc.channels.iter().any(|c| c.on(p) && c.style.on_axis() && c.shown().is_some())
         })
         .collect();
-    let lane_count: usize = lanes.iter().map(Vec::len).sum();
-    let room = full.height() - m.x_axis - m.header * doc.plots.len() as f32 - m.gap * (doc.plots.len() as f32 - 1.0);
+    let shown: Vec<usize> = (0..doc.plots.len()).filter(|p| !doc.plots[*p].hidden).collect();
+    let lane_count: usize = shown.iter().map(|p| lanes[*p].len()).sum();
+    let room = full.height() - m.x_axis - m.header * shown.len() as f32 - m.gap * (shown.len() as f32 - 1.0);
     // Many lanes shrink before they squeeze out the lines.
     let lane = m.lane.min(room * 0.6 / lane_count.max(1) as f32).max(3.0);
-    let weight: f32 = doc.plots.iter().zip(&has_lines).filter(|(_, l)| **l).map(|(p, _)| p.height).sum();
+    let weight: f32 = shown.iter().filter(|p| has_lines[**p]).map(|p| doc.plots[*p].height).sum();
     let free = (room - lane * lane_count as f32).max(40.0);
     let mut y = full.top();
     let mut out = Vec::new();
-    for (p, plot) in doc.plots.iter().enumerate() {
+    for p in shown {
+        let plot = &doc.plots[p];
         let header = Rect::from_min_max(pos2(full.left(), y), pos2(full.right(), y + m.header));
         let top = snap(y + m.header);
         let line_bottom = if has_lines[p] { snap(top + free * plot.height / weight.max(0.01)) } else { top };
@@ -453,6 +467,7 @@ fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, m: &Metrics, snap: impl Fn(f
         let lanes: Vec<_> = rows.collect();
         let bottom = lanes.last().map_or(line_bottom, |(_, _, r)| r.bottom());
         out.push(PlotRects {
+            plot: p,
             header,
             area: Rect::from_min_max(pos2(x0, top), pos2(x1, bottom)),
             lines: Rect::from_min_max(pos2(x0, top), pos2(x1, line_bottom)),
@@ -488,9 +503,10 @@ fn interact(
         st.zoom_box = None;
     }
     let mut top = rects.first().map_or(0.0, |r| r.header.top());
-    for (p, r) in rects.iter().enumerate() {
+    for (n, r) in rects.iter().enumerate() {
+        let p = r.plot;
         // Neighbours share the gap between them, so that the pointer never falls out of the plots.
-        let bottom = rects.get(p + 1).map_or(r.area.bottom(), |n| (r.area.bottom() + n.header.top()) / 2.0);
+        let bottom = rects.get(n + 1).map_or(r.area.bottom(), |n| (r.area.bottom() + n.header.top()) / 2.0);
         areas.push((Target::Plot(p), Rect::from_x_y_ranges(r.area.x_range(), top..=bottom)));
         top = bottom;
         if r.lines.height() > 0.0 {
@@ -509,7 +525,7 @@ fn interact(
         match target {
             Target::X => limits::x_card(doc, st, theme, &r),
             Target::Y(p, side) => limits::y_card(doc, st, theme, &r, p, side),
-            Target::Plot(_) => {}
+            Target::Plot(p) => limits::plot_menu(doc, &r, p),
         }
         if let Some(pos) = r.hover_pos().filter(|p| rect.contains(*p)) {
             hover = Some((target, pos));
@@ -520,7 +536,48 @@ fn interact(
             Target::Y(..) => CursorIcon::ResizeVertical,
         });
     }
+    if resize(doc, ui, theme, rects) {
+        st.zoom_box = None;
+        return None;
+    }
     hover
+}
+
+/// Lets the user drag the gap between two plots. Returns whether the pointer is there.
+fn resize(doc: &mut Doc, ui: &Ui, theme: &Theme, rects: &[PlotRects]) -> bool {
+    let mut busy = false;
+    for n in 1..rects.len() {
+        // Lanes keep their height, so the lines above and below them change.
+        let has_lines = |r: &&PlotRects| r.lines.height() > 0.0;
+        let above = rects[..n].iter().rev().find(has_lines);
+        let Some((above, below)) = above.zip(rects[n..].iter().find(has_lines)) else { continue };
+        let (upper, lower) = (&rects[n - 1], &rects[n]);
+        // The middle of the gap, or the space between two cards.
+        let y = if lower.header.height() < names::COMPACT {
+            (upper.area.bottom() + lower.area.top()) / 2.0
+        } else {
+            (upper.area.bottom() + 12.0 + lower.header.top()) / 2.0
+        };
+        let strip = Rect::from_x_y_ranges(upper.header.x_range(), y - 4.0..=y + 4.0);
+        let r = ui.interact(strip, Id::unique(("gap", n)), Sense::click_and_drag());
+        let r = r.on_hover_cursor(CursorIcon::ResizeRow);
+        busy |= r.hovered() || r.dragged();
+        if r.hovered() || r.dragged() {
+            ui.painter().hline(strip.x_range(), y.round(), Stroke::new(1.5, theme.accent()));
+        }
+        let (a, b) = (above.lines.height(), below.lines.height());
+        let both = doc.plots[above.plot].height + doc.plots[below.plot].height;
+        let part = if r.double_clicked() {
+            0.5
+        } else if r.dragged() && r.drag_delta().y != 0.0 && a + b > 2.0 * LOWEST {
+            (a + r.drag_delta().y).clamp(LOWEST, a + b - LOWEST) / (a + b)
+        } else {
+            continue;
+        };
+        doc.plots[above.plot].height = both * part;
+        doc.plots[below.plot].height = both * (1.0 - part);
+    }
+    busy
 }
 
 fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: Rect, target: Target, r: &Response) {
@@ -565,7 +622,7 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
                 let a = &mut doc.plots[*p].axes[*s as usize];
                 // An axis that was zoomed has more to show above and below.
                 if moves_y || a.manual {
-                    let by = d.y as f64 / rects[*p].lines.height().max(1.0) as f64 * (a.view.1 - a.view.0);
+                    let by = d.y as f64 / rects_of(rects, *p).lines.height().max(1.0) as f64 * (a.view.1 - a.view.0);
                     a.view = (a.view.0 + by, a.view.1 + by);
                     a.manual = true;
                 }
@@ -588,7 +645,7 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
             doc.view = limit_x(doc, (at(b.left()), at(b.right())));
         }
         for (p, s) in y_axes.iter().filter(|_| in_y) {
-            let lines = rects[*p].lines;
+            let lines = rects_of(rects, *p).lines;
             let a = &mut doc.plots[*p].axes[*s as usize];
             let at = |y: f32| lerp(a.view, ((lines.bottom() - y) / lines.height()).clamp(0.0, 1.0) as f64);
             let (lo, hi) = (at(b.bottom()), at(b.top()));
@@ -611,7 +668,7 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
             doc.view = limit_x(doc, zoom(doc.view, at, factor));
         }
         for (p, s) in y_axes.iter().filter(|_| moves_y) {
-            let lines = rects[*p].lines;
+            let lines = rects_of(rects, *p).lines;
             let at = ((lines.bottom() - pos.y) / lines.height().max(1.0)).clamp(0.0, 1.0) as f64;
             let a = &mut doc.plots[*p].axes[*s as usize];
             let v = zoom(a.view, at, factor);
@@ -647,7 +704,8 @@ fn nearest_row(doc: &Doc, map: &XMap, rects: &[PlotRects], pos: Pos2, x0: f32, p
     if x_sorted(doc) {
         return map.nearest(px);
     }
-    let (p, r) = rects.iter().enumerate().find(|(_, r)| r.lines.contains(pos))?;
+    let r = rects.iter().find(|r| r.lines.contains(pos))?;
+    let p = r.plot;
     let mut best = (f64::INFINITY, None);
     for c in doc.channels.iter().filter(|c| c.on(p) && c.style.on_axis()) {
         let Some(cache) = c.shown() else { continue };
@@ -666,7 +724,8 @@ fn nearest_row(doc: &Doc, map: &XMap, rects: &[PlotRects], pos: Pos2, x0: f32, p
 
 /// The channel that the pointer is on: a lane, or the closest line.
 fn nearest_channel(doc: &Doc, rects: &[PlotRects], pos: Pos2, row: usize) -> Option<usize> {
-    let (p, r) = rects.iter().enumerate().find(|(_, r)| r.area.contains(pos))?;
+    let r = rects.iter().find(|r| r.area.contains(pos))?;
+    let p = r.plot;
     if let Some((i, ..)) = r.lanes.iter().find(|l| l.2.contains(pos)) {
         return Some(*i);
     }
@@ -1010,13 +1069,15 @@ fn paint_events(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, rects: &[
     let painter = ui.painter();
     for i in 0..doc.channels.len() {
         let c = &doc.channels[i];
-        let Some(cache) = c.shown().filter(|_| c.style == Style::Events).cloned() else { continue };
+        let Some(cache) = c.shown().filter(|_| c.style == Style::Events && !doc.is_hidden(c)).cloned() else {
+            continue;
+        };
         let events = draw::events(map, &cache.lanes[0].runs);
         let color = theme.ink(c.ink);
         let faint = if events.len() > 200 { 0.25 } else { 0.7 };
-        for (p, r) in rects.iter().enumerate() {
+        for (n, r) in rects.iter().enumerate() {
             // The line reaches up to its tag.
-            let top = if p == 0 && above { r.area.top() - 5.0 } else { r.area.top() };
+            let top = if n == 0 && above { r.area.top() - 5.0 } else { r.area.top() };
             for (px, _) in &events {
                 let x = r.area.left() + *px as f32 / ppp;
                 let ends = [pos2(x, top), pos2(x, r.area.bottom())];
@@ -1094,11 +1155,12 @@ fn paint_zoom_box(st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], x_axi
     let mut boxes = Vec::new();
     let (x, y) = (b.x_range().intersection(x_axis.x_range()), b.y_range());
     match (zoom_box.target, zoom_box.sides(b)) {
-        (Target::Plot(p), (true, true)) if p < rects.len() => boxes.push(b.intersect(rects[p].area)),
+        (Target::Plot(p), (true, true)) => boxes.push(b.intersect(rects_of(rects, p).area)),
         // An x range applies to all plots, so show it on all of them.
         (_, (true, _)) => boxes.extend(rects.iter().map(|r| Rect::from_x_y_ranges(x, r.area.y_range()))),
-        (Target::Plot(p) | Target::Y(p, _), (_, true)) if p < rects.len() => {
-            boxes.push(Rect::from_x_y_ranges(rects[p].lines.x_range(), y).intersect(rects[p].lines))
+        (Target::Plot(p) | Target::Y(p, _), (_, true)) => {
+            let lines = rects_of(rects, p).lines;
+            boxes.push(Rect::from_x_y_ranges(lines.x_range(), y).intersect(lines))
         }
         _ => {}
     }
@@ -1123,7 +1185,8 @@ fn paint_cursor(doc: &Doc, st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRect
     if !last.area.x_range().expand(1.0).contains(sx) {
         return;
     }
-    for (p, r) in rects.iter().enumerate() {
+    for r in rects {
+        let p = r.plot;
         painter.vline(sx, r.area.y_range(), Stroke::new(1.0, theme.overlay.gamma_multiply(0.8)));
         for (i, c) in doc.channels.iter().enumerate() {
             let y = line_y(doc, p, r, c, row);
@@ -1155,6 +1218,7 @@ mod tests {
         time: f64,
         /// The keys that are held.
         keys: Modifiers,
+        cursor: CursorIcon,
         doc: Doc,
         st: PlotState,
     }
@@ -1166,8 +1230,15 @@ mod tests {
             let doc = Doc::for_tests(table, Config::default());
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::theme::fonts());
-            let mut rig =
-                Self { ctx, gpu: Arc::default(), time: 0.0, keys: Modifiers::NONE, doc, st: PlotState::default() };
+            let mut rig = Self {
+                ctx,
+                gpu: Arc::default(),
+                time: 0.0,
+                keys: Modifiers::NONE,
+                cursor: CursorIcon::Default,
+                doc,
+                st: PlotState::default(),
+            };
             rig.frames(3);
             rig
         }
@@ -1183,6 +1254,7 @@ mod tests {
             let out = self.ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| show(doc, st, ui, &env, &mut column));
             });
+            self.cursor = out.platform_output.cursor_icon;
             out.drop_without_applying_deltas();
         }
 
@@ -1221,6 +1293,38 @@ mod tests {
         r.wheel(3.0);
         r.frames(60);
         assert_ne!(r.doc.view, full);
+    }
+
+    #[test]
+    fn plots_are_hidden_and_resized() {
+        let mut r = Rig::new();
+        let copy = r.doc.duplicate(0);
+        r.doc.duplicate(1);
+        r.frames(3);
+        let heights = |r: &Rig| r.doc.plots.iter().map(|p| p.height).collect::<Vec<_>>();
+        let before = heights(&r);
+        assert_eq!(before.len(), 3);
+        // The gap between the first two of three equal plots.
+        let gap = (200..340).map(|y| pos2(800.0, y as f32)).find(|at| {
+            r.frame(vec![Event::PointerMoved(*at)]);
+            r.frames(1);
+            r.cursor == CursorIcon::ResizeRow
+        });
+        let gap = gap.expect("a gap to drag") + vec2(0.0, 3.0);
+        r.button(gap, PointerButton::Primary, true);
+        r.frame(vec![Event::PointerMoved(gap + vec2(0.0, 60.0))]);
+        r.button(gap + vec2(0.0, 60.0), PointerButton::Primary, false);
+        let after = heights(&r);
+        assert!(after[0] > 1.1 && after[1] < 0.9 && after[2] == 1.0, "{after:?}");
+        assert!((after.iter().sum::<f32>() - 3.0).abs() < 1e-4);
+        r.doc.plots[0].hidden = true;
+        r.frame(vec![Event::PointerMoved(pos2(800.0, 100.0))]);
+        r.frames(2);
+        assert!(r.st.row.is_some() && r.st.near.is_none_or(|i| r.doc.channels[i].plot != Some(0)));
+        // Rows of a hidden plot do not react.
+        r.doc.toggle(0);
+        assert!(!r.doc.plots[0].hidden && r.doc.channels[copy].visible);
+        r.frames(2);
     }
 
     #[test]
