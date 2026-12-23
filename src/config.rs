@@ -224,6 +224,9 @@ pub struct PlotConfig {
     /// Share of the window height relative to the other plots.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<f32>,
+    /// Hides the plot with all its channels if false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left: Option<AxisConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,6 +242,9 @@ pub struct AxisConfig {
     pub min: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+    /// Keeps single values that are far off from flattening the lines.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_outliers: bool,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
