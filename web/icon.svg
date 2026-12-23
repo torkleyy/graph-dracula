@@ -1,13 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-<!-- src/icon.rs draws the same shapes. -->
+<!-- The eyes and the jaw of the logo in src/icon.rs, larger: all three traces blur at 16 pixels. The line of the
+     jaw fills one row of pixels there. -->
 <linearGradient id="night" x2="0" y2="1"><stop stop-color="#313244"/><stop offset="1" stop-color="#11111b"/></linearGradient>
-<clipPath id="tile"><rect x="5" y="5" width="118" height="118" rx="27"/></clipPath>
+<clipPath id="tile"><rect width="128" height="128" rx="28"/></clipPath>
 <g clip-path="url(#tile)" stroke-linejoin="round">
-<path fill="url(#night)" d="M5 5H123V123H5Z"/>
-<path fill="#f38ba8" d="M40 47.5 L61 58 C58 69 42 67.5 40 47.5 Z M88 47.5 L67 58 C70 69 86 67.5 88 47.5 Z"/>
-<path fill="#eff1f5" d="M39 92 L48 114 L57 92 Z M71 92 L80 114 L89 92 Z"/>
-<path fill="none" stroke="#cba6f7" stroke-width="6" d="M0 52 L12 52 C23 52 28 43 32 31 C35 43 40 47 44 45 L47 17 L58 39 C61 41 67 41 70 39 L81 17 L84 45 C88 47 93 43 96 31 C100 43 105 52 116 52 L128 52"/>
-<path fill="none" stroke="#89b4fa" stroke-width="6" d="M0 74 L22 74 C32 74 36 70 44 70 C54 70 58 78 64 78 C70 78 74 70 84 70 C92 70 96 74 106 74 L128 74"/>
-<path fill="none" stroke="#fab387" stroke-width="6" d="M0 92 L39 92 L48 114 L57 92 L71 92 L80 114 L89 92 L128 92"/>
+<path fill="url(#night)" d="M0 0H128V128H0Z"/>
+<path fill="#f38ba8" d="M12 14 L58 38 C52 64 14 60 12 14 Z M116 14 L70 38 C76 64 114 60 116 14 Z"/>
+<path fill="#eff1f5" d="M14 76 L34 116 L54 76 Z M74 76 L94 116 L114 76 Z"/>
+<path fill="none" stroke="#fab387" stroke-width="8" d="M0 76 L14 76 L34 116 L54 76 L74 76 L94 116 L114 76 L128 76"/>
 </g>
 </svg>
