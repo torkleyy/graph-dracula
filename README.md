@@ -1,0 +1,122 @@
+# Graph Dracula
+
+A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Linux.
+
+![An e-bike ride with speed, power, motor temperature, error codes and status bits](docs/screenshot.png)
+
+- **Opens CSV files as they are.** It detects the separator, decimal comma, encoding, header, units,
+  preamble lines, column types and the time format. A time column becomes the x axis; without one, you
+  pick the x column.
+- **Fast.** 3 million rows (208 MB) load in about 0.2 s, and zooming takes about 2 ms of CPU time per
+  frame on an Apple silicon laptop.
+- **Lines, steps, bits, states and events.** Status registers become one lane per bit, codes become
+  labelled blocks, and sparse comments become markers.
+- **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
+- **Configs** for recurring files, chosen automatically by file name and columns.
+- **Catppuccin** themes: Latte, Frappé, Macchiato and Mocha, or following the system.
+
+## Use
+
+```sh
+cargo run --release -- samples/e-bike/ride_2025-06-14.csv samples/greenhouse.csv
+```
+
+You can also drop files onto the window. Several files open as tabs.
+
+| Input | Action |
+| --- | --- |
+| Left drag | Pan |
+| Right drag | Zoom to a box |
+| Shift + right drag | Zoom to a range on x only |
+| Scroll, pinch | Zoom at the pointer |
+| Shift + scroll | Zoom x only |
+| Sideways scroll | Pan x |
+| Any of these on an axis | Only that axis |
+| Double-click | Reset the plot or axis |
+| ⌘/Ctrl + O, W, R | Open, close, reload |
+| ⌘/Ctrl + B, Y, 0 | Sidebar, fit y to the visible range, reset the view |
+
+In the sidebar, click a swatch to show or hide a channel, click a name to edit it, and drag it to move it
+to another plot.
+
+## Configs
+
+Arrange a view and choose **Config › Save view as config**, or write a TOML file. See
+[`samples/e-bike/graph-dracula.toml`](samples/e-bike/graph-dracula.toml) for a complete example.
+
+Configs are read from the config folder (**Config › Open config folder**) and from a `graph-dracula.toml`
+next to the CSV file. If several match, the most specific one is used. `--config FILE` forces one.
+
+```toml
+name = "Battery bench"
+x = "time"                          # optional, otherwise detected
+
+[match]                             # all conditions must hold
+file = "bench_*.csv"
+columns = ["voltage", "current"]
+
+[csv]                               # optional, only if the detection is wrong
+delimiter = ";"
+decimal = ","
+header = true
+
+[[plot]]                            # one per plot, from top to bottom
+height = 1.5                        # relative to the others
+left = { label = "V", min = 40.0, max = 60.0 }
+
+[[channel]]
+column = ["voltage", "U_bat"]       # the first one present is used; * and ? work too
+name = "Voltage"
+unit = "V"
+plot = 1
+axis = "left"                       # or "right"
+color = "peach"                     # any Catppuccin accent
+style = "line"                      # line, step, bits, state, events
+decimals = 2
+visible = true
+
+[[channel]]
+formula = "voltage * current / 1000"
+name = "Power"
+unit = "kW"
+
+[[channel]]
+column = "error"
+lookup = "errors"                   # shows texts instead of codes
+
+[[channel]]
+column = "status"
+bits = { 0 = "Running", 3 = "Hot" } # one lane per bit
+
+[lookup.errors]
+0 = "OK"
+21 = "Overcurrent"
+```
+
+### Formulas
+
+Channels are used by name; quote names that contain other characters: `"Outlet temp" - inlet`. `t` is the
+x value, in seconds on a time axis.
+
+- Operators: `+ - * / % ^`, `< <= > >= == !=`, `&& || !`
+- Per value: `abs sqrt exp ln log10 sin cos tan floor ceil round sign`, `min(a, b, …)`, `max(a, b, …)`,
+  `clamp(x, lo, hi)`, `if(cond, a, b)`, `bit(x, n)`
+- Over x: `delta(x)`, `deriv(x)`, `integral(x)`, `mean(x, width)`
+
+## Develop
+
+```sh
+cargo test
+cargo build --release                               # one file, about 4.5 MB
+cargo run --example generate                        # rewrites the synthetic files in samples/
+cargo run --example generate -- 3000000 big.csv     # a large file for speed tests
+```
+
+`--features script` adds scripted input, screenshots and frame timing for visual checks; see
+[`src/script.rs`](src/script.rs). `GRAPH_DRACULA_DIR` moves the settings and configs elsewhere.
+
+Drawing happens in two steps. `src/draw.rs` reduces each channel to at most four points per pixel column,
+using a min/max pyramid, so the cost depends on the plot width and not on the number of rows. `src/gpu.rs`
+draws the anti-aliased result into a texture that is reused until the view changes.
+
+The interface uses a subset of the [Inter](https://rsms.me/inter/) font ([licence](assets/Inter-LICENSE.txt)).

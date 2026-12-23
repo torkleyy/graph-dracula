@@ -1,0 +1,139 @@
+//! Values of one channel plus a min/max pyramid, so that both drawing and
+//! auto-ranging cost O(pixels) instead of O(rows).
+
+use std::sync::Arc;
+
+const BLOCK: usize = 32;
+const FANOUT: usize = 16;
+
+type MinMax = (f64, f64);
+const EMPTY: MinMax = (f64::INFINITY, f64::NEG_INFINITY);
+
+pub struct Series {
+    pub values: Arc<Vec<f64>>,
+    levels: Vec<Vec<MinMax>>,
+    pub range: MinMax,
+    /// Most samples stand alone between empty cells, as in logs that write each
+    /// channel at its own rate. Lines then bridge the empty cells.
+    pub sparse: bool,
+}
+
+fn fold(values: &[f64]) -> MinMax {
+    // f64::min/max ignore NaN.
+    values.iter().fold(EMPTY, |(lo, hi), &v| (lo.min(v), hi.max(v)))
+}
+
+fn join(blocks: &[MinMax]) -> MinMax {
+    blocks.iter().fold(EMPTY, |a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
+impl Series {
+    pub fn new(values: Arc<Vec<f64>>) -> Self {
+        let mut levels = vec![values.chunks(BLOCK).map(fold).collect::<Vec<_>>()];
+        while levels.last().is_some_and(|l| l.len() > FANOUT) {
+            let next = levels.last().unwrap().chunks(FANOUT).map(join).collect();
+            levels.push(next);
+        }
+        let range = join(levels.last().unwrap());
+        let (mut valid, mut alone) = (0usize, 0usize);
+        let mut before = false;
+        for (i, v) in values.iter().enumerate() {
+            let ok = !v.is_nan();
+            let after = values.get(i + 1).is_some_and(|v| !v.is_nan());
+            valid += ok as usize;
+            alone += (ok && !before && !after) as usize;
+            before = ok;
+        }
+        Self { sparse: valid > 1 && alone * 2 > valid, values, levels, range }
+    }
+
+    /// Min and max of the non-empty values in `lo..hi`, or `(inf, -inf)`.
+    pub fn min_max(&self, lo: usize, hi: usize) -> MinMax {
+        let hi = hi.min(self.values.len());
+        if lo >= hi {
+            return EMPTY;
+        }
+        let (mut a, mut b) = (lo.div_ceil(BLOCK), hi / BLOCK);
+        if a >= b {
+            return fold(&self.values[lo..hi]);
+        }
+        let mut out = join(&[fold(&self.values[lo..a * BLOCK]), fold(&self.values[b * BLOCK..hi])]);
+        for (i, level) in self.levels.iter().enumerate() {
+            let (up_a, up_b) = (a.div_ceil(FANOUT), b / FANOUT);
+            if up_a >= up_b || i + 1 == self.levels.len() {
+                return join(&[out, join(&level[a..b])]);
+            }
+            out = join(&[out, join(&level[a..up_a * FANOUT]), join(&level[up_b * FANOUT..b])]);
+            (a, b) = (up_a, up_b);
+        }
+        out
+    }
+
+    /// The value in force at row `i`: the last non-empty one for sparse channels.
+    pub fn at(&self, i: usize) -> f64 {
+        if !self.sparse {
+            return self.values.get(i).copied().unwrap_or(f64::NAN);
+        }
+        let end = (i + 1).min(self.values.len());
+        self.values[..end].iter().rev().take(100_000).copied().find(|v| !v.is_nan()).unwrap_or(f64::NAN)
+    }
+}
+
+/// Run-length encoding for lanes (bits and states).
+pub struct Runs {
+    pub start: Vec<u32>,
+    pub value: Vec<f64>,
+}
+
+impl Runs {
+    pub fn new(values: &[f64], sparse: bool, map: impl Fn(f64) -> f64) -> Self {
+        let mut runs = Self { start: Vec::new(), value: Vec::new() };
+        let mut last = f64::INFINITY;
+        for (i, &raw) in values.iter().enumerate() {
+            let v = if raw.is_nan() { raw } else { map(raw) };
+            if v == last || (v.is_nan() && (last.is_nan() || sparse)) {
+                continue;
+            }
+            runs.start.push(i as u32);
+            runs.value.push(v);
+            last = v;
+        }
+        runs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_max_matches_a_scan() {
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        let values: Vec<f64> = (0..20_011)
+            .map(|_| if next() % 9 == 0 { f64::NAN } else { (next() % 100_000) as f64 - 5e4 })
+            .collect();
+        let s = Series::new(Arc::new(values.clone()));
+        assert_eq!(s.range, fold(&values));
+        for _ in 0..5000 {
+            let (a, b) = (next() % 20_050, next() % 20_050);
+            let (lo, hi) = (a.min(b), a.max(b));
+            let want = fold(&values[lo.min(20_011)..hi.min(20_011)]);
+            assert_eq!(s.min_max(lo, hi), want, "{lo}..{hi}");
+        }
+    }
+
+    #[test]
+    fn sparse_channels_hold_their_value() {
+        let n = f64::NAN;
+        let s = Series::new(Arc::new(vec![1.0, n, n, 2.0, n, n, 3.0, n]));
+        assert!(s.sparse);
+        assert_eq!(s.at(5), 2.0);
+        let r = Runs::new(&s.values, true, |v| v);
+        assert_eq!(r.start, [0, 3, 6]);
+        assert!(!Series::new(Arc::new(vec![1.0, 2.0, n, n, 2.0, 3.0])).sparse);
+    }
+}

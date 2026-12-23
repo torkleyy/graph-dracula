@@ -1,0 +1,31 @@
+[package]
+name = "graph-dracula"
+version = "0.1.0"
+edition = "2024"
+description = "Fast viewer for time series in CSV files"
+
+[features]
+# Scripted input and screenshots for visual checks, see src/script.rs.
+script = []
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "system_fonts", "clipboard", "wayland", "x11"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+
+# Parsing and drawing are hot even while developing.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The dependencies only draw the interface; this saves 1 MB and costs no measurable time.
+[profile.release.package."*"]
+opt-level = "s"

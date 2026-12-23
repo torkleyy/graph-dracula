@@ -1,0 +1,431 @@
+//! Turns channel data into pixel geometry. The output size depends on the width
+//! of the plot, not on the number of rows.
+
+use crate::series::{Runs, Series};
+
+/// Position in pixels, and the strength of the segment that ends here.
+pub type Point = [f32; 3];
+
+/// Ends a line; no segment is drawn to or from it.
+pub const BREAK: Point = [1e30, 1e30, 1.0];
+
+/// Room around the plot that lines are clipped to, so that caps never show.
+const MARGIN: f64 = 32.0;
+
+/// Maps x values to pixels and knows which rows are visible.
+pub struct XMap<'a> {
+    pub x: &'a [f64],
+    lo: f64,
+    scale: f64,
+    pub width: f64,
+    /// Visible rows, plus one on each side so that lines reach the edges.
+    pub first: usize,
+    pub last: usize,
+    /// First row at or right of each pixel column, if there are many rows per pixel.
+    bins: Vec<usize>,
+    sorted: bool,
+}
+
+/// The first index in `from..` where `x >= v`, fast when it is close to `from`.
+fn seek(x: &[f64], from: usize, v: f64) -> usize {
+    let (mut lo, mut jump) = (from, 1);
+    while lo + jump < x.len() && x[lo + jump] < v {
+        lo += jump;
+        jump *= 2;
+    }
+    let end = (lo + jump + 1).min(x.len());
+    lo + x[lo.min(end)..end].partition_point(|a| *a < v)
+}
+
+impl<'a> XMap<'a> {
+    pub fn new(x: &'a [f64], view: (f64, f64), width: u32, sorted: bool) -> Self {
+        let width = width.max(1) as f64;
+        let (lo, scale) = (view.0, width / (view.1 - view.0));
+        let (mut first, mut last) = (0, x.len());
+        let mut bins = Vec::new();
+        if sorted {
+            let from = x.partition_point(|v| *v < view.0);
+            let to = x.partition_point(|v| *v <= view.1);
+            first = from.saturating_sub(1);
+            last = (to + 1).min(x.len());
+            if last - first > width as usize * 4 {
+                bins.reserve(width as usize + 1);
+                let mut at = from;
+                for c in 0..=width as usize {
+                    at = seek(x, at, lo + c as f64 / scale);
+                    bins.push(at.min(to));
+                }
+                bins[0] = first;
+                bins[width as usize] = last;
+            }
+        }
+        Self { x, lo, scale, width, first, last, bins, sorted }
+    }
+
+    pub fn px(&self, v: f64) -> f64 {
+        (v - self.lo) * self.scale
+    }
+
+    /// The row closest to a pixel position.
+    pub fn nearest(&self, px: f64) -> Option<usize> {
+        let v = self.lo + px / self.scale;
+        if !self.sorted {
+            let d = |i: &usize| (self.x[*i] - v).abs();
+            return (0..self.x.len()).filter(|i| !self.x[*i].is_nan()).min_by(|a, b| d(a).total_cmp(&d(b)));
+        }
+        let i = self.x.partition_point(|a| *a < v);
+        let before = i.checked_sub(1).filter(|b| i >= self.x.len() || v - self.x[*b] < self.x[i] - v);
+        before.or((i < self.x.len()).then_some(i))
+    }
+
+    pub fn sparse_samples(&self, spacing: f64) -> bool {
+        self.sorted && ((self.last - self.first) as f64) * spacing < self.width
+    }
+}
+
+struct Pen<'a> {
+    out: &'a mut Vec<Point>,
+    size: (f64, f64),
+    step: bool,
+    last: Option<(f64, f64)>,
+    /// The last output point is `last`, so a segment can continue from it.
+    joined: bool,
+    lonely: bool,
+}
+
+impl Pen<'_> {
+    fn to(&mut self, x: f64, y: f64) {
+        if let Some((_, ly)) = self.last.filter(|l| self.step && l.1 != y) {
+            self.segment(x, ly);
+        }
+        self.segment(x, y);
+    }
+
+    fn segment(&mut self, x: f64, y: f64) {
+        let Some(from) = self.last.replace((x, y)) else {
+            self.lonely = true;
+            return;
+        };
+        self.lonely = false;
+        let Some((a, b)) = clip(from, (x, y), self.size) else {
+            self.joined = false;
+            return;
+        };
+        let p = |(x, y): (f64, f64)| [x as f32, y as f32, 1.0];
+        if !self.joined || a != from {
+            self.out.extend([BREAK, p(a)]);
+        } else if let [.., q, r] = self.out[..]
+            && q[1] == r[1]
+            && r[1] == b.1 as f32
+            && q[0] <= r[0]
+            && r[0] <= b.0 as f32
+        {
+            // Extend a horizontal run instead of adding to it.
+            self.out.pop();
+        }
+        self.out.push(p(b));
+        self.joined = b == (x, y);
+    }
+
+    fn lift(&mut self) {
+        if let Some((x, y)) = self.last.take().filter(|_| self.lonely)
+            && clip((x, y), (x, y), self.size).is_some()
+        {
+            // A sample without neighbours becomes a dot.
+            self.out.extend([BREAK, [x as f32, y as f32, 1.0], [x as f32, y as f32, 1.0]]);
+        }
+        self.joined = false;
+        self.lonely = false;
+    }
+}
+
+/// Liang–Barsky against the plot plus its margin.
+fn clip(a: (f64, f64), b: (f64, f64), size: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
+    let (d, mut t0, mut t1) = ((b.0 - a.0, b.1 - a.1), 0.0f64, 1.0f64);
+    for (p, q) in [
+        (-d.0, a.0 + MARGIN),
+        (d.0, size.0 + MARGIN - a.0),
+        (-d.1, a.1 + MARGIN),
+        (d.1, size.1 + MARGIN - a.1),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else if p < 0.0 {
+            t0 = t0.max(q / p);
+        } else {
+            t1 = t1.min(q / p);
+        }
+    }
+    let at = |t: f64| (a.0 + d.0 * t, a.1 + d.1 * t);
+    (t0 <= t1).then(|| (if t0 > 0.0 { at(t0) } else { a }, if t1 < 1.0 { at(t1) } else { b }))
+}
+
+/// Appends the line of a channel. With many rows per pixel only the first, lowest,
+/// highest and last value of each pixel column are kept, which looks the same.
+pub fn line(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f64, step: bool) {
+    let scale = height / (y.1 - y.0);
+    let py = |v: f64| (y.1 - v) * scale;
+    let mut pen = Pen { out, size: (m.width, height), step, last: None, joined: false, lonely: false };
+    let v = &s.values[..];
+    if !m.sorted {
+        for i in 0..v.len().min(m.x.len()) {
+            if v[i].is_nan() || m.x[i].is_nan() {
+                pen.lift();
+                continue;
+            }
+            let (a, b) = (m.px(m.x[i]), py(v[i]));
+            if pen.last.is_none_or(|(la, lb)| (la - a).abs() + (lb - b).abs() > 0.5) {
+                pen.segment(a, b);
+            }
+        }
+    } else if m.bins.is_empty() {
+        // Sparse channels start from the value before the view.
+        let mut first = m.first;
+        while s.sparse && first > 0 && v[first].is_nan() {
+            first -= 1;
+        }
+        for i in first..m.last {
+            if !v[i].is_nan() {
+                pen.to(m.px(m.x[i]), py(v[i]));
+            } else if !s.sparse {
+                pen.lift();
+            }
+        }
+        if s.sparse
+            && let Some(i) = (m.last..v.len()).find(|i| !v[*i].is_nan())
+        {
+            pen.to(m.px(m.x[i]), py(v[i]));
+        }
+    } else {
+        for (c, w) in m.bins.windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
+            if a >= b {
+                continue;
+            }
+            let (lo, hi) = s.min_max(a, b);
+            if lo > hi {
+                if !s.sparse {
+                    pen.lift();
+                }
+                continue;
+            }
+            let first = (a..b).find(|i| !v[*i].is_nan()).unwrap_or(a);
+            let last = (a..b).rev().find(|i| !v[*i].is_nan()).unwrap_or(a);
+            pen.to(m.px(m.x[first]), py(v[first]));
+            if lo < v[first].min(v[last]) || hi > v[first].max(v[last]) {
+                let mid = (c as f64 + 0.5).max(m.px(m.x[first]));
+                let (near, far) = if v[first] - lo < hi - v[first] { (lo, hi) } else { (hi, lo) };
+                pen.to(mid, py(near));
+                pen.to(mid, py(far));
+            }
+            if last != first {
+                pen.to(m.px(m.x[last]), py(v[last]));
+            }
+        }
+    }
+    pen.lift();
+}
+
+/// Weakens a line where it goes up and down so densely that it would become a solid area
+/// and hide the lines behind it. Edges and single spikes keep their full strength.
+/// Returns the mean strength.
+pub fn fade(points: &mut [Point], width: f64, thickness: f32, ppp: f32) -> f32 {
+    let size = 12.0 * ppp;
+    let n = (width as f32 / size) as usize + 1;
+    let bin = |x: f32| ((x / size).max(0.0) as usize).min(n - 1);
+    // Vertical travel and extent of the line in each stretch.
+    let mut travel = vec![(0.0f32, f32::MAX, f32::MIN); n];
+    for w in points.windows(2) {
+        let ([ax, ay, _], [bx, by, _]) = (w[0], w[1]);
+        if ax < 1e20 && bx < 1e20 {
+            let t = &mut travel[bin((ax + bx) / 2.0)];
+            *t = (t.0 + (by - ay).abs(), t.1.min(ay.min(by)), t.2.max(ay.max(by)));
+        }
+    }
+    let smooth = |x: f32, a: f32, b: f32| {
+        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let strength: Vec<f32> = travel
+        .iter()
+        .map(|(travel, lo, hi)| {
+            let extent = (hi - lo).max(1.0);
+            let filled = travel * thickness / (size * extent);
+            1.0 - 0.62 * smooth(filled, 0.4, 1.1) * smooth(extent, 12.0 * ppp, 60.0 * ppp)
+        })
+        .collect();
+    if strength.iter().all(|s| *s > 0.99) {
+        return 1.0;
+    }
+    for p in points.iter_mut().filter(|p| p[0] < 1e20) {
+        let at = (p[0] / size - 0.5).clamp(0.0, (n - 1) as f32);
+        let (i, t) = (at as usize, at.fract());
+        p[2] = strength[i] * (1.0 - t) + strength[(i + 1).min(n - 1)] * t;
+    }
+    strength.iter().sum::<f32>() / n as f32
+}
+
+/// Appends a dot for every visible sample.
+pub fn dots(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f64) {
+    let scale = height / (y.1 - y.0);
+    for i in m.first..m.last {
+        let p = (m.px(m.x[i]), (y.1 - s.values[i]) * scale);
+        if clip(p, p, (m.width, height)).is_some() && !p.1.is_nan() {
+            let p = [p.0 as f32, p.1 as f32, 1.0];
+            out.extend([BREAK, p, p]);
+        }
+    }
+}
+
+pub struct Span {
+    pub from: f64,
+    pub to: f64,
+    /// `None` where several values share a pixel.
+    pub value: Option<f64>,
+}
+
+/// The visible blocks of a lane. Runs narrower than a pixel are merged.
+pub fn spans(m: &XMap, runs: &Runs) -> Vec<Span> {
+    let mut out = Vec::new();
+    let (start, n) = (&runs.start, runs.start.len());
+    let end = m.x.last().map_or(0.0, |x| m.px(*x));
+    let px = |k: usize| start.get(k).map_or(end, |r| m.px(m.x[*r as usize]));
+    let mut k = start.partition_point(|r| (*r as usize) <= m.first).saturating_sub(1);
+    while k < n && px(k) <= m.width {
+        let (from, to) = (px(k), px(k + 1));
+        if to - from >= 1.0 || k + 1 == n {
+            if to >= 0.0 && !runs.value[k].is_nan() {
+                out.push(Span { from, to: to.max(from + 1.0), value: Some(runs.value[k]) });
+            }
+            k += 1;
+            continue;
+        }
+        // Skip every run that also ends within this pixel.
+        let (mut lo, mut hi) = (k + 1, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if px(mid) < from + 1.0 { lo = mid + 1 } else { hi = mid }
+        }
+        let next = (lo - 1).max(k + 1);
+        if from >= -1.0 {
+            out.push(Span { from, to: from + 1.0, value: None });
+        }
+        k = next;
+    }
+    out
+}
+
+/// Pixel positions of events: rows where the value changes to something non-empty.
+pub fn events(m: &XMap, runs: &Runs) -> Vec<(f64, usize)> {
+    let from = runs.start.partition_point(|r| (*r as usize) < m.first);
+    let mut out: Vec<(f64, usize)> = Vec::new();
+    for k in from..runs.start.len() {
+        let p = m.px(m.x[runs.start[k] as usize]);
+        if p > m.width {
+            break;
+        }
+        if p >= 0.0 && !runs.value[k].is_nan() && out.last().is_none_or(|(q, _)| p - q >= 1.0) {
+            out.push((p, k));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn wave(n: usize) -> (Vec<f64>, Series) {
+        let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let y = x.iter().map(|i| (i * 0.37).sin() * 10.0 + if *i as usize == n / 2 { 50.0 } else { 0.0 });
+        (x.clone(), Series::new(Arc::new(y.collect())))
+    }
+
+    fn run(x: &[f64], s: &Series, view: (f64, f64), step: bool) -> Vec<Point> {
+        let m = XMap::new(x, view, 1000, true);
+        let mut out = Vec::new();
+        line(&mut out, &m, s, (-60.0, 60.0), 400.0, step);
+        out
+    }
+
+    #[test]
+    fn output_is_bounded_and_keeps_spikes() {
+        let (x, s) = wave(1_000_000);
+        let out = run(&x, &s, (0.0, 999_999.0), false);
+        assert!(out.len() < 4100, "{}", out.len());
+        let top = out.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+        let want = (60.0 - s.range.1) / 120.0 * 400.0;
+        assert!((top as f64 - want).abs() < 0.01, "the single-sample spike must survive");
+    }
+
+    #[test]
+    fn decimated_columns_match_all_rows() {
+        let (x, _) = wave(50_000);
+        let m = XMap::new(&x, (100.0, 40_000.0), 1000, true);
+        for c in [0usize, 1, 500, 999] {
+            let (a, b) = (m.bins[c], m.bins[c + 1]);
+            for (i, x) in x.iter().enumerate().take(b).skip(a) {
+                let p = m.px(*x);
+                let edge = (c == 0 && i == m.first) || (c == 999 && i == m.last - 1);
+                assert!(edge || (p >= c as f64 - 1e-6 && p <= c as f64 + 1.0 + 1e-6), "row {i} in column {c}: {p}");
+            }
+        }
+        assert_eq!(m.bins.windows(2).map(|w| w[1] - w[0]).sum::<usize>(), m.last - m.first);
+    }
+
+    #[test]
+    fn gaps_steps_and_dots() {
+        let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let n = f64::NAN;
+        let s = Series::new(Arc::new(vec![0.0, 0.0, 10.0, n, 5.0, n]));
+        let out = run(&x, &s, (0.0, 5.0), true);
+        // Horizontal, up, break, then a lone dot.
+        let breaks = out.iter().filter(|p| **p == BREAK).count();
+        assert_eq!((breaks, out.len()), (2, 7), "{out:?}");
+        assert_eq!(out[2], [400.0, 200.0, 1.0]);
+        assert_eq!(out[5], out[6]);
+    }
+
+    #[test]
+    fn only_dense_areas_fade() {
+        // Flat with one spike and one edge, then full-scale oscillation.
+        let x: Vec<f64> = (0..100_000).map(|i| i as f64).collect();
+        let y = |i: usize| match i {
+            20_000 => 50.0,
+            30_000..50_000 => 40.0,
+            50_000.. => (i % 7) as f64 * 15.0 - 50.0,
+            _ => 0.0,
+        };
+        let s = Series::new(Arc::new((0..100_000).map(y).collect()));
+        let mut out = run(&x, &s, (0.0, 99_999.0), false);
+        let mean = fade(&mut out, 1000.0, 1.5, 1.0);
+        let within = |a: f32, b: f32| out.iter().filter(move |p| p[0] > a && p[0] < b).map(|p| p[2]);
+        assert!(within(0.0, 480.0).all(|s| s == 1.0));
+        assert!(within(520.0, 1000.0).all(|s| s < 0.5));
+        assert!((0.6..0.8).contains(&mean), "{mean}");
+    }
+
+    #[test]
+    fn deep_zoom_stays_in_f32_range() {
+        let (x, s) = wave(1000);
+        let m = XMap::new(&x, (500.4, 500.4 + 1e-6), 1000, true);
+        let mut out = Vec::new();
+        line(&mut out, &m, &s, (0.0, 1e-9), 400.0, false);
+        assert!(out.iter().filter(|p| **p != BREAK).all(|p| p[0].abs() < 2000.0 && p[1].abs() < 2000.0));
+        assert_eq!(m.nearest(0.0), Some(500));
+    }
+
+    #[test]
+    fn lanes_merge_narrow_runs() {
+        let x: Vec<f64> = (0..100_000).map(|i| i as f64).collect();
+        let v: Vec<f64> = (0..100_000).map(|i| if i < 50_000 { 1.0 } else { (i % 2) as f64 }).collect();
+        let m = XMap::new(&x, (0.0, 99_999.0), 1000, true);
+        let s = spans(&m, &Runs::new(&v, false, |v| v));
+        assert_eq!(s[0].value, Some(1.0));
+        assert!((s[0].to - 500.0).abs() < 1.0 && s[1].value.is_none());
+        assert!((400..600).contains(&s.len()), "{}", s.len());
+    }
+}

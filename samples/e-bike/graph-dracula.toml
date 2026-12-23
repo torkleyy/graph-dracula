@@ -1,0 +1,93 @@
+# Applies to the matching CSV files in this folder. To use a config everywhere, put it
+# into the config folder instead (Config > Open config folder).
+name = "E-bike"
+
+[match]
+file = "ride_*.csv"
+columns = ["speed", "battery", "current"]
+
+[[plot]]
+height = 1.3
+left = { label = "km/h", min = 0.0 }
+
+[[plot]]
+left = { label = "W", min = 0.0 }
+
+[[plot]]
+height = 0.8
+
+# ---- Plot 1: the ride
+[[channel]]
+column = "speed"
+name = "Speed"
+
+[[channel]]
+column = "altitude"
+name = "Altitude"
+axis = "right"
+color = "green"
+
+[[channel]]
+column = "assist"
+name = "Assist"
+
+[[channel]]
+column = "note"
+name = "Notes"
+color = "mauve"
+
+# ---- Plot 2: electrics
+[[channel]]
+formula = "battery * current"
+name = "Power"
+unit = "W"
+plot = 2
+color = "peach"
+
+[[channel]]
+formula = "mean(Power, 120)"
+name = "Power, 2 min"
+unit = "W"
+plot = 2
+color = "red"
+
+[[channel]]
+formula = "integral(Power) / 3600"
+name = "Energy"
+unit = "Wh"
+plot = 2
+axis = "right"
+color = "yellow"
+decimals = 1
+
+# ---- Plot 3: temperature and status
+[[channel]]
+column = "motor"
+name = "Motor"
+plot = 3
+color = "maroon"
+
+[[channel]]
+column = ["heart rate", "pulse"] # the first one present is used
+name = "Heart rate"
+plot = 3
+axis = "right"
+color = "pink"
+
+[[channel]]
+column = "error"
+name = "Error"
+plot = 3
+lookup = "errors"
+color = "red"
+
+[[channel]]
+column = "status"
+name = "Status"
+plot = 3
+color = "teal"
+bits = { 0 = "Moving", 1 = "Motor on", 2 = "Light", 3 = "Motor hot", 5 = "Fault" }
+
+[lookup.errors]
+21 = "Motor overload"
+40 = "Wheel sensor lost"
