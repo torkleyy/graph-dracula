@@ -1,0 +1,49 @@
+# Working on Graph Dracula
+
+[README.md](README.md) covers features, controls, the config format and how drawing works.
+
+## Build and test
+
+```sh
+cargo test                                                  # includes the samples and the README config
+cargo clippy --all-targets --features script                # must be free of warnings
+cargo build --release                                       # about 90 s; use the dev build for UI checks
+cargo check --target x86_64-pc-windows-gnu --target-dir target/win
+```
+
+A Windows binary links with `cargo zigbuild --release --target x86_64-pc-windows-gnu`.
+
+## Screenshots
+
+The `script` feature replays input and saves screenshots. Its commands are listed at the top of
+[`src/script.rs`](src/script.rs). Positions are in points in a 1280 × 820 window; on a Retina display the
+picture has twice that size. `GRAPH_DRACULA_DIR` keeps your own settings and configs out of the run.
+
+```sh
+mkdir -p target/shots/settings
+cat > target/shots/ride.txt <<'END'
+move 700 200
+shot target/shots/ride.bmp
+quit
+END
+GRAPH_DRACULA_SCRIPT=target/shots/ride.txt GRAPH_DRACULA_DIR=target/shots/settings \
+  cargo run --features script -- samples/e-bike/ride_2025-06-14.csv
+sips -s format png target/shots/ride.bmp --out target/shots/ride.png   # macOS
+```
+
+- Set the theme with `theme = "mocha"` (or `latte`, `frappe`, `macchiato`) in
+  `target/shots/settings/settings.toml`.
+- Menus and dialogs fade in: add about 14 `move` lines before the `shot`.
+- Don't click **Open** or **Open config folder** in a script; they open system windows.
+
+## Speed
+
+```sh
+cargo run --example generate -- 3000000 target/big.csv
+printf 'move 700 200\nbench 400\nquit\n' > target/shots/bench.txt
+GRAPH_DRACULA_SCRIPT=target/shots/bench.txt GRAPH_DRACULA_DIR=target/shots/settings \
+  cargo run --release --features script -- target/big.csv
+```
+
+It prints the CPU time per frame while zooming: a median of about 2 ms on an Apple silicon Mac. The status bar shows
+the load time, about 0.15 s.
