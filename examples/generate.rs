@@ -42,9 +42,8 @@ fn ride(out: &mut impl Write) -> Result<()> {
         "time,speed [km/h],cadence [rpm],heart rate [bpm],altitude [m],battery [V],current [A],motor [°C],assist,status,error,brake,note"
     )?;
     let (mut speed, mut heart, mut motor, mut charge, mut hot) = (0.0, 92.0, 21.0, 1.0, false);
-    let height = |s: f64| {
-        180.0 + 240.0 * smooth(s, 500.0, 1700.0) - 150.0 * smooth(s, 1950.0, 2500.0) + 9.0 * (s / 140.0).sin()
-    };
+    let height =
+        |s: f64| 180.0 + 240.0 * smooth(s, 500.0, 1700.0) - 150.0 * smooth(s, 1950.0, 2500.0) + 9.0 * (s / 140.0).sin();
     for i in 0..3600 {
         let s = i as f64;
         let grade = (height(s + 5.0) - height(s - 5.0)) / 10.0;
@@ -63,12 +62,14 @@ fn ride(out: &mut impl Write) -> Result<()> {
             _ => 0.0,
         };
         hot = motor > if hot { 62.0 } else { 70.0 };
-        let target = if stopped { 0.0 } else { (25.0 - grade * 45.0 + help * 0.4 + 2.0 * (s / 31.0).sin()).clamp(6.0, 52.0) };
+        let target =
+            if stopped { 0.0 } else { (25.0 - grade * 45.0 + help * 0.4 + 2.0 * (s / 31.0).sin()).clamp(6.0, 52.0) };
         let brake = target < speed - 2.5;
         speed += (target - speed) * 0.09 + n.spread(0.12) * (speed > 1.0) as u8 as f64;
         speed = speed.max(0.0);
         let cadence: f64 = if stopped || speed > 38.0 { 0.0 } else { 74.0 + 9.0 * (s / 47.0).sin() + n.spread(2.0) };
-        let current = if stopped { 0.12 } else { (help * (1.0 + grade) * if hot { 0.6 } else { 1.0 } + n.spread(0.35)).max(0.0) };
+        let current =
+            if stopped { 0.12 } else { (help * (1.0 + grade) * if hot { 0.6 } else { 1.0 } + n.spread(0.35)).max(0.0) };
         heart += (92.0 + cadence * 0.45 + grade.max(0.0) * 90.0 - heart) * 0.012 + n.spread(0.3);
         motor += (21.0 + current * 4.6 - motor) * 0.0045 + n.spread(0.03);
         charge -= current * 9e-6;
@@ -79,7 +80,11 @@ fn ride(out: &mut impl Write) -> Result<()> {
             2903..2911 => 40,
             _ => 0,
         };
-        let status = (!stopped) as u8 | ((help > 0.0) as u8) << 1 | (light as u8) << 2 | (hot as u8) << 3 | ((error > 0) as u8) << 5;
+        let status = (!stopped) as u8
+            | ((help > 0.0) as u8) << 1
+            | (light as u8) << 2
+            | (hot as u8) << 3
+            | ((error > 0) as u8) << 5;
         let note = match i {
             20 => "Start",
             1700 => "Summit",
@@ -112,7 +117,8 @@ fn greenhouse(out: &mut impl Write) -> Result<()> {
     let (mut inside, mut damp, mut vent) = (17.0, 78.0, "zu");
     for i in 0..2 * 24 * 60 {
         let h = i as f64 / 60.0;
-        let sun = ((h % 24.0 - 6.0) / 15.0 * TAU / 2.0).sin().max(0.0) * ((6.0..21.0).contains(&(h % 24.0)) as u8 as f64);
+        let sun =
+            ((h % 24.0 - 6.0) / 15.0 * TAU / 2.0).sin().max(0.0) * ((6.0..21.0).contains(&(h % 24.0)) as u8 as f64);
         let clouds = if h > 24.0 { 0.55 + 0.35 * (h * 3.1).sin() * (h * 1.3).cos() } else { 1.0 };
         let light = sun * clouds * 62.0;
         let outside = 13.0 + 8.0 * ((h - 9.0) / 24.0 * TAU).sin() + n.spread(0.05);

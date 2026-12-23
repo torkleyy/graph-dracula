@@ -2,9 +2,7 @@
 
 pub const SEC: i64 = 1_000_000_000;
 pub const DAY: i64 = 86_400 * SEC;
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// Days since 1970-01-01 (proleptic Gregorian).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -106,9 +104,7 @@ impl<'a> Scan<'a> {
             return self.number(2);
         }
         let w = self.word();
-        let m = MONTHS
-            .iter()
-            .position(|m| w.len() >= 3 && w[..3].eq_ignore_ascii_case(m.as_bytes()))?;
+        let m = MONTHS.iter().position(|m| w.len() >= 3 && w[..3].eq_ignore_ascii_case(m.as_bytes()))?;
         Some(m as i64 + 1)
     }
 
@@ -205,9 +201,7 @@ impl<'a> Scan<'a> {
             return None;
         }
         let mut frac = 0;
-        if matches!(self.peek(), b'.' | b',' | b':')
-            && self.b.get(self.i + 1).is_some_and(u8::is_ascii_digit)
-        {
+        if matches!(self.peek(), b'.' | b',' | b':') && self.b.get(self.i + 1).is_some_and(u8::is_ascii_digit) {
             self.i += 1;
             let f = self.digits();
             let mut scale = SEC / 10;
@@ -291,12 +285,8 @@ pub fn detect(cells: &[&[u8]]) -> Option<(Stamp, Option<i32>)> {
         return None;
     }
     let mut best: Option<(_, Stamp, Option<i32>)> = None;
-    let candidates = [
-        Stamp::DateTime(Order::Dmy),
-        Stamp::DateTime(Order::Mdy),
-        Stamp::DateTime(Order::Ymd),
-        Stamp::Clock,
-    ];
+    let candidates =
+        [Stamp::DateTime(Order::Dmy), Stamp::DateTime(Order::Mdy), Stamp::DateTime(Order::Ymd), Stamp::Clock];
     for (rank, stamp) in candidates.into_iter().enumerate() {
         let (mut ok, mut backwards, mut has_time, mut meridiem) = (0, 0, false, false);
         let (mut lo, mut hi, mut last) = (i64::MAX, i64::MIN, i64::MIN);

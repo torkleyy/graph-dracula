@@ -6,6 +6,7 @@
 
 ```sh
 cargo test                                                  # includes the samples and the README config
+cargo fmt                                                   # CI checks the formatting
 cargo clippy --all-targets --features script                # must be free of warnings
 cargo build --release                                       # about 90 s; use the dev build for UI checks
 cargo check --target x86_64-pc-windows-gnu --target-dir target/win
@@ -13,7 +14,7 @@ cargo check --target x86_64-pc-windows-gnu --target-dir target/win
 
 A Windows binary links with `cargo zigbuild --release --target x86_64-pc-windows-gnu`.
 
-CI runs the tests and clippy on stable Rust, on Linux, Windows and macOS.
+CI checks the formatting and runs the tests and clippy on stable Rust, on Linux, Windows and macOS.
 
 ## Release
 

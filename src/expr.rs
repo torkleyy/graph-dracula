@@ -117,14 +117,7 @@ impl Parser<'_> {
         const LEVELS: [&[(&str, Op)]; 5] = [
             &[("||", Op::Or)],
             &[("&&", Op::And)],
-            &[
-                ("<=", Op::Le),
-                (">=", Op::Ge),
-                ("==", Op::Eq),
-                ("!=", Op::Ne),
-                ("<", Op::Lt),
-                (">", Op::Gt),
-            ],
+            &[("<=", Op::Le), (">=", Op::Ge), ("==", Op::Eq), ("!=", Op::Ne), ("<", Op::Lt), (">", Op::Gt)],
             &[("+", Op::Add), ("-", Op::Sub)],
             &[("*", Op::Mul), ("/", Op::Div), ("%", Op::Rem)],
         ];
@@ -180,9 +173,7 @@ impl Parser<'_> {
             self.pos += n;
             return token.parse().map(Node::Number).map_err(|_| format!("“{token}” is not a number"));
         }
-        let len = rest
-            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))
-            .unwrap_or(rest.len());
+        let len = rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.'))).unwrap_or(rest.len());
         if len == 0 {
             return Err(format!("Unexpected “{first}”"));
         }
@@ -275,9 +266,7 @@ impl Value {
                 a.iter_mut().enumerate().for_each(|(i, a)| *a = f(*a, b.get(i)));
                 Value::Owned(a)
             }
-            (Value::Shared(a), b) => {
-                Value::Owned(a.iter().enumerate().map(|(i, a)| f(*a, b.get(i))).collect())
-            }
+            (Value::Shared(a), b) => Value::Owned(a.iter().enumerate().map(|(i, a)| f(*a, b.get(i))).collect()),
         }
     }
 
@@ -349,9 +338,9 @@ fn call(f: Func, args: &[Node], s: &mut impl Scope) -> Result<Value, String> {
             };
             Value::Owned((0..rows).map(pick).collect())
         }
-        Func::Bit => next().zip(next(), |v, n| {
-            if v.is_nan() { v } else { ((v as i64 as u64) >> (n as u32).min(63) & 1) as f64 }
-        }),
+        Func::Bit => {
+            next().zip(next(), |v, n| if v.is_nan() { v } else { ((v as i64 as u64) >> (n as u32).min(63) & 1) as f64 })
+        }
         Func::Delta | Func::Deriv => {
             let v = next().column(rows);
             let mut out = Vec::with_capacity(rows);

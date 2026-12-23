@@ -93,17 +93,16 @@ pub fn x_picker(doc: &mut Doc, ui: &mut Ui) {
     let current = doc.x.as_ref().map_or("Choose …".to_owned(), |x| x.name.clone());
     let source = doc.x.as_ref().map(|x| x.source);
     let mut pick = None;
-    egui::ComboBox::from_id_salt("x axis")
-        .selected_text(current)
-        .width(ui.available_width())
-        .truncate()
-        .show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt("x axis").selected_text(current).width(ui.available_width()).truncate().show_ui(
+        ui,
+        |ui| {
             for (s, name, note) in doc.x_candidates() {
                 if ui.selectable_label(source == Some(s), name).on_hover_text(note).clicked() {
                     pick = Some(s);
                 }
             }
-        });
+        },
+    );
     if let Some(s) = pick {
         doc.set_x(s);
     }
@@ -126,8 +125,20 @@ pub fn choose_x(doc: &mut Doc, ui: &mut Ui, theme: &Theme) {
                     let edge = if s == XSource::Row { theme.accent() } else { theme.surface0 };
                     ui.painter().rect(r, 6.0, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
                     let p = ui.painter().with_clip_rect(r.shrink(6.0));
-                    p.text(r.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), theme.text);
-                    p.text(r.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, note, FontId::proportional(11.5), theme.overlay);
+                    p.text(
+                        r.left_center() + vec2(12.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        name,
+                        FontId::proportional(13.0),
+                        theme.text,
+                    );
+                    p.text(
+                        r.right_center() - vec2(12.0, 0.0),
+                        Align2::RIGHT_CENTER,
+                        note,
+                        FontId::proportional(11.5),
+                        theme.overlay,
+                    );
                     if response.clicked() {
                         pick = Some(s);
                     }
@@ -176,7 +187,11 @@ fn row(doc: &mut Doc, st: &mut SidebarState, plots: &mut PlotState, ui: &mut Ui,
         let text = ui.painter().layout_no_wrap(text, FontId::proportional(11.5), theme.subtext);
         let width = text.size().x.min(r.width() * 0.45);
         let clip = Rect::from_min_max(pos2(right - width, r.top()), pos2(right, r.bottom()));
-        ui.painter().with_clip_rect(clip).galley(pos2(right - width, r.center().y - text.size().y / 2.0), text, theme.subtext);
+        ui.painter().with_clip_rect(clip).galley(
+            pos2(right - width, r.center().y - text.size().y / 2.0),
+            text,
+            theme.subtext,
+        );
         right -= width + 6.0;
     }
     let color = if c.visible { theme.text } else { theme.overlay };
@@ -216,7 +231,8 @@ fn inspector(doc: &mut Doc, st: &mut SidebarState, ui: &mut Ui, theme: &Theme) {
     let mut delete = false;
     let lookups: Vec<String> = doc.lookup_names().cloned().collect();
     let plot_count = doc.plots.len();
-    let others: Vec<String> = doc.channels.iter().enumerate().filter(|(n, _)| *n != i).map(|(_, c)| c.name.clone()).collect();
+    let others: Vec<String> =
+        doc.channels.iter().enumerate().filter(|(n, _)| *n != i).map(|(_, c)| c.name.clone()).collect();
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         let c = &mut doc.channels[i];

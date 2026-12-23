@@ -47,9 +47,16 @@ pub enum Data {
     Prose,
     Number(Arc<Vec<f64>>),
     /// Nanoseconds since the epoch (or midnight); `i64::MIN` where empty.
-    Time { ns: Arc<Vec<i64>>, stamp: Stamp, offset: Option<i32> },
+    Time {
+        ns: Arc<Vec<i64>>,
+        stamp: Stamp,
+        offset: Option<i32>,
+    },
     /// Indices into `labels`, NaN where empty.
-    Text { codes: Arc<Vec<f64>>, labels: Arc<Vec<String>> },
+    Text {
+        codes: Arc<Vec<f64>>,
+        labels: Arc<Vec<String>>,
+    },
 }
 
 pub struct Column {
@@ -188,8 +195,8 @@ fn is_null(f: &[u8]) -> bool {
 // ---------------------------------------------------------------- numbers
 
 const POW10: [f64; 23] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
-    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
+    1e21, 1e22,
 ];
 
 /// Parses a decimal or `0x` number that fills the whole field.
@@ -317,8 +324,7 @@ fn records(data: &[u8], delimiter: u8, limit: usize) -> Records<'_> {
         0.0
     } else {
         let consistent = hits as f64 / rows.len() as f64;
-        consistent * (0.3 + 0.7 * typed as f64 / (cells as f64).max(1.0))
-            - if delimiter == b' ' { 0.1 } else { 0.0 }
+        consistent * (0.3 + 0.7 * typed as f64 / (cells as f64).max(1.0)) - if delimiter == b' ' { 0.1 } else { 0.0 }
     };
     Records { rows, width, score }
 }
@@ -406,8 +412,7 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
             votes += if is_typed(cell, decimal) { -1 } else { 1 };
         }
     }
-    let has_header =
-        overrides.header.unwrap_or(votes > 0 || (votes == 0 && typed_cells(head_row) == 0));
+    let has_header = overrides.header.unwrap_or(votes > 0 || (votes == 0 && typed_cells(head_row) == 0));
 
     let mut names = Vec::with_capacity(width);
     let mut units = vec![None; width];
@@ -601,10 +606,8 @@ fn parse_chunk<'a>(data: &'a [u8], format: &Format, kinds: &[Kind], rows: usize)
 fn split(data: &[u8], parts: usize) -> Vec<&[u8]> {
     let size = data.len().div_ceil(parts.max(1)).max(1);
     let quotes: Vec<usize> = std::thread::scope(|s| {
-        let jobs: Vec<_> = data
-            .chunks(size)
-            .map(|c| s.spawn(move || c.iter().map(|b| (*b == b'"') as usize).sum()))
-            .collect();
+        let jobs: Vec<_> =
+            data.chunks(size).map(|c| s.spawn(move || c.iter().map(|b| (*b == b'"') as usize).sum())).collect();
         jobs.into_iter().map(|j| j.join().unwrap()).collect()
     });
     let balanced = quotes.iter().sum::<usize>() % 2 == 0;
@@ -804,9 +807,22 @@ mod tests {
 
     #[test]
     fn numbers_match_std() {
-        for s in ["0", "-1.5", "+3", "1e3", "2.5E-4", "123456789012345678", "0.1", "9007199254740993",
-            "1.7976931348623157e308", "14.038330", ".5", "5.", "1e-320", "0.30000000000000004"]
-        {
+        for s in [
+            "0",
+            "-1.5",
+            "+3",
+            "1e3",
+            "2.5E-4",
+            "123456789012345678",
+            "0.1",
+            "9007199254740993",
+            "1.7976931348623157e308",
+            "14.038330",
+            ".5",
+            "5.",
+            "1e-320",
+            "0.30000000000000004",
+        ] {
             assert_eq!(number(s.as_bytes(), b'.'), s.parse().ok(), "{s}");
         }
         assert_eq!(number(b"0x1F", b'.'), Some(31.0));
@@ -838,9 +854,7 @@ mod tests {
 
     #[test]
     fn preamble_units_row_and_comments() {
-        let t = load_str(
-            "Logger X100\nSerial: 42\n\nTime\tU\tI\ns\tV\tA\n0.0\t1\t2\n# pause\n0.1\t3\t4\n0.2\t5\t6\n",
-        );
+        let t = load_str("Logger X100\nSerial: 42\n\nTime\tU\tI\ns\tV\tA\n0.0\t1\t2\n# pause\n0.1\t3\t4\n0.2\t5\t6\n");
         assert_eq!((t.format.delimiter, t.rows), (b'\t', 3));
         assert_eq!(t.columns[1].name, "U");
         assert_eq!(t.columns[2].unit.as_deref(), Some("A"));

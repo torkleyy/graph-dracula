@@ -142,12 +142,9 @@ impl Pen<'_> {
 /// Liang–Barsky against the plot plus its margin.
 fn clip(a: (f64, f64), b: (f64, f64), size: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
     let (d, mut t0, mut t1) = ((b.0 - a.0, b.1 - a.1), 0.0f64, 1.0f64);
-    for (p, q) in [
-        (-d.0, a.0 + MARGIN),
-        (d.0, size.0 + MARGIN - a.0),
-        (-d.1, a.1 + MARGIN),
-        (d.1, size.1 + MARGIN - a.1),
-    ] {
+    for (p, q) in
+        [(-d.0, a.0 + MARGIN), (d.0, size.0 + MARGIN - a.0), (-d.1, a.1 + MARGIN), (d.1, size.1 + MARGIN - a.1)]
+    {
         if p == 0.0 {
             if q < 0.0 {
                 return None;

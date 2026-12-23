@@ -14,7 +14,11 @@ pub struct Tick {
 pub enum XKind {
     Number,
     /// Seconds after `base_ns`, shown at a UTC offset in minutes.
-    Time { base_ns: i64, offset: i32, dated: bool },
+    Time {
+        base_ns: i64,
+        offset: i32,
+        dated: bool,
+    },
 }
 
 /// The largest of 1, 2, 5 × 10ⁿ steps that gives at most `max` ticks.
@@ -108,9 +112,30 @@ pub fn x_ticks(kind: XKind, lo: f64, hi: f64, max: f64) -> Vec<Tick> {
 
 fn time_ticks(lo: f64, hi: f64, base_ns: i64, offset: i32, dated: bool, max: f64) -> Vec<Tick> {
     const STEPS: [f64; 24] = [
-        1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0,
-        10_800.0, 21_600.0, 43_200.0, 86_400.0, 172_800.0, 345_600.0, 604_800.0, 864_000.0,
-        1_209_600.0, 1_728_000.0,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        15.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        600.0,
+        900.0,
+        1800.0,
+        3600.0,
+        7200.0,
+        10_800.0,
+        21_600.0,
+        43_200.0,
+        86_400.0,
+        172_800.0,
+        345_600.0,
+        604_800.0,
+        864_000.0,
+        1_209_600.0,
+        1_728_000.0,
     ];
     let span = hi - lo;
     if !(span > 0.0 && span.is_finite()) {
@@ -144,8 +169,7 @@ fn time_ticks(lo: f64, hi: f64, base_ns: i64, offset: i32, dated: bool, max: f64
         let (label, sub);
         if s >= 86_400.0 && dated {
             label = format!("{} {}", f.day, time::month_name(f.month));
-            sub = (last_day == i64::MIN || time::fields(last_day * DAY).year != f.year)
-                .then(|| f.year.to_string());
+            sub = (last_day == i64::MIN || time::fields(last_day * DAY).year != f.year).then(|| f.year.to_string());
         } else if s >= 1.0 {
             label = if s >= 60.0 { clock() } else { format!("{}:{:02}", clock(), f.sec) };
             sub = (dated && day != last_day).then(date);
@@ -200,7 +224,8 @@ pub fn x_value(kind: XKind, x: f64, step: f64) -> String {
     match kind {
         XKind::Number => value(x, None, 6, step.max(x.abs() * 1e-6) * 10.0),
         XKind::Time { base_ns, offset, dated } => {
-            let decimals = if step >= 1.0 || step <= 0.0 { 0 } else { (-step.log10().floor() + 1.0).clamp(3.0, 9.0) as u32 };
+            let decimals =
+                if step >= 1.0 || step <= 0.0 { 0 } else { (-step.log10().floor() + 1.0).clamp(3.0, 9.0) as u32 };
             let unit = SEC / 10i64.pow(decimals);
             let ns = base_ns + offset as i64 * 60 * SEC + (x * SEC as f64).round() as i64;
             let ns = (ns + unit / 2).div_euclid(unit) * unit;
@@ -231,7 +256,10 @@ mod tests {
     #[test]
     fn numeric() {
         assert_eq!(labels(&number_ticks(-0.31, 0.31, 7.0)), ["-0.3", "-0.2", "-0.1", "0.0", "0.1", "0.2", "0.3"]);
-        assert_eq!(labels(&number_ticks(0.0, 20_000.0, 4.0)), ["0", "5000", "10\u{a0}000", "15\u{a0}000", "20\u{a0}000"]);
+        assert_eq!(
+            labels(&number_ticks(0.0, 20_000.0, 4.0)),
+            ["0", "5000", "10\u{a0}000", "15\u{a0}000", "20\u{a0}000"]
+        );
         assert_eq!(labels(&number_ticks(0.0, 3e8, 3.0)), ["0e0", "1e8", "2e8", "3e8"]);
         assert!(number_ticks(1.0, 1.0, 5.0).is_empty());
     }

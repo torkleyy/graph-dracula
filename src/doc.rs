@@ -217,7 +217,18 @@ fn tokens(name: &str) -> Vec<String> {
 
 fn names_time(name: &str) -> bool {
     const WORDS: [&str; 12] = [
-        "time", "timestamp", "datetime", "date", "zeit", "zeitstempel", "elapsed", "uptime", "epoch", "unix", "t", "ts",
+        "time",
+        "timestamp",
+        "datetime",
+        "date",
+        "zeit",
+        "zeitstempel",
+        "elapsed",
+        "uptime",
+        "epoch",
+        "unix",
+        "t",
+        "ts",
     ];
     tokens(name).iter().any(|t| WORDS.contains(&t.as_str()) || t.starts_with("time") || t.ends_with("time"))
 }
@@ -409,9 +420,8 @@ impl Doc {
     }
 
     fn new(path: PathBuf, file: String, table: Table, config: Config, configs: Vec<Config>) -> Self {
-        let stats = par::map(table.columns.len(), |i| {
-            Stats::new(plain_values(&table.columns[i].data).map_or(&[], |v| v))
-        });
+        let stats =
+            par::map(table.columns.len(), |i| Stats::new(plain_values(&table.columns[i].data).map_or(&[], |v| v)));
         let mut doc = Self {
             path,
             file,
@@ -437,10 +447,15 @@ impl Doc {
     pub fn apply(&mut self, config: Config) {
         self.messages.clear();
         for c in self.table.columns.iter().filter(|c| c.bad > 0) {
-            self.messages.push(format!("{}: {} cells are not {}", c.name, c.bad, match c.data {
-                Data::Time { .. } => "timestamps",
-                _ => "numbers",
-            }));
+            self.messages.push(format!(
+                "{}: {} cells are not {}",
+                c.name,
+                c.bad,
+                match c.data {
+                    Data::Time { .. } => "timestamps",
+                    _ => "numbers",
+                }
+            ));
         }
         let wanted = config.x.as_deref().and_then(|x| config::find_columns(x, &self.columns).first().copied());
         if let (Some(x), None) = (&config.x, wanted) {
@@ -814,8 +829,9 @@ impl Doc {
         if self.x.is_none() {
             return;
         }
-        let todo: Vec<usize> =
-            (0..self.channels.len()).filter(|i| self.channels[*i].visible && self.channels[*i].cache.is_none()).collect();
+        let todo: Vec<usize> = (0..self.channels.len())
+            .filter(|i| self.channels[*i].visible && self.channels[*i].cache.is_none())
+            .collect();
         let this = &*self;
         let done = par::map(todo.len(), |k| this.compute(todo[k]).map(Arc::new));
         for (i, cache) in todo.into_iter().zip(done) {
@@ -1085,7 +1101,8 @@ mod tests {
 
     #[test]
     fn sorts_rows_and_skips_invalid_times() {
-        let d = doc("t,time,v\n0,2025-01-01 00:00:05,50\n1,,99\n2,2025-01-01 00:00:01,10\n3,2025-01-01 00:00:03,30\n", "");
+        let d =
+            doc("t,time,v\n0,2025-01-01 00:00:05,50\n1,,99\n2,2025-01-01 00:00:01,10\n3,2025-01-01 00:00:03,30\n", "");
         assert_eq!(**x(&d).values, [0.0, 2.0, 4.0]);
         assert_eq!(**d.column(2), [10.0, 30.0, 50.0]);
         assert!(x(&d).note.as_ref().unwrap().contains("sorted"));

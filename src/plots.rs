@@ -186,7 +186,9 @@ fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, snap: impl Fn(f32) -> f32) -
     let lanes: Vec<Vec<(usize, usize)>> = (0..doc.plots.len())
         .map(|p| {
             let on = doc.channels.iter().enumerate().filter(|(_, c)| c.on(p) && c.style != Style::Events);
-            on.filter_map(|(i, c)| Some((i, c.shown()?.lanes.len()))).flat_map(|(i, n)| (0..n).map(move |k| (i, k))).collect()
+            on.filter_map(|(i, c)| Some((i, c.shown()?.lanes.len())))
+                .flat_map(|(i, n)| (0..n).map(move |k| (i, k)))
+                .collect()
         })
         .collect();
     let has_lines: Vec<bool> = (0..doc.plots.len())
@@ -421,9 +423,10 @@ fn header(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, p: usiz
     let mut hidden = 0;
     let mut toggle = None;
     let members: Vec<usize> = (0..doc.channels.len()).filter(|i| doc.channels[*i].on(p)).collect();
-    let (l, rr): (Vec<usize>, Vec<usize>) = members.into_iter().filter(|i| doc.channels[*i].shown().is_some()).partition(|i| {
-        doc.channels[*i].side == Side::Left || !doc.channels[*i].style.on_axis()
-    });
+    let (l, rr): (Vec<usize>, Vec<usize>) = members
+        .into_iter()
+        .filter(|i| doc.channels[*i].shown().is_some())
+        .partition(|i| doc.channels[*i].side == Side::Left || !doc.channels[*i].style.on_axis());
     // Right-axis names are laid out from the right edge.
     for (i, from_right) in rr.into_iter().rev().map(|i| (i, true)).chain(l.into_iter().map(|i| (i, false))) {
         let c = &doc.channels[i];
@@ -434,9 +437,14 @@ fn header(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, p: usiz
             continue;
         }
         let x = if from_right { right - w } else { left };
-        if from_right { right -= w } else { left += w }
+        if from_right {
+            right -= w
+        } else {
+            left += w
+        }
         let chip = Rect::from_min_size(pos2(x, r.header.top() + 3.0), vec2(w, HEADER - 4.0));
-        let response = ui.interact(chip, Id::unique(("chip", p, i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let response =
+            ui.interact(chip, Id::unique(("chip", p, i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         if response.hovered() {
             painter.rect_filled(chip, 5.0, theme.surface0);
             st.focus = Some(i);
@@ -473,7 +481,8 @@ fn paint_plot(doc: &Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r: &P
         painter.vline(line_x(x), r.area.y_range(), grid);
     }
     if r.lines.height() > 8.0 {
-        let used = |side| doc.channels.iter().any(|c| c.on(p) && c.side == side && c.style.on_axis() && c.shown().is_some());
+        let used =
+            |side| doc.channels.iter().any(|c| c.on(p) && c.side == side && c.style.on_axis() && c.shown().is_some());
         let both = [(Side::Left, used(Side::Left)), (Side::Right, used(Side::Right))];
         for (side, _) in both.into_iter().filter(|(_, used)| *used) {
             let view = doc.plots[p].axes[side as usize].view;
@@ -598,7 +607,11 @@ fn build_scene(
             // A hairline between neighbouring blocks keeps equal colours apart.
             let gap = if b - a > 4.0 { 0.5 * ppp } else { 0.0 };
             let block = Block { rect: [a, top + pad, b - gap, bottom - pad], color: fill(color, alpha * dim(*i)) };
-            if resting { rest.push(block) } else { blocks.push(block) }
+            if resting {
+                rest.push(block)
+            } else {
+                blocks.push(block)
+            }
             if let Some(v) = value.filter(|_| b - a > 20.0 * ppp && lane.bit.is_none()) {
                 let label = doc.label(c, v).map(str::to_owned);
                 if let Some(text) = label.or_else(|| (!two_state && !resting).then(|| format!("{v}"))) {
@@ -724,10 +737,14 @@ fn paint_zoom_box(st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], x_axi
         Target::Plot(p) if !only_x => boxes.push(b.intersect(rects[p].area)),
         // An x range applies to all plots, so show it on all of them.
         Target::Plot(_) | Target::X => {
-            b = b.intersect(Rect::everything_right_of(x_axis.left())).intersect(Rect::everything_left_of(x_axis.right()));
+            b = b
+                .intersect(Rect::everything_right_of(x_axis.left()))
+                .intersect(Rect::everything_left_of(x_axis.right()));
             boxes.extend(rects.iter().map(|r| Rect::from_x_y_ranges(b.x_range(), r.area.y_range())));
         }
-        Target::Y(p, _) => boxes.push(Rect::from_x_y_ranges(rects[p].lines.x_range(), b.y_range()).intersect(rects[p].lines)),
+        Target::Y(p, _) => {
+            boxes.push(Rect::from_x_y_ranges(rects[p].lines.x_range(), b.y_range()).intersect(rects[p].lines))
+        }
     }
     for b in boxes {
         ui.painter().rect(
@@ -741,7 +758,17 @@ fn paint_zoom_box(st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], x_axi
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_cursor(doc: &Doc, st: &PlotState, ui: &Ui, theme: &Theme, rects: &[PlotRects], p: usize, pos: Pos2, map: &XMap, ppp: f32) {
+fn paint_cursor(
+    doc: &Doc,
+    st: &PlotState,
+    ui: &Ui,
+    theme: &Theme,
+    rects: &[PlotRects],
+    p: usize,
+    pos: Pos2,
+    map: &XMap,
+    ppp: f32,
+) {
     let (Some(row), Some(x)) = (st.row, &doc.x) else { return };
     let painter = ui.painter();
     let at = map.x[row];
@@ -816,7 +843,8 @@ fn paint_cursor(doc: &Doc, st: &PlotState, ui: &Ui, theme: &Theme, rects: &[Plot
         .iter()
         .map(|e| {
             let name = painter.layout(e.name.clone(), font.clone(), color(e), 260.0);
-            let value = painter.layout(e.value.clone(), font.clone(), if e.strong { theme.text } else { theme.subtext }, 260.0);
+            let value =
+                painter.layout(e.value.clone(), font.clone(), if e.strong { theme.text } else { theme.subtext }, 260.0);
             let height = name.size().y.max(value.size().y) + 3.0;
             (e, name, value, height)
         })

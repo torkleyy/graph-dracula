@@ -178,7 +178,13 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) }
 }
 
-unsafe fn program(gl: &glow::Context, header: &str, vs: &str, fs: &str, inputs: &[&str]) -> Result<glow::Program, String> {
+unsafe fn program(
+    gl: &glow::Context,
+    header: &str,
+    vs: &str,
+    fs: &str,
+    inputs: &[&str],
+) -> Result<glow::Program, String> {
     unsafe {
         let p = gl.create_program()?;
         let mut shaders = Vec::new();
@@ -363,7 +369,13 @@ impl Gpu {
         }
     }
 
-    unsafe fn try_paint(&mut self, painter: &Painter, info: &PaintCallbackInfo, id: u64, scene: &Scene) -> Result<(), String> {
+    unsafe fn try_paint(
+        &mut self,
+        painter: &Painter,
+        info: &PaintCallbackInfo,
+        id: u64,
+        scene: &Scene,
+    ) -> Result<(), String> {
         let gl = painter.gl();
         let [w, h] = scene.size;
         if w <= 0 || h <= 0 || w.max(h) as usize > painter.max_texture_side() {

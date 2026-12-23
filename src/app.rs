@@ -180,20 +180,23 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.menus(ui, theme);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for (i, tab) in self.tabs.iter().enumerate() {
-                            let on = i == self.active;
-                            let name = RichText::new(title(&tab.path)).color(if on { theme.text } else { theme.overlay });
-                            let r = ui.selectable_label(on, name).on_hover_text(tab.path.display().to_string());
-                            if r.clicked() {
-                                self.active = i;
+                    egui::ScrollArea::horizontal()
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (i, tab) in self.tabs.iter().enumerate() {
+                                let on = i == self.active;
+                                let name =
+                                    RichText::new(title(&tab.path)).color(if on { theme.text } else { theme.overlay });
+                                let r = ui.selectable_label(on, name).on_hover_text(tab.path.display().to_string());
+                                if r.clicked() {
+                                    self.active = i;
+                                }
+                                if r.middle_clicked() || (on && ui.small_button("×").clicked()) {
+                                    close = Some(i);
+                                }
                             }
-                            if r.middle_clicked() || (on && ui.small_button("×").clicked()) {
-                                close = Some(i);
-                            }
-                        }
-                    });
+                        });
                 });
             });
             if let Some(i) = close {
@@ -235,7 +238,11 @@ impl App {
             }
             for c in &doc.configs {
                 let on = doc.config.path == c.path && !auto;
-                if ui.radio(on, &c.name).on_hover_text(c.path.as_ref().map_or(String::new(), |p| p.display().to_string())).clicked() {
+                if ui
+                    .radio(on, &c.name)
+                    .on_hover_text(c.path.as_ref().map_or(String::new(), |p| p.display().to_string()))
+                    .clicked()
+                {
                     apply = Some(c.clone());
                 }
             }
@@ -289,7 +296,10 @@ impl App {
             }
             if target.exists() {
                 let file = title(&target);
-                ui.colored_label(theme.warning(), format!("{file} exists and will be replaced, including its comments."));
+                ui.colored_label(
+                    theme.warning(),
+                    format!("{file} exists and will be replaced, including its comments."),
+                );
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -333,9 +343,12 @@ impl App {
             if left <= 0.0 {
                 self.toast = None;
             } else {
-                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -44.0)).show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text));
-                });
+                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -44.0)).show(
+                    ctx,
+                    |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text));
+                    },
+                );
                 ctx.request_repaint_after_secs(left as f32);
             }
         }
@@ -343,7 +356,13 @@ impl App {
             let r = ctx.content_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
             p.rect_filled(r, 0.0, theme.crust.gamma_multiply(0.8));
-            p.text(r.center(), egui::Align2::CENTER_CENTER, "Drop to open", egui::FontId::proportional(22.0), theme.text);
+            p.text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop to open",
+                egui::FontId::proportional(22.0),
+                theme.text,
+            );
         }
     }
 
@@ -362,7 +381,8 @@ impl App {
                 ui.add_space(22.0);
                 ui.label(RichText::new("Recent").color(theme.overlay));
                 for p in &self.settings.recent {
-                    if ui.add(egui::Button::new(title(p)).frame(false)).on_hover_text(p.display().to_string()).clicked() {
+                    if ui.add(egui::Button::new(title(p)).frame(false)).on_hover_text(p.display().to_string()).clicked()
+                    {
                         pick = Some(p.clone());
                     }
                 }
@@ -420,7 +440,9 @@ fn status(doc: &Doc, ui: &mut Ui, theme: &Theme) {
     if f.encoding != "UTF-8" {
         parts.push(f.encoding.into());
     }
-    if let Some(crate::axis::XKind::Time { offset, dated: true, .. }) = doc.x.as_ref().filter(|x| x.zoned).map(|x| x.kind) {
+    if let Some(crate::axis::XKind::Time { offset, dated: true, .. }) =
+        doc.x.as_ref().filter(|x| x.zoned).map(|x| x.kind)
+    {
         let (h, m) = (offset.abs() / 60, offset.abs() % 60);
         parts.push(format!("UTC{}{h:02}:{m:02}", if offset < 0 { '-' } else { '+' }));
     }
@@ -467,7 +489,9 @@ impl eframe::App for App {
             // Set again below by whatever is hovered.
             tab.plots.focus = None;
             if let Body::Ready(doc) = &mut tab.body {
-                egui::Panel::bottom("status").frame(bar.inner_margin(egui::Margin::symmetric(10, 3))).show(ui, |ui| status(doc, ui, theme));
+                egui::Panel::bottom("status")
+                    .frame(bar.inner_margin(egui::Margin::symmetric(10, 3)))
+                    .show(ui, |ui| status(doc, ui, theme));
                 if !self.settings.hide_sidebar && doc.x.is_some() {
                     let side = egui::Panel::left("channels").frame(bar).default_size(270.0).size_range(200.0..=520.0);
                     side.show(ui, |ui| sidebar::show(doc, &mut tab.sidebar, &mut tab.plots, ui, theme));
@@ -479,7 +503,9 @@ impl eframe::App for App {
                     ui.centered_and_justified(|ui| ui.add(egui::Spinner::new().size(28.0).color(theme.accent())));
                 }
                 Body::Failed(e) => {
-                    ui.centered_and_justified(|ui| ui.colored_label(theme.error(), format!("{}\n{e}", tab.path.display())));
+                    ui.centered_and_justified(|ui| {
+                        ui.colored_label(theme.error(), format!("{}\n{e}", tab.path.display()))
+                    });
                 }
                 Body::Ready(doc) if doc.x.is_none() => sidebar::choose_x(doc, ui, theme),
                 Body::Ready(doc) => plots::show(doc, &mut tab.plots, ui, &env),
