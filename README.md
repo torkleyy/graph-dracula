@@ -12,6 +12,7 @@ A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Li
   frame on an Apple silicon laptop.
 - **Lines, steps, bits, states and events.** Status registers become one lane per bit, codes become
   labelled blocks, and sparse comments become markers.
+- **Joined files**: logs that are split into several files, or a whole folder, as one timeline.
 - **A list of events**: when each error, state or bit began and how long it lasted. A click goes there.
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
@@ -44,7 +45,9 @@ stay on your computer. It cannot follow changes to a file or save configs, and i
 cargo run --release -- samples/e-bike/ride_2025-06-14.csv samples/greenhouse.csv
 ```
 
-You can also drop files onto the window. Several files open as tabs.
+You can also drop files onto the window. Several files open as tabs, and a folder as one timeline. `--join`,
+**Join files …** on the start page or a right-click on a tab put several files on one timeline, too. Their columns
+go by name. Rows with the same time become one, so it also works for devices that write a file each.
 
 | Input | Action |
 | --- | --- |
@@ -55,6 +58,7 @@ You can also drop files onto the window. Several files open as tabs.
 | Double-click | Reset the plot or axis |
 | Any of these on an axis | Only that axis |
 | ⌘/Ctrl + O, W, R | Open, close, reload |
+| ⌘/Ctrl + Shift + O | Join files into one timeline |
 | ⌘/Ctrl + S, C | Save the view as a config, copy it as an image |
 | ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
 | ⌘/Ctrl + E | List the events |
