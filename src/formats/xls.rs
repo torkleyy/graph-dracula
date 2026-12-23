@@ -4,6 +4,7 @@ use super::{
     cut::Cut,
     excel::{self, Look},
     grid::Grid,
+    is_wanted,
 };
 use crate::csv;
 use std::collections::HashMap;
@@ -284,7 +285,7 @@ fn sheet(data: &[u8], book: &Book, letters: Letters) -> Grid {
     grid
 }
 
-pub fn sheets(data: &[u8], wanted: Option<&str>) -> Result<Vec<(String, Grid)>, String> {
+pub fn sheets(data: &[u8], wanted: &[String]) -> Result<Vec<(String, Grid)>, String> {
     if stream(data, &["EncryptedPackage"]).is_some() {
         return Err("The workbook is protected with a password.".into());
     }
@@ -292,7 +293,7 @@ pub fn sheets(data: &[u8], wanted: Option<&str>) -> Result<Vec<(String, Grid)>, 
     read(&book, wanted)
 }
 
-fn read(data: &[u8], wanted: Option<&str>) -> Result<Vec<(String, Grid)>, String> {
+fn read(data: &[u8], wanted: &[String]) -> Result<Vec<(String, Grid)>, String> {
     let version = records(data).next().filter(|r| r.id == 0x809).and_then(|r| Cut(r.data).u16()).ok_or(DAMAGED)?;
     let letters = Letters { wide: version == 0x600 };
     let (mut book, mut list) = (Book::default(), Vec::new());
@@ -333,7 +334,7 @@ fn read(data: &[u8], wanted: Option<&str>) -> Result<Vec<(String, Grid)>, String
             _ => {}
         }
     }
-    list.retain(|(name, _)| wanted.is_none_or(|w| w == name));
+    list.retain(|(name, _)| is_wanted(wanted, name));
     let grid = |(name, at): (String, usize)| (name, sheet(data.get(at..).unwrap_or_default(), &book, letters));
     Ok(list.into_iter().map(grid).collect())
 }

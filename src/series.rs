@@ -82,6 +82,16 @@ impl Series {
     }
 }
 
+/// Fills empty cells with the last value.
+pub fn hold(values: &[f64]) -> Vec<f64> {
+    let mut last = f64::NAN;
+    let next = |v: &f64| {
+        last = if v.is_nan() { last } else { *v };
+        last
+    };
+    values.iter().map(next).collect()
+}
+
 /// The bits of a register that was read as a number.
 pub fn register(v: f64) -> u64 {
     if v < 0.0 { v as i64 as u64 } else { v as u64 }

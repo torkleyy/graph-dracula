@@ -1,7 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-<rect x="5.1" y="5.1" width="117.8" height="117.8" rx="26.9" fill="#1e1e2e"/>
-<g fill="none" stroke-width="9.6">
-<path stroke="#fab387" d="M17.9 78.2L19.8 76.1L21.8 73.7L23.7 71.1L25.6 68.4L27.5 65.5L29.4 62.6L31.4 59.8L33.3 57.0L35.2 54.4L37.1 52.1L39.0 50.0L41.0 48.2L42.9 46.7L44.8 45.7L46.7 45.0L48.6 44.8L50.6 45.0L52.5 45.7L54.4 46.7L56.3 48.2L58.2 50.0L60.2 52.1L62.1 54.4L64.0 57.0L65.9 59.8L67.8 62.6L69.8 65.5L71.7 68.4L73.6 71.1L75.5 73.7L77.4 76.1L79.4 78.2L81.3 79.9L83.2 81.4L85.1 82.4L87.0 83.0L89.0 83.2L90.9 83.0L92.8 82.3L94.7 81.2L96.6 79.8L98.6 77.9L100.5 75.8L102.4 73.4L104.3 70.8L106.2 68.0L108.2 65.2L110.1 62.3"/>
-<path stroke="#cba6f7" d="M17.9 89.8L19.8 91.4L21.8 92.4L23.7 92.8L25.6 92.5L27.5 91.6L29.4 90.0L31.4 87.9L33.3 85.2L35.2 82.1L37.1 78.5L39.0 74.7L41.0 70.5L42.9 66.3L44.8 62.0L46.7 57.7L48.6 53.6L50.6 49.7L52.5 46.1L54.4 42.9L56.3 40.2L58.2 38.1L60.2 36.5L62.1 35.5L64.0 35.2L65.9 35.5L67.8 36.5L69.8 38.1L71.7 40.2L73.6 42.9L75.5 46.1L77.4 49.7L79.4 53.6L81.3 57.7L83.2 62.0L85.1 66.3L87.0 70.5L89.0 74.7L90.9 78.5L92.8 82.1L94.7 85.2L96.6 87.9L98.6 90.0L100.5 91.6L102.4 92.5L104.3 92.8L106.2 92.4L108.2 91.4L110.1 89.8"/>
+<!-- The eyes and the jaw of the logo in src/icon.rs, larger: all three traces blur at 16 pixels. The line of the
+     jaw fills one row of pixels there. -->
+<linearGradient id="night" x2="0" y2="1"><stop stop-color="#313244"/><stop offset="1" stop-color="#11111b"/></linearGradient>
+<clipPath id="tile"><rect width="128" height="128" rx="28"/></clipPath>
+<g clip-path="url(#tile)" stroke-linejoin="round">
+<path fill="url(#night)" d="M0 0H128V128H0Z"/>
+<path fill="#f38ba8" d="M12 14 L58 38 C52 64 14 60 12 14 Z M116 14 L70 38 C76 64 114 60 116 14 Z"/>
+<path fill="#eff1f5" d="M14 76 L34 116 L54 76 Z M74 76 L94 116 L114 76 Z"/>
+<path fill="none" stroke="#fab387" stroke-width="8" d="M0 76 L14 76 L34 116 L54 76 L74 76 L94 116 L114 76 L128 76"/>
 </g>
 </svg>

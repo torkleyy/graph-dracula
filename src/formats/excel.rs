@@ -2,6 +2,7 @@
 
 use super::{
     grid::Grid,
+    is_wanted,
     unpack::Zip,
     xml::{Token, Xml, find},
 };
@@ -290,8 +291,8 @@ pub fn main_part(zip: &Zip) -> Option<String> {
     links(zip, "").into_iter().find(|l| l.kind.ends_with("/officeDocument")).map(|l| l.path)
 }
 
-/// The names of the visible sheets and their cells. `wanted` limits it to one of them.
-pub fn sheets(zip: &Zip, main: &str, wanted: Option<&str>) -> Result<Vec<(String, Grid)>, String> {
+/// The names of the visible sheets and their cells. `wanted` limits it to some of them.
+pub fn sheets(zip: &Zip, main: &str, wanted: &[String]) -> Result<Vec<(String, Grid)>, String> {
     let xml = |name: &str| zip.read(name).map(|b| csv::decode(&b).0.into_owned());
     let mut book = Book { strings: Vec::new(), looks: Vec::new(), from_1904: false };
     let links = links(zip, main);
@@ -305,7 +306,7 @@ pub fn sheets(zip: &Zip, main: &str, wanted: Option<&str>) -> Result<Vec<(String
                 let name = t.text(b"name").unwrap_or_default();
                 // Others are only a chart, and have no cells.
                 let sheet = |l: &&Link| t.text(b"id").as_ref() == Some(&l.id) && l.kind.ends_with("/worksheet");
-                if let Some(l) = links.iter().find(sheet).filter(|_| wanted.is_none_or(|w| w == name)) {
+                if let Some(l) = links.iter().find(sheet).filter(|_| is_wanted(wanted, &name)) {
                     list.push((name, l.path.clone()));
                 }
             }

@@ -1,20 +1,85 @@
 //! Config files (TOML) that are matched against files, and app settings.
 
-use crate::csv::Overrides;
+use crate::{
+    csv::Overrides,
+    time::{Backwards, Length, Zone},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 /// Name of a config that applies to the files in its folder.
 pub const LOCAL_FILE: &str = "graph-dracula.toml";
 
+/// A text, or one for each language.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected a text, or one for each language such as { en = \"…\", de = \"…\" }")]
+pub enum Text {
+    One(String),
+    Each(BTreeMap<String, String>),
+}
+
+impl Text {
+    pub fn get(&self) -> &str {
+        self.pick(language())
+    }
+
+    /// The text in `language`, such as `de` or `de-AT`, or else in English, or else the first one.
+    fn pick(&self, language: &str) -> &str {
+        match self {
+            Self::One(s) => s,
+            Self::Each(all) => {
+                let general = language.split(['-', '_', '.']).next().unwrap_or_default();
+                let found = [language, general, "en"].into_iter().find_map(|l| all.get(l));
+                found.or(all.values().next()).map_or("", String::as_str)
+            }
+        }
+    }
+
+    /// The text in every language.
+    pub fn all(&self) -> Vec<&str> {
+        match self {
+            Self::One(s) => vec![s],
+            Self::Each(all) => all.values().map(String::as_str).collect(),
+        }
+    }
+}
+
+impl From<&str> for Text {
+    fn from(s: &str) -> Self {
+        Self::One(s.to_owned())
+    }
+}
+
+static LANGUAGE: OnceLock<String> = OnceLock::new();
+
+/// Sets the language of names from configs, if it should differ from that of the system. Call before loading any.
+pub fn set_language(language: &str) {
+    let _ = LANGUAGE.set(language.to_owned());
+}
+
+fn language() -> &'static str {
+    LANGUAGE.get_or_init(|| {
+        #[cfg(test)]
+        return "en".into();
+        #[cfg(all(target_arch = "wasm32", not(test)))]
+        return crate::web::language();
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        sys_locale::get_locale().unwrap_or_default()
+    })
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub name: String,
+    /// Configs to build upon, next to this one or in the config folder. One that ends in `?` may be missing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
     /// Column for the x axis; detected if absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
@@ -22,15 +87,117 @@ pub struct Config {
     pub rule: Match,
     #[serde(skip_serializing_if = "Overrides::is_empty")]
     pub csv: Overrides,
+    #[serde(skip_serializing_if = "TimeConfig::is_empty")]
+    pub time: TimeConfig,
     #[serde(rename = "plot", skip_serializing_if = "Vec::is_empty")]
     pub plots: Vec<PlotConfig>,
     #[serde(rename = "channel", skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<ChannelConfig>,
     /// Tables of integer code → text.
     #[serde(rename = "lookup", skip_serializing_if = "BTreeMap::is_empty")]
-    pub lookups: BTreeMap<String, BTreeMap<String, String>>,
+    pub lookups: BTreeMap<String, BTreeMap<String, Entry>>,
     #[serde(skip)]
     pub path: Option<PathBuf>,
+}
+
+/// How to read and show the times of the x axis.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimeConfig {
+    /// `local`, `utc` or an offset such as `+02:00`; as in the file if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone: Option<Zone>,
+    /// Corrects a clock that was wrong.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shift: Option<Length>,
+    /// For times that jump back; decided by the data if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backwards: Option<Backwards>,
+}
+
+impl TimeConfig {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn over(self, base: Self) -> Self {
+        Self {
+            zone: self.zone.or(base.zone),
+            shift: self.shift.or(base.shift),
+            backwards: self.backwards.or(base.backwards),
+        }
+    }
+}
+
+/// What a code stands for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected a text, or a table with `text` and `detail`")]
+pub enum Entry {
+    Full {
+        text: Text,
+        /// Shown on demand, such as the cause of an error.
+        detail: Text,
+    },
+    Text(Text),
+}
+
+impl Entry {
+    pub fn text(&self) -> &Text {
+        match self {
+            Self::Text(text) | Self::Full { text, .. } => text,
+        }
+    }
+
+    pub fn detail(&self) -> Option<&Text> {
+        match self {
+            Self::Full { detail, .. } => Some(detail),
+            Self::Text(_) => None,
+        }
+    }
+}
+
+/// How to show a bit of a register.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected a name, or a table with `name`, `on`, `off`, `color` and `always`")]
+pub enum Bit {
+    Full(BitDetails),
+    Name(Text),
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BitDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<Text>,
+    /// What it means if the bit is set, such as `heating`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<Text>,
+    /// What it means if the bit is not set, such as `cooling`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off: Option<Text>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Shows the bit even if it is never set.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub always: bool,
+}
+
+impl Bit {
+    pub fn details(&self) -> BitDetails {
+        match self {
+            Self::Full(d) => d.clone(),
+            Self::Name(name) => BitDetails { name: Some(name.clone()), ..Default::default() },
+        }
+    }
+}
+
+impl From<BitDetails> for Bit {
+    fn from(d: BitDetails) -> Self {
+        match d {
+            BitDetails { name: Some(name), on: None, off: None, color: None, always: false } => Self::Name(name),
+            d => Self::Full(d),
+        }
+    }
 }
 
 /// All given conditions must hold.
@@ -67,7 +234,7 @@ pub struct PlotConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AxisConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
+    pub label: Option<Text>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,7 +293,7 @@ pub struct ChannelConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formula: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub name: Option<Text>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     /// Number of the plot, from 1.
@@ -147,7 +314,41 @@ pub struct ChannelConfig {
     pub visible: Option<bool>,
     /// Bit number → label.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub bits: BTreeMap<String, String>,
+    pub bits: BTreeMap<String, Bit>,
+}
+
+impl ChannelConfig {
+    /// What this one leaves out is taken from `base`.
+    fn over(self, base: Self) -> Self {
+        let source = self.column.is_some() || self.formula.is_some();
+        let (column, formula) = if source { (self.column, self.formula) } else { (base.column, base.formula) };
+        let mut bits = base.bits;
+        bits.extend(self.bits);
+        // One name is enough to refer to a channel that has several.
+        let name = match self.name {
+            Some(Text::One(_)) if base.name.is_some() => base.name,
+            name => name.or(base.name),
+        };
+        Self {
+            column,
+            formula,
+            name,
+            unit: self.unit.or(base.unit),
+            plot: self.plot.or(base.plot),
+            axis: self.axis.or(base.axis),
+            color: self.color.or(base.color),
+            style: self.style.or(base.style),
+            decimals: self.decimals.or(base.decimals),
+            lookup: self.lookup.or(base.lookup),
+            visible: self.visible.or(base.visible),
+            bits,
+        }
+    }
+
+    fn is_named_like(&self, o: &Self) -> bool {
+        let names = |c: &Self| c.name.iter().flat_map(Text::all).map(str::to_owned).collect::<Vec<_>>();
+        names(self).iter().any(|n| names(o).contains(n))
+    }
 }
 
 /// Case-insensitive match where `*` stands for any text and `?` for one character.
@@ -187,6 +388,10 @@ fn read(path: &Path) -> io::Result<String> {
     fs::read_to_string(path)
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 /// Lookup keys may be decimal or `0x` hex.
 pub fn code(key: &str) -> Option<i64> {
     let k = key.trim();
@@ -197,10 +402,21 @@ pub fn code(key: &str) -> Option<i64> {
 }
 
 impl Config {
+    #[cfg(test)]
     pub fn parse(src: &str) -> Result<Self, String> {
-        let c: Self = toml::from_str(src).map_err(|e| e.to_string().trim_end().to_owned())?;
-        for (i, ch) in c.channels.iter().enumerate() {
-            let at = format!("channel {} ({})", i + 1, ch.name.as_deref().unwrap_or("unnamed"));
+        let c = Self::read(src)?;
+        c.check()?;
+        Ok(c)
+    }
+
+    fn read(src: &str) -> Result<Self, String> {
+        toml::from_str(src).map_err(|e| e.to_string().trim_end().to_owned())
+    }
+
+    /// Finds mistakes that depend on more than one entry.
+    fn check(&self) -> Result<(), String> {
+        for (i, ch) in self.channels.iter().enumerate() {
+            let at = format!("channel {} ({})", i + 1, ch.name.as_ref().map_or("unnamed", Text::get));
             if ch.column.is_some() == ch.formula.is_some() {
                 return Err(format!("{at} needs either `column` or `formula`"));
             }
@@ -208,7 +424,7 @@ impl Config {
                 return Err(format!("{at}: plots are numbered from 1"));
             }
             if let Some(l) = &ch.lookup
-                && !c.lookups.contains_key(l)
+                && !self.lookups.contains_key(l)
             {
                 return Err(format!("{at} uses the missing table [lookup.{l}]"));
             }
@@ -216,23 +432,81 @@ impl Config {
                 return Err(format!("{at}: “{k}” is not a bit number from 0 to 63"));
             }
         }
-        for (name, table) in &c.lookups {
+        for (name, table) in &self.lookups {
             if let Some(k) = table.keys().find(|k| code(k).is_none()) {
                 return Err(format!("[lookup.{name}]: “{k}” is not an integer"));
             }
         }
-        Ok(c)
+        if let Some((name, _)) = self.csv.scale.iter().find(|(_, f)| **f == 0.0 || !f.is_finite()) {
+            return Err(format!("[csv.scale]: the factor for “{name}” has to be a number other than 0"));
+        }
+        Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let src = read(path).map_err(|e| format!("{name}: {e}"))?;
-        let mut c = Self::parse(&src).map_err(|e| format!("{name}: {e}"))?;
+        let mut c = Self::load_with_includes(path, &mut Vec::new())?;
+        c.check().map_err(|e| format!("{}: {e}", file_name(path)))?;
         if c.name.is_empty() {
             c.name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         }
         c.path = Some(path.to_owned());
         Ok(c)
+    }
+
+    /// `parents` are the configs that led to this one.
+    fn load_with_includes(path: &Path, parents: &mut Vec<PathBuf>) -> Result<Self, String> {
+        let name = file_name(path);
+        if parents.iter().any(|p| p == path) {
+            return Err(format!("{name} includes itself"));
+        }
+        let mut own = read(path).map_err(|e| e.to_string()).and_then(|src| Self::read(&src));
+        let own = own.as_mut().map_err(|e| format!("{name}: {e}"))?;
+        parents.push(path.to_owned());
+        let mut all = Self::default();
+        for include in std::mem::take(&mut own.include) {
+            let file = include.strip_suffix('?').unwrap_or(&include);
+            let places = [path.parent().unwrap_or(Path::new("")).join(file), config_dir().join(file)];
+            match places.iter().find(|p| p.is_file()) {
+                Some(p) => all = Self::load_with_includes(p, parents)?.over(all),
+                None if include.ends_with('?') => {}
+                None => return Err(format!("{name}: there is no {file} to include")),
+            }
+        }
+        parents.pop();
+        Ok(std::mem::take(own).over(all))
+    }
+
+    /// Builds upon `base`. A channel changes the one of `base` that has the same name, or else comes after them.
+    fn over(self, base: Self) -> Self {
+        let mut columns = base.rule.columns;
+        columns.extend(self.rule.columns.into_iter().filter(|c| !columns.contains(c)).collect::<Vec<_>>());
+        let mut channels = base.channels;
+        let mut changed = vec![false; channels.len()];
+        for c in self.channels {
+            match (0..changed.len()).find(|i| !changed[*i] && c.is_named_like(&channels[*i])) {
+                Some(i) => {
+                    channels[i] = c.over(std::mem::take(&mut channels[i]));
+                    changed[i] = true;
+                }
+                None => channels.push(c),
+            }
+        }
+        let mut lookups = base.lookups;
+        for (name, table) in self.lookups {
+            lookups.entry(name).or_default().extend(table);
+        }
+        Self {
+            name: self.name,
+            include: Vec::new(),
+            x: self.x.or(base.x),
+            rule: Match { file: self.rule.file.or(base.rule.file), columns },
+            csv: self.csv.over(base.csv),
+            time: self.time.over(base.time),
+            plots: if self.plots.is_empty() { base.plots } else { self.plots },
+            channels,
+            lookups,
+            path: None,
+        }
     }
 
     /// How specifically this config matches; `None` if it does not.
@@ -313,11 +587,16 @@ pub struct Settings {
     /// Keep the y axes fitted to the visible x range.
     pub fit_y: bool,
     pub layout: crate::layout::Layout,
+    /// Show the list of events.
+    pub events: bool,
     /// Width of the names in the layout with a column.
     pub names_width: Option<f32>,
     /// Width and height of the window when it was closed.
     pub window: Option<[f32; 2]>,
     pub recent: Vec<PathBuf>,
+    /// Language of names in configs, such as `de`, instead of the one of the system.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 impl Settings {
@@ -383,13 +662,14 @@ mod tests {
             [[channel]]
             column = "status"
             style = "bits"
-            bits = { 0 = "ready", 3 = "fault" }
+            bits = { 0 = "ready", 3 = { en = "fault", de = "Fehler" }, 4 = { name = "valve", on = "heat", off = "cool" } }
             [[channel]]
             column = "err"
+            name = { en = "Error", de = "Fehler" }
             lookup = "errors"
             [lookup.errors]
             0x10 = "Overheat"
-            7 = "Low"
+            7 = { text = { en = "Low", de = "Niedrig" }, detail = "Charge the battery" }
         "#;
         let c = Config::parse(src).unwrap();
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap(), c);
@@ -402,8 +682,83 @@ mod tests {
     }
 
     #[test]
+    fn texts_follow_the_language() {
+        let t: Text = Text::Each([("de", "Zuluft"), ("en", "Supply air")].map(|(k, v)| (k.into(), v.into())).into());
+        let picked = ["de", "de-AT", "de_DE.UTF-8", "fr-FR", ""].map(|l| t.pick(l));
+        assert_eq!(picked, ["Zuluft", "Zuluft", "Zuluft", "Supply air", "Supply air"]);
+        assert_eq!(Text::One("x".into()).pick("de"), "x");
+        let t = Text::Each([("nl".into(), "Lucht".into())].into());
+        assert_eq!(t.pick("de"), "Lucht");
+    }
+
+    #[test]
+    fn a_config_builds_upon_others() {
+        let dir = std::env::temp_dir().join(format!("graph-dracula-include-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, src: &str| fs::write(dir.join(name), src).unwrap();
+        write(
+            "base.toml",
+            r#"
+            x = "TIME"
+            match.columns = ["TIME"]
+            csv = { delimiter = ";", scale = { "*_FP10" = 0.1 } }
+            plot = [{ height = 2.0 }]
+            [[channel]]
+            column = ["a", "b"]
+            name = { en = "Supply", de = "Zuluft" }
+            unit = "°C"
+            [[channel]]
+            column = "status"
+            bits = { 0 = "Pump" }
+            name = "Status"
+            [lookup.errors]
+            1 = "One"
+            2 = "Two"
+            "#,
+        );
+        write(
+            "own.toml",
+            r#"
+            include = ["base.toml", "private.toml?"]
+            match.columns = ["TIME", "extra"]
+            [[channel]]
+            name = "Zuluft"
+            plot = 2
+            [[channel]]
+            name = "Status"
+            bits = { 1 = "Fan" }
+            [[channel]]
+            formula = "Supply * 2"
+            name = "Double"
+            [lookup.errors]
+            2 = "Zwei"
+            "#,
+        );
+        let c = Config::load(&dir.join("own.toml")).unwrap();
+        assert_eq!((c.name.as_str(), c.x.as_deref(), c.plots.len()), ("own", Some("TIME"), 1));
+        assert_eq!((c.rule.columns.len(), c.csv.delimiter, c.csv.scale.len()), (2, Some(';'), 1));
+        assert_eq!(c.channels.len(), 3);
+        let supply = &c.channels[0];
+        assert_eq!((supply.plot, supply.unit.as_deref()), (Some(2), Some("°C")));
+        assert!(matches!(&supply.column, Some(Names::Any(v)) if v.len() == 2));
+        assert_eq!(supply.name.as_ref().unwrap().get(), "Supply");
+        assert_eq!(c.channels[1].bits.len(), 2);
+        assert_eq!(c.lookups["errors"]["2"].text().get(), "Zwei");
+        assert_eq!(c.lookups["errors"].len(), 2);
+
+        write("private.toml", "include = [\"own.toml\"]");
+        assert!(Config::load(&dir.join("own.toml")).unwrap_err().contains("includes itself"));
+        write("lost.toml", "include = [\"nowhere.toml\"]");
+        assert!(Config::load(&dir.join("lost.toml")).unwrap_err().contains("no nowhere.toml"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn mistakes_are_reported() {
         for (src, want) in [
+            ("[[channel]]\ncolumn = \"x\"\nname = 3", "one for each language"),
+            ("[[channel]]\ncolumn = \"x\"\nbits = { 1 = { name = \"a\", an = \"b\", on = 3 } }", "a table with `name`"),
+            ("[csv.scale]\nx = 0.0", "other than 0"),
             ("[[channel]]\nname = \"x\"", "either `column` or `formula`"),
             ("[[channel]]\ncolumn = \"x\"\nlookup = \"e\"", "[lookup.e]"),
             ("[[channel]]\ncolumn = \"x\"\nbits = { 64 = \"y\" }", "bit number"),

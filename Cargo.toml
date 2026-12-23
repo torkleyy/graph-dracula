@@ -13,6 +13,8 @@ script = []
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "system_fonts", "clipboard", "wayland", "x11"] }
+# Only for the rules of the local time zone.
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
 # The image library needs it, too.
 flate2 = "1.1"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
@@ -23,6 +25,7 @@ web-time = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = "0.18"
+sys-locale = "0.3.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.107"

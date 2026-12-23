@@ -165,6 +165,7 @@ impl Grid {
             // Also for numbers that someone typed as text with a decimal comma: they would be misread otherwise.
             decimal: self.points.then_some('.'),
             header: if self.names.is_some() { Some(true) } else { overrides.header },
+            scale: overrides.scale.clone(),
         };
         let (text, remarks) = self.write();
         let mut table = csv::load(&text, &format)?;

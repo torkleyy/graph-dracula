@@ -2,6 +2,7 @@
 
 use super::{
     grid::Grid,
+    is_wanted,
     unpack::Zip,
     xml::{Tag, Token, Xml},
 };
@@ -118,7 +119,7 @@ fn sheet(x: &mut Xml) -> Grid {
     grid
 }
 
-pub fn sheets(zip: &Zip, wanted: Option<&str>) -> Result<Vec<(String, Grid)>, String> {
+pub fn sheets(zip: &Zip, wanted: &[String]) -> Result<Vec<(String, Grid)>, String> {
     if zip.read("META-INF/manifest.xml").is_ok_and(|m| m.windows(15).any(|w| w == b"encryption-data")) {
         return Err("The file is protected with a password.".into());
     }
@@ -130,7 +131,7 @@ pub fn sheets(zip: &Zip, wanted: Option<&str>) -> Result<Vec<(String, Grid)>, St
             && !t.empty
         {
             let (name, grid) = (t.text(b"name").unwrap_or_default(), sheet(&mut x));
-            if wanted.is_none_or(|w| w == name) {
+            if is_wanted(wanted, &name) {
                 out.push((name, grid));
             }
         }

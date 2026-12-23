@@ -13,6 +13,8 @@ A small, fast viewer for time series in CSV, Excel, Parquet and other files. Run
   frame on an Apple silicon laptop.
 - **Lines, steps, bits, states and events.** Status registers become one lane per bit, codes become
   labelled blocks, and sparse comments become markers.
+- **Joined files**: logs that are split into several files, or a whole folder, as one timeline.
+- **A list of events**: when each error, state or bit began and how long it lasted. A click goes there.
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
 - **Two layouts**: Tracks with names and values beside each plot, and Instrument with large readouts.
@@ -44,7 +46,9 @@ stay on your computer. It cannot follow changes to a file or save configs, and i
 cargo run --release -- samples/e-bike/ride_2025-06-14.csv samples/greenhouse.csv
 ```
 
-You can also drop files onto the window. Several files open as tabs.
+You can also drop files onto the window. Several files open as tabs, and a folder as one timeline. `--join`,
+**Join files …** on the start page or a right-click on a tab put several files on one timeline, too. Their columns
+go by name. Rows with the same time become one, so it also works for devices that write a file each.
 
 | Input | Action |
 | --- | --- |
@@ -55,9 +59,12 @@ You can also drop files onto the window. Several files open as tabs.
 | Double-click | Reset the plot or axis |
 | Any of these on an axis | Only that axis |
 | ⌘/Ctrl + O, W, R | Open, close, reload |
+| ⌘/Ctrl + Shift + O | Join files into one timeline |
 | ⌘/Ctrl + S, C | Save the view as a config, copy it as an image |
 | ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
+| ⌘/Ctrl + E | List the events |
 | Ctrl + Tab | Next file, with Shift the previous one |
+| Right-click an axis | Type exact limits; time zone and clock of the x axis |
 | Click a name | Edit the channel: colour, formula, unit, style, axis |
 | Click a swatch | Show or hide the channel |
 | Click the name of the x axis | Use another column |
@@ -84,7 +91,7 @@ The content decides what a file is, not its name.
 | Packed | any of these as `.gz` or `.zst`, or in a `.zip` |
 
 Each sheet of a workbook and each file in an archive opens as its own tab, except for those without numbers and for
-hidden sheets. In a sheet, the table may start below a title and notes. Nested fields become columns such as
+hidden sheets. `--join` and the menu of a tab put them on one timeline as well. In a sheet, the table may start below a title and notes. Nested fields become columns such as
 `motor.temp`. Lists and binary data in Parquet and Arrow files are left out, which a message says.
 
 Not supported are Brotli and LZO in Parquet files, binary Excel workbooks (`.xlsb`) and files with a password.
@@ -109,6 +116,10 @@ columns = ["voltage", "current"]
 delimiter = ";"
 decimal = ","
 header = true                       # also for spreadsheets
+
+[time]                              # optional
+zone = "local"                      # or "utc", "+02:00"; otherwise as in the file
+shift = "-1h"                       # corrects a clock that was wrong
 
 [[plot]]                            # one per plot, from top to bottom
 height = 1.5                        # relative to the others
@@ -143,6 +154,20 @@ bits = { 0 = "Running", 3 = "Hot" } # one lane per bit
 21 = "Overcurrent"
 ```
 
+A config can also
+
+- **build upon others**, next to it or in the config folder: `include = ["base.toml", "private.toml?"]`. One that
+  ends in `?` may be missing. A channel with the name of an included one only changes what it mentions.
+- **scale columns by their names**, such as fixed-point numbers: `[csv.scale]` with `"*_FP10" = 0.1`.
+- **say more about a bit**: `3 = { name = "Valve", on = "heat", off = "cool", color = "red" }`. Bits that are never
+  set get no lane, unless they have `always = true`.
+- **say more about a code**: `21 = { text = "Overcurrent", detail = "Check the wiring" }`. The list of events shows it.
+- **have texts in several languages**: `name = { en = "Supply air", de = "Zuluft" }`, and in the same way for labels,
+  bits and lookups. The system decides, or `language = "de"` in `settings.toml`.
+
+Times that jump back are either sorted, if the rows are out of order, or go on where the clock was set back. The
+data decides, or `backwards = "sort"` or `"continue"` under `[time]`.
+
 ### Formulas
 
 Channels are used by name; quote names that contain other characters: `"Outlet temp" - inlet`. `t` is the
@@ -159,7 +184,7 @@ Empty cells stay empty. `min` and `max` ignore them as long as one of their chan
 
 ```sh
 cargo test
-cargo build --release                               # one file, about 5 MB
+cargo build --release                               # one file, about 5.6 MB
 cargo run --example generate                        # rewrites the synthetic files in samples/
 cargo run --example generate -- 3000000 big.csv     # a large file for speed tests
 uv run tests/files/generate.py                      # rewrites the test files in other formats

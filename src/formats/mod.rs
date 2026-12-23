@@ -17,15 +17,14 @@ use grid::Grid;
 use std::borrow::Cow;
 use unpack::Zip;
 
-/// The endings that are offered when choosing files.
-#[cfg(not(target_arch = "wasm32"))]
+/// The endings that are offered when choosing files. Those that more likely are tables come first.
 pub const ENDINGS: [&str; 20] = [
-    "csv", "tsv", "txt", "dat", "log", "xlsx", "xlsm", "xls", "ods", "parquet", "pq", "arrow", "feather", "ipc",
-    "json", "jsonl", "ndjson", "gz", "zst", "zip",
+    "csv", "tsv", "parquet", "pq", "arrow", "feather", "ipc", "xlsx", "xlsm", "xls", "ods", "jsonl", "ndjson", "dat",
+    "log", "json", "txt", "zip", "gz", "zst",
 ];
 
 /// More tables than this do not open at once.
-const MOST: usize = 30;
+pub const MOST: usize = 30;
 
 enum Content<'a> {
     Text(Cow<'a, [u8]>),
@@ -46,29 +45,36 @@ pub struct Part<'a> {
 }
 
 impl Part<'_> {
-    /// Whether settings for the format make a difference.
-    pub fn has_format(&self) -> bool {
-        matches!(self.content, Content::Text(_) | Content::Cells(..))
-    }
-
     pub fn load(&self, overrides: &Overrides) -> Result<Table, String> {
         let mut table = match &self.content {
             Content::Text(b) => csv::load(b, overrides),
             Content::Cells(g, source) => g.table(source, overrides),
-            Content::Parquet(b) => parquet::load(b),
-            Content::Arrow(b) => arrow::load(b),
+            Content::Parquet(b) => parquet::load(b).map(|t| scaled(t, overrides)),
+            Content::Arrow(b) => arrow::load(b).map(|t| scaled(t, overrides)),
         }?;
         table.notes.extend(self.notes.iter().cloned());
         Ok(table)
     }
 }
 
-/// The tables in a file. If `wanted` is the name of one, the others may be left out.
-pub fn parts<'a>(file: &str, bytes: Cow<'a, [u8]>, wanted: Option<&str>) -> Result<Vec<Part<'a>>, String> {
-    open(file, bytes, wanted, 0)
+fn scaled(mut table: Table, overrides: &Overrides) -> Table {
+    overrides.scale(&mut table.columns);
+    table
 }
 
-fn open<'a>(file: &str, bytes: Cow<'a, [u8]>, wanted: Option<&str>, depth: usize) -> Result<Vec<Part<'a>>, String> {
+/// Whether a table is among those to read; without names, all are.
+fn is_wanted(wanted: &[String], name: &str) -> bool {
+    wanted.is_empty() || wanted.iter().any(|w| w == name)
+}
+
+/// Finds the tables in a file, or only the `wanted` ones. An archive is read until there are more than `most`.
+fn open<'a>(
+    file: &str,
+    bytes: Cow<'a, [u8]>,
+    wanted: &[String],
+    most: usize,
+    depth: usize,
+) -> Result<Vec<Part<'a>>, String> {
     let one = |content| Ok(vec![Part { name: None, file: file.to_owned(), content, notes: Vec::new() }]);
     let sheets = |sheets: Vec<(String, Grid)>, source| {
         let part = |(name, grid)| {
@@ -87,7 +93,7 @@ fn open<'a>(file: &str, bytes: Cow<'a, [u8]>, wanted: Option<&str>, depth: usize
             let start = file.len().checked_sub(e.len())?;
             file.get(start..)?.eq_ignore_ascii_case(e).then(|| &file[..start])
         });
-        let mut parts = open(inner.unwrap_or(file), Cow::Owned(content), wanted, depth + 1)?;
+        let mut parts = open(inner.unwrap_or(file), Cow::Owned(content), wanted, most, depth + 1)?;
         parts.iter_mut().for_each(|p| p.notes.extend(notes.iter().cloned()));
         return Ok(parts);
     }
@@ -108,7 +114,7 @@ fn open<'a>(file: &str, bytes: Cow<'a, [u8]>, wanted: Option<&str>, depth: usize
         if zip.has("Index/Document.iwa") || zip.has("Index.zip") {
             return Err("This is an Apple Numbers document. Export it as Excel or CSV to open it here.".into());
         }
-        return archive(&zip, wanted, depth);
+        return archive(&zip, wanted, most, depth);
     }
     if bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
         return sheets(xls::sheets(&bytes, wanted)?, "Excel workbook");
@@ -135,31 +141,32 @@ fn open<'a>(file: &str, bytes: Cow<'a, [u8]>, wanted: Option<&str>, depth: usize
 }
 
 /// The files in an archive that have a table.
-fn archive<'a>(zip: &Zip, wanted: Option<&str>, depth: usize) -> Result<Vec<Part<'a>>, String> {
+fn archive<'a>(zip: &Zip, wanted: &[String], most: usize, depth: usize) -> Result<Vec<Part<'a>>, String> {
     if depth >= 4 {
         return Err("There are too many archives in each other.".into());
     }
     let hidden = |n: &str| n.ends_with('/') || n.split('/').any(|p| p.starts_with('.') || p == "__MACOSX");
-    let inside = |n: &str| wanted.is_none_or(|w| w == n || w.strip_prefix(n).is_some_and(|rest| rest.starts_with('/')));
+    let within =
+        |n: &str| wanted.iter().filter_map(|w| Some(w.strip_prefix(n)?.strip_prefix('/')?.to_owned())).collect();
+    let inside = |n: &str| is_wanted(wanted, n) || !Vec::is_empty(&within(n));
     let names: Vec<&str> = zip.names().filter(|n| !hidden(n) && inside(n)).collect();
     let (mut out, mut error) = (Vec::new(), None);
     for name in names {
         let file = name.rsplit('/').next().unwrap_or(name);
-        let wanted = wanted.and_then(|w| w.strip_prefix(name)?.strip_prefix('/'));
-        match zip.read(name).and_then(|b| open(file, Cow::Owned(b), wanted, depth + 1)) {
+        match zip.read(name).and_then(|b| open(file, Cow::Owned(b), &within(name), most, depth + 1)) {
             Ok(parts) => out.extend(parts.into_iter().map(|p| {
                 let name = p.name.as_ref().map_or(name.to_owned(), |sheet| format!("{name}/{sheet}"));
                 Part { name: Some(name), ..p }
             })),
             Err(e) => error = error.or(Some(e)),
         }
-        if out.len() > MOST {
+        if out.len() > most {
             break;
         }
     }
     match error {
         Some(e) if out.is_empty() => Err(e),
-        _ if out.is_empty() && wanted.is_none() => Err("The archive is empty.".into()),
+        _ if out.is_empty() && wanted.is_empty() => Err("The archive is empty.".into()),
         _ => Ok(out),
     }
 }
@@ -171,25 +178,30 @@ pub struct Tables<'a> {
     pub several: bool,
 }
 
-pub fn tables<'a>(file: &str, bytes: &'a [u8], wanted: Option<&str>) -> Result<Tables<'a>, String> {
+/// Loads all tables of a file up to `most`, or only the `wanted` ones.
+pub fn tables<'a>(file: &str, bytes: &'a [u8], wanted: &[String], most: usize) -> Result<Tables<'a>, String> {
     let (mut list, mut poor, mut error) = (Vec::new(), Vec::new(), None);
-    let mut found = parts(file, Cow::Borrowed(bytes), wanted)?;
-    if found.is_empty() && wanted.is_some() {
+    let mut found = open(file, Cow::Borrowed(bytes), wanted, most, 0)?;
+    let mut notes = Vec::new();
+    if found.is_empty() && !wanted.is_empty() {
         // A single sheet may have another name now.
-        found = parts(file, Cow::Borrowed(bytes), None)?;
+        found = open(file, Cow::Borrowed(bytes), &[], most, 0)?;
         if found.len() != 1 {
-            return Err(format!("The file no longer has “{}”.", wanted.unwrap_or_default()));
+            return Err(format!("The file no longer has “{}”.", wanted.join("”, “")));
         }
+    } else {
+        let gone = wanted.iter().filter(|w| !found.iter().any(|p| p.name.as_ref() == Some(w)));
+        notes.extend(gone.map(|w| format!("The file no longer has “{w}”")));
     }
-    let alone = found.len() == 1;
+    let chosen = found.len() == 1 || !wanted.is_empty();
     let mut left = 0;
     for part in found {
-        if list.len() >= MOST {
+        if list.len() >= most {
             left += 1;
             continue;
         }
         match part.load(&Overrides::default()) {
-            Ok(t) if alone || t.is_useful() => list.push((part, t)),
+            Ok(t) if chosen || t.is_useful() => list.push((part, t)),
             Ok(t) => poor.push((part, t)),
             Err(e) => error = error.or(Some(e)),
         }
@@ -198,8 +210,12 @@ pub fn tables<'a>(file: &str, bytes: &'a [u8], wanted: Option<&str>) -> Result<T
         poor.sort_by_key(|(_, t)| std::cmp::Reverse(t.rows));
         list.extend(poor.into_iter().next());
     }
-    if let Some((_, t)) = list.first_mut().filter(|_| left > 0) {
-        t.notes.push(format!("The file has more tables than the first {MOST}, which are open"));
+    if left > 0 {
+        notes.push(format!("The file has more tables than the first {most}, which are open"));
+    }
+    if let Some((part, t)) = list.first_mut() {
+        t.notes.extend(notes.iter().cloned());
+        part.notes.extend(notes);
     }
     let several = list.len() > 1;
     if list.is_empty() { Err(error.unwrap_or("The file has no table.".into())) } else { Ok(Tables { list, several }) }
@@ -255,7 +271,7 @@ mod tests {
     }
 
     fn open(file: &str, bytes: &[u8]) -> Vec<(Option<String>, Table)> {
-        let found = tables(file, bytes, None).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let found = tables(file, bytes, &[], MOST).unwrap_or_else(|e| panic!("{file}: {e}"));
         found.list.into_iter().map(|(p, t)| (p.name, t)).collect()
     }
 
@@ -327,16 +343,33 @@ mod tests {
     }
 
     #[test]
+    fn all_formats_are_scaled() {
+        let how = Overrides { scale: [("speed*".to_owned(), 0.1)].into(), ..Default::default() };
+        for file in ["ride.csv.gz", "snappy.parquet", "several.xlsx", "stream.arrow"] {
+            let bytes = read(file);
+            let (part, before) = tables(file, &bytes, &[], MOST).unwrap().list.remove(0);
+            let after = part.load(&how).unwrap();
+            let values = |t: &Table| {
+                let c = t.columns.iter().find(|c| c.name.starts_with("speed")).unwrap_or_else(|| panic!("{file}"));
+                let Data::Number(v) = &c.data else { panic!("{file}") };
+                v.clone()
+            };
+            let (a, b) = (values(&before), values(&after));
+            assert!(a.iter().zip(b.iter()).all(|(a, b)| a.is_nan() && b.is_nan() || a / 10.0 == *b), "{file}");
+        }
+    }
+
+    #[test]
     fn files_with_several_tables() {
         let zip = open("rides.zip", &read("rides.zip"));
         assert_eq!(zip.iter().map(|z| z.0.as_deref().unwrap()).collect::<Vec<_>>(), ["a/ride.csv", "b/ride.parquet"]);
         zip.iter().for_each(|(name, t)| check(name.as_deref().unwrap(), t));
         let bytes = read("rides.zip");
-        let one = tables("rides.zip", &bytes, Some("b/ride.parquet")).unwrap().list;
+        let one = tables("rides.zip", &bytes, &["b/ride.parquet".to_owned()], MOST).unwrap().list;
         assert_eq!((one.len(), one[0].0.file.as_str()), (1, "ride.parquet"));
         check("Ride", &open("several.xlsx", &read("several.xlsx"))[0].1);
         // Configs go by the name that a file had before it was packed.
-        assert_eq!(tables("ride.csv.gz", &read("ride.csv.gz"), None).unwrap().list[0].0.file, "ride.csv");
+        assert_eq!(tables("ride.csv.gz", &read("ride.csv.gz"), &[], MOST).unwrap().list[0].0.file, "ride.csv");
     }
 
     #[test]
@@ -355,11 +388,11 @@ mod tests {
 
     #[test]
     fn other_files_are_named() {
-        let fails = |b: &[u8]| tables("x", b, None).err().unwrap();
+        let fails = |b: &[u8]| tables("x", b, &[], MOST).err().unwrap();
         assert!(fails(b"\x89HDF\r\n\x1a\n\0\0").contains("HDF5"));
         assert!(fails(b"PK\x05\x06").contains("damaged"));
         assert!(fails(b"PAR1").contains("damaged"));
-        assert!(tables("x.json", b"{\"a\":", None).err().unwrap().contains("JSON"));
+        assert!(tables("x.json", b"{\"a\":", &[], MOST).err().unwrap().contains("JSON"));
     }
 
     /// Damaged files may give errors or odd values, but nothing worse.
@@ -394,7 +427,7 @@ mod tests {
                 if random(4) == 0 {
                     bad.truncate(random(good.len()));
                 }
-                let _ = tables(file, &bad, None);
+                let _ = tables(file, &bad, &[], MOST);
             }
         }
     }
