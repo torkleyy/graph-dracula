@@ -186,6 +186,7 @@ pub struct Axis {
     pub label: Option<Text>,
     /// Limits from the config, used when the view is reset.
     pub fixed: (Option<f64>, Option<f64>),
+    pub ignore_outliers: bool,
     pub view: Range,
     /// The user panned or zoomed this axis.
     pub manual: bool,
@@ -194,12 +195,22 @@ pub struct Axis {
 #[derive(Clone)]
 pub struct Plot {
     pub height: f32,
+    pub hidden: bool,
     pub axes: [Axis; 2],
 }
 
 impl Default for Plot {
     fn default() -> Self {
-        Self { height: 1.0, axes: Default::default() }
+        Self { height: 1.0, hidden: false, axes: Default::default() }
+    }
+}
+
+impl Plot {
+    /// Whether they are set up alike, wherever the user has zoomed to.
+    fn same(&self, o: &Self) -> bool {
+        let axis = |a: &Axis| (a.label.clone(), a.fixed, a.ignore_outliers);
+        (self.height, self.hidden) == (o.height, o.hidden)
+            && self.axes.each_ref().map(axis) == o.axes.each_ref().map(axis)
     }
 }
 
@@ -229,7 +240,7 @@ pub struct Doc {
     pub messages: Vec<String>,
     pub load_time: Duration,
     /// The channels as laid out at first, to tell whether the user changed them.
-    untouched: Vec<Channel>,
+    untouched: (Vec<Channel>, Vec<Plot>),
     pub view: Range,
     /// Bumped whenever cached drawings may be stale.
     pub revision: u64,
@@ -880,7 +891,7 @@ impl Doc {
             time: TimeConfig::default(),
             messages: Vec::new(),
             load_time: Duration::ZERO,
-            untouched: Vec::new(),
+            untouched: Default::default(),
             view: (0.0, 1.0),
             revision: 0,
         };
@@ -925,8 +936,10 @@ impl Doc {
 
     /// What to restore when the file is read again. Columns go by their names, since they may move.
     pub fn arrangement(&self) -> Arrangement {
-        let same = self.channels.len() == self.untouched.len()
-            && self.channels.iter().zip(&self.untouched).all(|(a, b)| a.same(b));
+        let (channels, plots) = &self.untouched;
+        let same = (self.channels.len(), self.plots.len()) == (channels.len(), plots.len())
+            && self.channels.iter().zip(channels).all(|(a, b)| a.same(b))
+            && self.plots.iter().zip(plots).all(|(a, b)| a.same(b));
         let column = |c: &Channel| match c.source {
             Source::Column(i) => Some(self.columns[i].clone()),
             Source::Formula(_) => None,
@@ -1103,7 +1116,7 @@ impl Doc {
 
     fn layout(&mut self) {
         self.arrange_plots();
-        self.untouched = self.channels.iter().map(Channel::without_values).collect();
+        self.untouched = (self.channels.iter().map(Channel::without_values).collect(), self.plots.clone());
     }
 
     fn arrange_plots(&mut self) {
@@ -1117,13 +1130,16 @@ impl Doc {
         }
         for (plot, c) in self.plots.iter_mut().zip(&self.config.plots) {
             plot.height = c.height.unwrap_or(1.0).clamp(0.1, 10.0);
+            plot.hidden = c.visible == Some(false);
             for (axis, c) in plot.axes.iter_mut().zip([&c.left, &c.right]) {
                 if let Some(c) = c {
                     axis.label = c.label.clone();
                     axis.fixed = (c.min, c.max);
+                    axis.ignore_outliers = c.ignore_outliers;
                 }
             }
         }
+        self.show_some_plot();
     }
 
     fn config_layout(&mut self, shorts: &[String]) {
@@ -1410,6 +1426,38 @@ impl Doc {
         self.refresh();
     }
 
+    /// Adds a copy of a channel in a plot of its own. Returns its index.
+    pub fn duplicate(&mut self, i: usize) -> usize {
+        self.channels.push(self.channels[i].clone());
+        let copy = self.channels.len() - 1;
+        self.move_to(copy, self.plots.len());
+        copy
+    }
+
+    /// Whether the plot of a channel is hidden.
+    pub fn is_hidden(&self, c: &Channel) -> bool {
+        c.plot.and_then(|p| self.plots.get(p)).is_some_and(|p| p.hidden)
+    }
+
+    /// Shows or hides a channel. One in a hidden plot brings the plot back.
+    pub fn toggle(&mut self, i: usize) {
+        self.place(i);
+        if self.is_hidden(&self.channels[i]) {
+            self.plots[self.channels[i].plot.unwrap()].hidden = false;
+            self.channels[i].visible = true;
+        } else {
+            self.channels[i].visible ^= true;
+        }
+        self.refresh();
+    }
+
+    /// An empty window would look broken.
+    fn show_some_plot(&mut self) {
+        if self.plots.iter().all(|p| p.hidden) {
+            self.plots.iter_mut().for_each(|p| p.hidden = false);
+        }
+    }
+
     /// Removes plots without channels, except for the last one standing.
     pub fn prune(&mut self) {
         for p in (0..self.plots.len()).rev() {
@@ -1420,6 +1468,7 @@ impl Doc {
                 }
             }
         }
+        self.show_some_plot();
         self.revision += 1;
     }
 
@@ -1612,9 +1661,17 @@ impl Doc {
     /// The y range that shows all visible channels of an axis, within the rows given.
     pub fn fitted(&self, plot: usize, side: Side, rows: Option<(usize, usize)>) -> Range {
         let mut r = (f64::INFINITY, f64::NEG_INFINITY);
+        let usual = self.plots[plot].axes[side as usize].ignore_outliers;
         for c in self.channels.iter().filter(|c| c.on(plot) && c.side == side && c.style.on_axis()) {
             if let Some(cache) = c.shown() {
-                let (lo, hi) = rows.map_or(cache.series.range, |(a, b)| cache.series.min_max(a, b));
+                let (lo, hi) = match rows {
+                    _ if usual => {
+                        let (a, b) = rows.unwrap_or((0, cache.series.values.len()));
+                        cache.series.usual(a, b)
+                    }
+                    Some((a, b)) => cache.series.min_max(a, b),
+                    None => cache.series.range,
+                };
                 r = (r.0.min(lo), r.1.max(hi));
             }
         }
@@ -1743,11 +1800,17 @@ impl Doc {
             _ => None,
         });
         let axis = |a: &Axis| {
-            let c = AxisConfig { label: a.label.clone(), min: a.fixed.0, max: a.fixed.1 };
+            let c = AxisConfig {
+                label: a.label.clone(),
+                min: a.fixed.0,
+                max: a.fixed.1,
+                ignore_outliers: a.ignore_outliers,
+            };
             (c != AxisConfig::default()).then_some(c)
         };
         let plots = self.plots.iter().map(|p| PlotConfig {
-            height: (p.height != 1.0).then_some(p.height),
+            height: Some((p.height * 100.0).round() / 100.0).filter(|h| *h != 1.0),
+            visible: p.hidden.then_some(false),
             left: axis(&p.axes[0]),
             right: axis(&p.axes[1]),
         });
@@ -2421,6 +2484,38 @@ mod tests {
         d.view = (19.0, 29.0);
         f.write("time,a,b", 1..41, timed);
         assert_eq!(f.again(&d).view, (29.0, 39.0), "follows the end");
+    }
+
+    #[test]
+    fn plots_keep_how_they_were_set_up() {
+        let f = Live::new("plots");
+        let row = |i: i32| format!("2025-01-01 00:00:{i:02},{},{}", i % 7, i % 5 * 100);
+        f.write("time,a (V),b (W)", 0..50, row);
+        let mut d = f.open();
+        d.move_to(1, 9);
+        let copy = d.duplicate(0);
+        assert_eq!((d.plots.len(), d.channels[copy].plot, d.channels[copy].name.as_str()), (3, Some(2), "a"));
+        d.plots[0].height = 2.0;
+        d.plots[1].hidden = true;
+        d.plots[2].axes[0].fixed = (Some(-1.0), None);
+        d.plots[2].axes[0].ignore_outliers = true;
+        let set = |d: &Doc| {
+            let axis = |p: &Plot| (p.height, p.hidden, p.axes[0].fixed.0, p.axes[0].ignore_outliers);
+            d.plots.iter().map(axis).collect::<Vec<_>>()
+        };
+        f.write("time,a (V),b (W)", 0..60, row);
+        let again = f.again(&d);
+        assert_eq!(set(&again), set(&d));
+        let saved =
+            Doc::for_tests(csv::load(&std::fs::read(&f.0).unwrap(), &Default::default()).unwrap(), d.to_config("x"));
+        assert_eq!(set(&saved), set(&d));
+        // Switching a channel on brings its plot back, and one plot always stays.
+        let b = d.channels.iter().position(|c| c.plot == Some(1)).unwrap();
+        d.toggle(b);
+        assert!(!d.plots[1].hidden && d.channels[b].visible);
+        d.plots.iter_mut().for_each(|p| p.hidden = true);
+        d.prune();
+        assert!(d.plots.iter().all(|p| !p.hidden));
     }
 
     #[test]

@@ -70,6 +70,27 @@ impl Series {
         out
     }
 
+    /// Like `min_max`, but without values that are far away from nearly all others.
+    pub fn usual(&self, lo: usize, hi: usize) -> MinMax {
+        const SAMPLES: usize = 4096;
+        let all = self.min_max(lo, hi);
+        let part = &self.values[lo.min(self.values.len())..hi.min(self.values.len())];
+        let mut some: Vec<f64> = part.iter().step_by(part.len() / SAMPLES + 1).copied().collect();
+        some.retain(|v| v.is_finite());
+        some.sort_unstable_by(f64::total_cmp);
+        let at = |q: f64| some.get(((some.len() as f64 - 1.0) * q).round() as usize).copied();
+        let (Some(low), Some(high)) = (at(0.05), at(0.95)) else { return all };
+        let wide = (high - low) * 2.0;
+        if wide == 0.0 || (all.0 >= low - wide && all.1 <= high + wide) {
+            return all;
+        }
+        let usual = |v: f64| if (low - wide..=high + wide).contains(&v) { v } else { f64::NAN };
+        // The blocks have the extremes that the samples missed, as long as no outlier covers them.
+        let blocks = lo.div_ceil(BLOCK)..(hi.min(self.values.len()) / BLOCK).max(lo.div_ceil(BLOCK));
+        let blocks = self.levels[0][blocks].iter().flat_map(|b| [b.0, b.1]);
+        some.iter().copied().chain(blocks).map(usual).fold(EMPTY, |(lo, hi), v| (lo.min(v), hi.max(v)))
+    }
+
     /// The value in force at row `i`: the last non-empty one for sparse channels.
     pub fn at(&self, i: usize) -> f64 {
         self.held(i).map_or(f64::NAN, |i| self.values[i])
@@ -149,6 +170,20 @@ mod tests {
             let want = fold(&values[lo.min(20_011)..hi.min(20_011)]);
             assert_eq!(s.min_max(lo, hi), want, "{lo}..{hi}");
         }
+    }
+
+    #[test]
+    fn outliers_are_told_from_the_usual_values() {
+        let wave = |i: usize| (i as f64 * 0.01).sin() * 10.0;
+        let of = |f: &dyn Fn(usize) -> f64| Series::new(Arc::new((0..50_000).map(f).collect())).usual(0, 50_000);
+        let close = |a: MinMax, b: MinMax| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+        assert!(close(of(&wave), (-10.0, 10.0)));
+        assert!(close(of(&|i| if i % 5000 == 77 { -3276.8 } else { wave(i) }), (-10.0, 10.0)));
+        // A step that lasts is no outlier, and neither is a moderate peak.
+        assert!(close(of(&|i| if i > 45_000 { 300.0 } else { wave(i) }), (-10.0, 300.0)));
+        assert!(close(of(&|i| if i == 77 { 25.0 } else { wave(i) }), (-10.0, 25.0)));
+        assert_eq!(of(&|i| if i == 77 { 5.0 } else { 0.0 }), (0.0, 5.0));
+        assert_eq!(of(&|_| f64::NAN), EMPTY);
     }
 
     #[test]

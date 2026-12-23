@@ -172,12 +172,47 @@ pub fn y_card(doc: &mut Doc, st: &mut PlotState, theme: &Theme, r: &Response, pl
                 doc.plots[plot].axes[k].label = (!text.is_empty()).then(|| text.into());
             }
         });
+        let mut ignore = doc.plots[plot].axes[k].ignore_outliers;
+        let hint = "Values that are far away from nearly all others do not count for the scale";
+        if ui.checkbox(&mut ignore, "Ignore outliers").on_hover_text(hint).changed() {
+            st.jump_from(doc);
+            let axis = &mut doc.plots[plot].axes[k];
+            (axis.ignore_outliers, axis.manual) = (ignore, false);
+        }
         if fixed != before && in_order(fixed) {
             st.jump_from(doc);
             let axis = &mut doc.plots[plot].axes[k];
             (axis.fixed, axis.manual) = (fixed, false);
         }
     });
+}
+
+/// Of a plot. Without anything to choose, there is no menu.
+pub fn plot_menu(doc: &mut Doc, r: &Response, plot: usize) {
+    let hidden = doc.plots.iter().filter(|p| p.hidden).count();
+    let shown = doc.plots.len() - hidden;
+    if shown < 2 && hidden == 0 {
+        return;
+    }
+    Popup::context_menu(r).show(|ui| {
+        if shown > 1 && ui.button("Hide this plot").clicked() {
+            doc.plots[plot].hidden = true;
+            doc.revision += 1;
+        }
+        if hidden > 0 {
+            show_plots(doc, ui);
+        }
+    });
+}
+
+/// A button to bring the hidden plots back.
+pub fn show_plots(doc: &mut Doc, ui: &mut Ui) {
+    let hidden = doc.plots.iter().filter(|p| p.hidden).count();
+    let text = if hidden == 1 { "Show the hidden plot".to_owned() } else { format!("Show {hidden} hidden plots") };
+    if ui.button(text).clicked() {
+        doc.plots.iter_mut().for_each(|p| p.hidden = false);
+        doc.revision += 1;
+    }
 }
 
 fn in_order(limits: (Option<f64>, Option<f64>)) -> bool {

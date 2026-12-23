@@ -80,9 +80,7 @@ fn swatch(ui: &Ui, theme: &Theme, c: &Channel, at: Pos2, size: f32, fresh: bool)
 }
 
 fn toggle(doc: &mut Doc, i: usize) {
-    doc.place(i);
-    doc.channels[i].visible ^= true;
-    doc.refresh();
+    doc.toggle(i);
 }
 
 /// Lets a name react to the pointer. Returns whether it is hovered.
@@ -242,7 +240,7 @@ fn track_row(
 pub fn foot(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, r: Rect, rest: Option<usize>) {
     x_row(doc, st, ui, theme, r.with_max_y(r.top() + 20.0), rest);
     ui.scope_builder(UiBuilder::new().max_rect(r.with_min_y(r.top() + 18.0)), |ui| {
-        let hidden = doc.channels.iter().filter(|c| !c.visible).count();
+        let hidden = doc.channels.iter().filter(|c| !c.visible || doc.is_hidden(c)).count();
         let text = if hidden > 0 { format!("+ {hidden} more") } else { "+ Add".to_owned() };
         menu(doc, st, ui, theme, &text, false);
     });
@@ -427,7 +425,8 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
         let needle = st.names.filter.to_lowercase();
         let hit = |c: &Channel| {
             let column = if let Source::Column(n) = c.source { doc.columns[n].as_str() } else { "" };
-            (all || !c.visible) && (c.name.to_lowercase().contains(&needle) || column.to_lowercase().contains(&needle))
+            (all || !c.visible || doc.is_hidden(c))
+                && (c.name.to_lowercase().contains(&needle) || column.to_lowercase().contains(&needle))
         };
         let mut found: Vec<usize> = (0..doc.channels.len()).filter(|i| hit(&doc.channels[*i])).collect();
         found.sort_by_key(|i| doc.channels[*i].plot.unwrap_or(usize::MAX));
@@ -447,9 +446,10 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
                 let r = r.on_hover_cursor(CursorIcon::PointingHand);
                 let pen = Rect::from_min_max(pos2(row.right() - 40.0, row.top()), row.max);
                 let c = &doc.channels[i];
+                let seen = c.visible && !doc.is_hidden(c);
                 if r.contains_pointer() {
                     ui.painter().rect_filled(row, 5.0, theme.surface0);
-                    if c.visible {
+                    if seen {
                         let e = ui.interact(pen, r.id.with("edit"), Sense::click());
                         let e = e.on_hover_cursor(CursorIcon::PointingHand);
                         let color = if e.hovered() { theme.accent() } else { theme.subtext };
@@ -467,7 +467,7 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
                     }
                 }
                 swatch(ui, theme, c, pos2(row.left() + 13.0, row.center().y), 9.0, false);
-                let color = if c.visible { theme.text } else { theme.subtext };
+                let color = if seen { theme.text } else { theme.subtext };
                 let g = cut(ui, c.name.clone(), FontId::proportional(13.0), color, row.width() - 72.0);
                 ui.painter().galley(pos2(row.left() + 26.0, row.center().y - g.size().y / 2.0), g, color);
                 if r.clicked() {
@@ -641,6 +641,7 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
     let mut move_to = None;
     let mut delete = false;
     let mut remove = false;
+    let mut duplicate = false;
     let mut name = doc.channels[i].name.clone();
     let mut renamed = false;
     let lookups: Vec<String> = doc.lookup_names().cloned().collect();
@@ -788,6 +789,7 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
         } else {
             remove = ui.button("Remove from plot").clicked();
         }
+        duplicate = ui.button("Duplicate").on_hover_text("Shows it in another plot, too").clicked();
     });
 
     if remove {
@@ -795,6 +797,10 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
         st.edited = None;
         doc.prune();
         doc.refresh();
+    } else if duplicate {
+        let copy = doc.duplicate(i);
+        st.edited = st.edited.map(|(_, at)| (copy, at));
+        (st.bits.0, st.uses) = (None, None);
     } else if delete {
         doc.delete(i);
         st.edited = None;
