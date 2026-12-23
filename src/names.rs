@@ -7,7 +7,7 @@ use crate::{
     doc::{Channel, Doc, Source, Use, XSource},
     expr,
     layout::{Layout, medium, semibold},
-    plots::{PlotRects, PlotState, bit_label, describe},
+    plots::{PlotRects, PlotState, bit_label, describe_at},
     theme::{ACCENTS, Ink, Theme},
 };
 use eframe::egui::{
@@ -193,12 +193,12 @@ fn track_row(
         painter.rect_filled(row, 6.0, Layout::Tracks.tones(theme).edge.gamma_multiply(0.4));
     }
     let c = &doc.channels[i];
-    let v = st.row.filter(|_| c.shown().is_some()).map(|row| c.at(row));
-    let set = bit.zip(v).is_some_and(|(b, v)| !v.is_nan() && v as i64 as u64 >> b & 1 == 1);
+    let at = st.row.filter(|_| c.shown().is_some());
+    let set = bit.zip(at.and_then(|row| c.register(row))).is_some_and(|(b, v)| v >> b & 1 == 1);
     match lane {
         None => swatch(ui, theme, c, dot, 9.0, st.names.fresh == Some(i) && c.is_blank()),
         // Without the pointer on a plot, there is no value to show.
-        Some(Some(_)) if !set && v.is_some() => {
+        Some(Some(_)) if !set && at.is_some() => {
             painter.circle_stroke(dot, 2.5, Stroke::new(1.2, theme.surface2));
         }
         Some(_) => {
@@ -206,10 +206,10 @@ fn track_row(
         }
     }
     let mut right = row.right() - 8.0;
-    let resting = rest.filter(|_| c.shown().is_some() && c.style != Style::Events).map(|row| c.at(row));
-    if let Some(value) = v.or(resting).filter(|_| bit.is_none()) {
-        let color = if v.is_some() { theme.text } else { theme.overlay };
-        let g = cut(ui, describe(doc, c, value), medium(12.5), color, row.width() * 0.5);
+    let resting = rest.filter(|_| c.shown().is_some() && c.style != Style::Events);
+    if let Some(shown) = at.or(resting).filter(|_| bit.is_none()) {
+        let color = if at.is_some() { theme.text } else { theme.overlay };
+        let g = cut(ui, describe_at(doc, c, Some(shown)), medium(12.5), color, row.width() * 0.5);
         right -= g.size().x;
         painter.galley(pos2(right, row.center().y - g.size().y / 2.0), g, color);
         right -= 8.0;
@@ -275,7 +275,7 @@ pub fn readouts(
                 }
                 let tone = if st.near == Some(i) { theme.text } else { theme.subtext };
                 let name = cut(ui, c.name.clone(), medium(12.0), tone, 220.0);
-                let text = describe(doc, c, st.row.or(rest).map_or(f64::NAN, |row| c.at(row)));
+                let text = describe_at(doc, c, st.row.or(rest));
                 // Large values have the same space between their digits.
                 let split = text.strip_suffix(c.unit.as_str()).and_then(|v| v.strip_suffix('\u{a0}'));
                 let (value, unit) = split.map_or((text.as_str(), ""), |v| (v, c.unit.as_str()));

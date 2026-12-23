@@ -71,12 +71,19 @@ impl Series {
 
     /// The value in force at row `i`: the last non-empty one for sparse channels.
     pub fn at(&self, i: usize) -> f64 {
-        if !self.sparse {
-            return self.values.get(i).copied().unwrap_or(f64::NAN);
-        }
-        let end = (i + 1).min(self.values.len());
-        self.values[..end].iter().rev().take(100_000).copied().find(|v| !v.is_nan()).unwrap_or(f64::NAN)
+        self.held(i).map_or(f64::NAN, |i| self.values[i])
     }
+
+    /// The row that the value at row `i` comes from.
+    pub fn held(&self, i: usize) -> Option<usize> {
+        let first = if self.sparse { i.saturating_sub(99_999) } else { i };
+        (first..(i + 1).min(self.values.len())).rev().find(|i| !self.values[*i].is_nan())
+    }
+}
+
+/// The bits of a register that was read as a number.
+pub fn register(v: f64) -> u64 {
+    if v < 0.0 { v as i64 as u64 } else { v as u64 }
 }
 
 /// Run-length encoding for lanes (bits and states).
@@ -86,11 +93,12 @@ pub struct Runs {
 }
 
 impl Runs {
-    pub fn new(values: &[f64], sparse: bool, map: impl Fn(f64) -> f64) -> Self {
+    /// `map` turns a row and its value into what the lane shows.
+    pub fn new(values: &[f64], sparse: bool, map: impl Fn(usize, f64) -> f64) -> Self {
         let mut runs = Self { start: Vec::new(), value: Vec::new() };
         let mut last = f64::INFINITY;
         for (i, &raw) in values.iter().enumerate() {
-            let v = if raw.is_nan() { raw } else { map(raw) };
+            let v = if raw.is_nan() { raw } else { map(i, raw) };
             if v == last || (v.is_nan() && (last.is_nan() || sparse)) {
                 continue;
             }
@@ -131,7 +139,7 @@ mod tests {
         let s = Series::new(Arc::new(vec![1.0, n, n, 2.0, n, n, 3.0, n]));
         assert!(s.sparse);
         assert_eq!(s.at(5), 2.0);
-        let r = Runs::new(&s.values, true, |v| v);
+        let r = Runs::new(&s.values, true, |_, v| v);
         assert_eq!(r.start, [0, 3, 6]);
         assert!(!Series::new(Arc::new(vec![1.0, 2.0, n, n, 2.0, 3.0])).sparse);
     }

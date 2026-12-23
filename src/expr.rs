@@ -1,5 +1,6 @@
 //! Formulas for computed channels, evaluated on whole columns at a time.
 
+use crate::series::register;
 use std::{ops::Range, sync::Arc};
 
 pub const HELP: &str = "\
@@ -85,6 +86,8 @@ pub struct Expr(Node);
 pub trait Scope {
     fn x(&self) -> Arc<Vec<f64>>;
     fn channel(&mut self, name: &str) -> Result<Arc<Vec<f64>>, String>;
+    /// Every bit of a channel's values, if they are too large for `channel`.
+    fn exact(&mut self, name: &str) -> Option<Arc<Vec<u64>>>;
 }
 
 struct Parser<'a> {
@@ -342,6 +345,11 @@ fn eval(node: &Node, s: &mut impl Scope) -> Result<Value, String> {
     })
 }
 
+/// Applies `f` to values, and leaves empty ones empty.
+fn filled(f: fn(f64, f64) -> f64) -> impl Fn(f64, f64) -> f64 {
+    move |v, by| if v.is_nan() { v } else { f(v, by) }
+}
+
 fn call(f: Func, args: &[Node], s: &mut impl Scope) -> Result<Value, String> {
     let mut v = args.iter().map(|a| eval(a, s)).collect::<Result<Vec<_>, _>>()?.into_iter();
     let mut next = || v.next().unwrap();
@@ -350,14 +358,16 @@ fn call(f: Func, args: &[Node], s: &mut impl Scope) -> Result<Value, String> {
     Ok(match f {
         Func::Map(f) => next().map(f),
         Func::Min | Func::Max => {
-            let mut acc = next();
             let pick = if matches!(f, Func::Min) { f64::min } else { f64::max };
-            for b in v {
-                acc = acc.zip(b, pick);
+            // Empty channels do not count, but a constant must not fill rows where all of them are empty.
+            let (constants, channels): (Vec<_>, Vec<_>) = v.partition(|v| matches!(v, Value::Scalar(_)));
+            let all = |v: Vec<Value>| v.into_iter().reduce(|a, b| a.zip(b, pick));
+            match (all(channels), all(constants)) {
+                (Some(a), Some(b)) => a.zip(b, filled(pick)),
+                (a, b) => a.or(b).unwrap(),
             }
-            acc
         }
-        Func::Clamp => next().zip(next(), f64::max).zip(next(), f64::min),
+        Func::Clamp => next().zip(next(), filled(f64::max)).zip(next(), filled(f64::min)),
         Func::If => {
             let (cond, a, b) = (next(), next(), next());
             let pick = |i| match cond.get(i) {
@@ -368,7 +378,16 @@ fn call(f: Func, args: &[Node], s: &mut impl Scope) -> Result<Value, String> {
             Value::Owned((0..rows).map(pick).collect())
         }
         Func::Bit => {
-            next().zip(next(), |v, n| if v.is_nan() { v } else { ((v as i64 as u64) >> (n as u32).min(63) & 1) as f64 })
+            let exact = if let Node::Channel(name) = &args[0] { s.exact(name) } else { None };
+            let (v, n) = (next(), next());
+            let bit = |v: u64, n: f64| (v >> (n as u32).min(63) & 1) as f64;
+            match exact {
+                Some(e) => {
+                    let at = |i| if v.get(i).is_nan() { f64::NAN } else { bit(e[i], n.get(i)) };
+                    Value::Owned((0..rows).map(at).collect())
+                }
+                None => v.zip(n, |v, n| if v.is_nan() { v } else { bit(register(v), n) }),
+            }
         }
         Func::Delta | Func::Deriv => {
             let v = next().column(rows);
@@ -456,6 +475,9 @@ mod tests {
                 _ => Err(format!("No channel “{name}”")),
             }
         }
+        fn exact(&mut self, _: &str) -> Option<Arc<Vec<u64>>> {
+            None
+        }
     }
 
     fn run(src: &str) -> Result<Vec<f64>, String> {
@@ -502,6 +524,12 @@ mod tests {
         assert!(v[0] == 1.0 && v[1].is_nan() && v[2] == 1.0);
         let d = run("delta(gap)").unwrap();
         assert!(d[1].is_nan() && d[2] == 2.0);
+        for f in ["clamp(gap, 2, 9)", "max(gap, 2)", "max(1, gap, 2)"] {
+            let v = run(f).unwrap();
+            assert!(v[0] == 2.0 && v[1].is_nan() && v[2] == 3.0, "{f}: {v:?}");
+        }
+        assert_eq!(run("max(gap, a, 1)").unwrap(), [1.0, 2.0, 3.0, 5.0], "one of the channels has a value");
+        assert_eq!(run("min(4, 2, 3)").unwrap(), [2.0; 4]);
     }
 
     #[test]

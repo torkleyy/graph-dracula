@@ -15,6 +15,8 @@ use std::{
 /// Text columns with more distinct values than this are not kept.
 const MAX_LABELS: usize = 1 << 16;
 const DELIMITERS: [u8; 5] = *b",;\t| ";
+/// Up to here, f64 holds every whole number.
+const EXACT: f64 = (1u64 << 53) as f64;
 
 /// Format settings that replace the detected ones.
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
@@ -69,6 +71,8 @@ pub struct Column {
     pub bad: usize,
     /// Written as `0x…`, so probably a register.
     pub hex: bool,
+    /// Every bit of whole numbers beyond 2⁵³, which `data` rounds; 0 where empty.
+    pub exact: Option<Arc<Vec<u64>>>,
 }
 
 pub struct Table {
@@ -106,13 +110,12 @@ impl<'a> Reader<'a> {
         }
         let mut start = i;
         let mut quoted = None;
-        if i < n && d[i] == b'"' {
+        if i < n
+            && d[i] == b'"'
+            && let Some(end) = self.closing_quote(i + 1)
+        {
             start = i + 1;
-            i = start;
-            while i < n && (d[i] != b'"' || d.get(i + 1) == Some(&b'"')) {
-                i += if d[i] == b'"' { 2 } else { 1 };
-            }
-            i = i.min(n);
+            i = end;
             quoted = Some(&d[start..i]);
         }
         while i < n && d[i] != self.delimiter && d[i] != b'\n' {
@@ -130,6 +133,19 @@ impl<'a> Reader<'a> {
         }
         self.pos = i + 1;
         (field, i >= n || d[i] == b'\n')
+    }
+
+    /// Where the quoted text from `from` on ends. None if its quote is part of the text: one that is never closed
+    /// would otherwise swallow the rows up to the next quote.
+    fn closing_quote(&self, from: usize) -> Option<usize> {
+        let d = self.data;
+        let (mut i, mut lines) = (from, false);
+        while *d.get(i)? != b'"' || d.get(i + 1) == Some(&b'"') {
+            lines |= d[i] == b'\n';
+            i += if d[i] == b'"' { 2 } else { 1 };
+        }
+        let after = || d[i + 1..].iter().find(|c| **c == self.delimiter || !matches!(c, b' ' | b'\r' | b'\t'));
+        (!lines || after().is_none_or(|c| *c == self.delimiter || *c == b'\n')).then_some(i)
     }
 
     /// Skips blank lines and `#` comments. False at the end of the data.
@@ -199,6 +215,33 @@ const POW10: [f64; 23] = [
     1e21, 1e22,
 ];
 
+/// Parses a number with separated thousands, such as `1.234,5`, `1,234.5` or `1'234.5`.
+#[cold]
+fn grouped(b: &[u8], decimal: u8) -> Option<f64> {
+    let group = *b.iter().find(|c| matches!(c, b'.' | b',' | b'\''))?;
+    let (whole, rest) = b.split_at(b.iter().position(|c| *c == decimal).unwrap_or(b.len()));
+    let digits = whole.strip_prefix(b"-").or(whole.strip_prefix(b"+")).unwrap_or(whole);
+    let mut parts = digits.split(|c| *c == group);
+    let first = parts.next().filter(|p| matches!(p, [b'1'..=b'9', ..]) && p.len() <= 3)?;
+    let threes = parts.all(|p| p.len() == 3 && p.iter().all(u8::is_ascii_digit));
+    if group == decimal || !threes || !first.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let plain: Vec<u8> = whole.iter().filter(|c| **c != group).chain(rest).copied().collect();
+    number(&plain, decimal)
+}
+
+/// All 64 bits of a whole number, which may be negative or `0x…`.
+fn whole(b: &[u8]) -> Option<u64> {
+    let digits = b.strip_prefix(b"-").or(b.strip_prefix(b"+")).unwrap_or(b);
+    let s = std::str::from_utf8(digits).ok()?;
+    let v = match s.strip_prefix("0x").or(s.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok()?,
+        None => s.parse().ok()?,
+    };
+    Some(if b[0] == b'-' { v.wrapping_neg() } else { v })
+}
+
 /// Parses a decimal or `0x` number that fills the whole field.
 #[inline]
 pub fn number(b: &[u8], decimal: u8) -> Option<f64> {
@@ -248,7 +291,7 @@ pub fn number(b: &[u8], decimal: u8) -> Option<f64> {
                 let v = u64::from_str_radix(hex, 16).ok()? as f64;
                 return Some(if neg { -v } else { v });
             }
-            _ => return None,
+            _ => return grouped(b, decimal),
         }
     }
     // Exact when the mantissa and the power of ten are both exact doubles.
@@ -348,6 +391,11 @@ fn split_unit(name: &str) -> (String, Option<String>) {
     (t.to_owned(), None)
 }
 
+fn names_time(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["time", "date", "stamp", "zeit", "datum"].iter().any(|w| name.contains(w))
+}
+
 fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<Layout, String> {
     let mut start = 0;
     let mut forced = overrides.delimiter.map(|c| c as u8);
@@ -373,11 +421,12 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
     }
 
     let decimal = overrides.decimal.map(|c| c as u8).unwrap_or_else(|| {
-        let count = |sep: u8| {
+        // Counts what is a number only with this separator, or more likely with it: 1.234 may have thousands.
+        let count = |sep: u8, other: u8| {
             let cells = rows.iter().flat_map(|(_, f)| f);
-            cells.filter(|f| f.contains(&sep) && number(f, sep).is_some()).count()
+            cells.filter(|f| number(f, sep).is_some() && (f.contains(&sep) || number(f, other).is_none())).count()
         };
-        if delimiter != b',' && count(b',') > count(b'.') { b',' } else { b'.' }
+        if delimiter != b',' && count(b',', b'.') > count(b'.', b',') { b',' } else { b'.' }
     });
 
     // The table starts at the first record of the usual width; lines above are a preamble.
@@ -484,9 +533,7 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
     let hex = samples.iter().map(|c| c.iter().any(|f| f.starts_with(b"0x") || f.starts_with(b"0X"))).collect();
     for (cells, name) in samples.iter().zip(&names) {
         let numeric = cells.iter().filter(|c| number(c, decimal).is_some()).count();
-        let lower = name.to_lowercase();
-        let time_name = ["time", "date", "stamp", "zeit", "datum"].iter().any(|w| lower.contains(w));
-        let packed = time_name && !cells.is_empty() && cells.iter().all(|c| matches!(c.len(), 8 | 14));
+        let packed = names_time(name) && !cells.is_empty() && cells.iter().all(|c| matches!(c.len(), 8 | 14));
         kinds.push(if numeric * 50 >= cells.len() * 49 && !packed {
             Kind::Number
         } else if let Some((stamp, offset)) = time::detect(cells) {
@@ -628,9 +675,34 @@ fn split(data: &[u8], parts: usize) -> Vec<&[u8]> {
     out
 }
 
-fn parse_columns(data: &[u8], format: &Format, kinds: &[Kind]) -> (Vec<(Data, usize)>, usize) {
+/// One part of the data for each core.
+fn shares(data: &[u8]) -> Vec<&[u8]> {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let parts = split(data, (data.len() >> 19).clamp(1, cores));
+    split(data, (data.len() >> 19).clamp(1, cores))
+}
+
+/// Reads a column of whole numbers again, without rounding. None if it holds other numbers, too.
+fn parse_exact(data: &[u8], format: &Format, column: usize) -> Option<Vec<u64>> {
+    let parts = shares(data);
+    let chunks = par::map(parts.len(), |k| {
+        let mut r = Reader { data: parts[k], pos: 0, delimiter: format.delimiter };
+        let (mut fields, mut out) = (Vec::new(), Vec::new());
+        while r.seek_record() {
+            r.record(&mut fields);
+            let cell = fields.get(column).copied().unwrap_or_default();
+            out.push(match whole(cell) {
+                Some(v) => v,
+                None if number(cell, format.decimal).is_some() => return None,
+                None => 0,
+            });
+        }
+        Some(out)
+    });
+    Some(chunks.into_iter().collect::<Option<Vec<_>>>()?.concat())
+}
+
+fn parse_columns(data: &[u8], format: &Format, kinds: &[Kind]) -> (Vec<(Data, usize)>, usize) {
+    let parts = shares(data);
     let head = &data[..data.len().min(1 << 16)];
     let lines = head.iter().filter(|c| **c == b'\n').count().max(1);
     let line = head.len() as f64 / lines as f64;
@@ -780,13 +852,31 @@ pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
         }
     }
 
+    // Times may be this large, too, but nobody looks at their bits.
+    let large = |c: usize| match &columns[c].0 {
+        Data::Number(v) if l.decimals[c] == 0 && !names_time(&l.names[c]) => v.iter().any(|v| v.abs() > EXACT),
+        _ => false,
+    };
+    let large = par::map(columns.len(), large);
+    let exact = |c: usize| large[c].then(|| parse_exact(body, &l.format, c)).flatten().map(Arc::new);
+    let exact: Vec<_> = (0..columns.len()).map(exact).collect();
+
     let columns = columns
         .into_iter()
         .zip(l.names)
         .zip(l.units)
         .zip(l.decimals)
         .zip(l.hex)
-        .map(|(((((data, bad), name), unit), decimals), hex)| Column { name, unit, data, decimals, bad, hex })
+        .zip(exact)
+        .map(|((((((data, bad), name), unit), decimals), hex), exact)| Column {
+            name,
+            unit,
+            data,
+            decimals,
+            bad,
+            hex,
+            exact,
+        })
         .collect();
     Ok(Table { format: l.format, columns, rows })
 }
@@ -833,6 +923,61 @@ mod tests {
         for s in ["", "-", "1a", "1.2.3", "e5", "1e", "0x", "--1", "."] {
             assert_eq!(number(s.as_bytes(), b'.'), None, "{s}");
         }
+    }
+
+    #[test]
+    fn thousands() {
+        for (s, want) in [("1,234", 1234.0), ("-12,345,678.25", -12_345_678.25), ("1'234.5e1", 12_345.0)] {
+            assert_eq!(number(s.as_bytes(), b'.'), Some(want), "{s}");
+        }
+        assert_eq!(number(b"+1.234,5", b','), Some(1234.5));
+        for s in ["1,23", "0,123", "1234,567", "1,234,56", "1,2345", ",123", "1,", "1,,234", "1,234'567", "1.234,567"] {
+            assert_eq!(number(s.as_bytes(), b'.'), None, "{s}");
+        }
+        assert_eq!(number(b"01.02.2025", b','), None, "a date");
+
+        let t = load_str("t;P;n\n0;1.234,5;1.000.000\n1;12.345,5;2.000.000\n2;999,5;3.000.000\n");
+        assert_eq!((t.format.decimal, t.columns[1].decimals, t.columns[2].decimals), (b',', 1, 0));
+        assert_eq!(numbers(&t, 1), [1234.5, 12_345.5, 999.5]);
+        assert_eq!(numbers(&t, 2), [1e6, 2e6, 3e6]);
+        let t = load_str("t,P\n0,\"1,234.5\"\n1,\"2,345.5\"\n2,999.5\n");
+        assert_eq!(numbers(&t, 1), [1234.5, 2345.5, 999.5]);
+        // Three decimals are no thousands.
+        let t = load_str("t;P\n0;1.234\n1;2.345\n2;3.456\n");
+        assert_eq!(numbers(&t, 1), [1.234, 2.345, 3.456]);
+    }
+
+    #[test]
+    fn unclosed_quotes_keep_the_rows() {
+        let labels = |t: &Table| match &t.columns[2].data {
+            Data::Text { labels, .. } => labels.to_vec(),
+            _ => panic!("no text"),
+        };
+        // To the end of the file, or up to the next quote.
+        for note in ["ok", "\"fine\"", "\"\"", "5\" pipe", "\"a \"\"b\"\"\""] {
+            let row = |i: i32| format!("{i},{},{}\n", i * 2, if i == 100 { "\"oops" } else { note });
+            let t = load_str(&("t,v,note\n".to_owned() + &(0..1000).map(row).collect::<String>()));
+            assert_eq!(t.rows, 1000, "{note}");
+            assert!(numbers(&t, 1).iter().enumerate().all(|(i, v)| *v == i as f64 * 2.0), "{note}");
+            assert!(labels(&t).contains(&"\"oops".to_owned()), "{note}");
+        }
+        // Closed ones may go over several lines, with blanks behind them.
+        let t = load_str("t,v,note\n0,1,\"a\nb\" \r\n1,2,\"c\n\"\"d\"\"\"\n2,3,\"e\nf\"");
+        assert_eq!((t.rows, labels(&t)), (3, ["a\nb", "c\n\"d\"", "e\nf"].map(str::to_owned).to_vec()));
+    }
+
+    #[test]
+    fn large_whole_numbers_keep_their_bits() {
+        let exact = |t: &Table| t.columns[1].exact.as_ref().map(|v| v.to_vec());
+        let t = load_str("t,flags\n0,0x8000000000000001\n1,\n2,0xFFFFFFFFFFFFFFFF\n3,-1\n4,9007199254740993\n");
+        assert_eq!(exact(&t), Some(vec![1 << 63 | 1, 0, u64::MAX, u64::MAX, (1 << 53) + 1]));
+        // Not needed for small numbers and times, and not possible for others.
+        for s in ["t,a\n0,0xFF\n1,2\n", "t,timestamp\n0,1750000000000000001\n", "t,a\n0,1e300\n1,2\n"] {
+            assert_eq!(exact(&load_str(s)), None, "{s}");
+        }
+        let mut s = String::from("t,flags\n");
+        (0..100_000u64).for_each(|i| s += &format!("{i},{}\n", u64::MAX - i));
+        assert!(exact(&load_str(&s)).unwrap().iter().enumerate().all(|(i, v)| *v == u64::MAX - i as u64));
     }
 
     #[test]

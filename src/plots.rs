@@ -140,9 +140,6 @@ pub fn describe(doc: &Doc, c: &Channel, v: f64) -> String {
     if v.is_nan() {
         return "–".into();
     }
-    if c.style == Style::Bits {
-        return format!("0x{:X}", v as i64);
-    }
     if let Some(label) = doc.label(c, v) {
         return if doc.is_text(c) { label.to_owned() } else { format!("{v} · {label}") };
     }
@@ -153,6 +150,14 @@ pub fn describe(doc: &Doc, c: &Channel, v: f64) -> String {
         s += &c.unit;
     }
     s
+}
+
+/// What to show for a channel at a row, or without one.
+pub fn describe_at(doc: &Doc, c: &Channel, row: Option<usize>) -> String {
+    match row.and_then(|row| c.register(row)) {
+        Some(bits) if c.style == Style::Bits => format!("0x{bits:X}"),
+        _ => describe(doc, c, row.map_or(f64::NAN, |row| c.at(row))),
+    }
 }
 
 pub fn bit_label(c: &Channel, bit: u8) -> String {

@@ -420,7 +420,7 @@ mod tests {
         let x: Vec<f64> = (0..100_000).map(|i| i as f64).collect();
         let v: Vec<f64> = (0..100_000).map(|i| if i < 50_000 { 1.0 } else { (i % 2) as f64 }).collect();
         let m = XMap::new(&x, (0.0, 99_999.0), 1000, true);
-        let s = spans(&m, &Runs::new(&v, false, |v| v));
+        let s = spans(&m, &Runs::new(&v, false, |_, v| v));
         assert_eq!(s[0].value, Some(1.0));
         assert!((s[0].to - 500.0).abs() < 1.0 && s[1].value.is_none());
         assert!((400..600).contains(&s.len()), "{}", s.len());
