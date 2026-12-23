@@ -237,6 +237,8 @@ pub struct Doc {
     pub time: TimeConfig,
     /// The config in use, or an empty one for the automatic layout.
     pub config: Config,
+    /// The server that the rows are from, if it was no file.
+    pub feed: Option<Box<crate::source::Feed>>,
     pub messages: Vec<String>,
     pub load_time: Duration,
     /// The channels as laid out at first, to tell whether the user changed them.
@@ -889,6 +891,7 @@ impl Doc {
             configs,
             config: Config::default(),
             time: TimeConfig::default(),
+            feed: None,
             messages: Vec::new(),
             load_time: Duration::ZERO,
             untouched: Default::default(),
@@ -1023,7 +1026,9 @@ impl Doc {
         };
         let (full, was) = (self.full_view(), old.full_view());
         if old.view != was {
-            let follow = if x.sorted && old.view.1 >= was.1 { full.1 - (was.1 + shift) } else { 0.0 };
+            // A server is asked for what is in view, which then should not run away.
+            let follow =
+                if x.sorted && old.view.1 >= was.1 && self.feed.is_none() { full.1 - (was.1 + shift) } else { 0.0 };
             self.view = (old.view.0 + shift + follow, old.view.1 + shift + follow);
         }
         if self.plots.len() == old.plots.len() {
@@ -1821,6 +1826,7 @@ impl Doc {
             rule,
             csv: self.config.csv.clone(),
             time: self.time.clone(),
+            source: self.config.source.clone(),
             plots: plots.collect(),
             channels,
             lookups: self.config.lookups.clone(),
@@ -1919,9 +1925,11 @@ mod tests {
     #[test]
     fn readme_config_is_valid() {
         let readme = include_str!("../README.md");
-        let example = readme.split("```toml\n").nth(1).unwrap().split("```").next().unwrap();
-        let c = Config::parse(example).unwrap();
+        let mut examples =
+            readme.split("```toml\n").skip(1).map(|e| Config::parse(e.split("```").next().unwrap()).unwrap());
+        let c = examples.next().unwrap();
         assert_eq!((c.plots.len(), c.channels.len(), c.lookups.len()), (1, 4, 1));
+        assert_eq!(examples.next().unwrap().source.unwrap().choices.len(), 1);
     }
 
     fn find<'a>(d: &'a Doc, name: &str) -> &'a Channel {

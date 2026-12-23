@@ -27,6 +27,15 @@ web-time = "1.1"
 rfd = "0.18"
 sys-locale = "0.3.2"
 
+# For configs that load from a server. macOS and Windows bring the encryption along.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+ureq = { version = "3.5", default-features = false, features = ["gzip", "native-tls-no-default"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+ureq = { version = "3.5", default-features = false, features = ["gzip", "rustls-no-provider"] }
+rustls-native-certs = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = ["Document", "File", "FileList", "HtmlCanvasElement", "HtmlInputElement", "Navigator", "Window"] }

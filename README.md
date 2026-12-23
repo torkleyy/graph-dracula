@@ -18,6 +18,7 @@ A small, fast viewer for time series in CSV, Excel, Parquet and other files. Run
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
 - **Two layouts**: Tracks with names and values beside each plot, and Instrument with large readouts.
+- **Loads from servers, too**, if a config names an address that answers with CSV.
 - **Follows the file.** When it changes, the plots update and keep your zoom and arrangement.
 - **Copies the view as an image**, ready to paste into a chat or a report.
 - **Catppuccin** themes: Latte, Frappé, Macchiato and Mocha, or following the system.
@@ -171,6 +172,34 @@ A config can also
 
 Times that jump back are either sorted, if the rows are out of order, or go on where the clock was set back. The
 data decides, or `backwards = "sort"` or `"continue"` under `[time]`.
+
+### Data from a server
+
+A config with a `[source]` loads from any address that answers with a table, such as InfluxDB, QuestDB, ClickHouse or
+a script of yours. It then appears on the start page and under **Open**. This one is for InfluxDB 1:
+
+```toml
+name = "Heat pump"
+
+[source]
+url = "https://influx.example/query?db=plant&q=SELECT * FROM unit WHERE id = '{system}' AND time >= {from:ms}ms AND time < {to:ms}ms"
+span = "24h"                        # loaded at once; more follows when you move there
+
+[source.headers]
+Accept = "application/csv"
+Authorization = "Token {secret:token}"
+
+[source.choices]                    # what to ask before loading: a list, or a column of a table
+system = { url = "https://influx.example/query?db=plant&q=SHOW TAG VALUES WITH KEY = id", column = "value" }
+```
+
+- `{from}` and `{to}` are the time to load, like `2025-06-14T15:00:00.000Z` or as a number with `:s`, `:ms`, `:us` or
+  `:ns`. `{system}` is what was chosen. Spaces and quotes in an address need no encoding.
+- `{secret:token}` is asked for once and kept in `secrets.toml` next to the settings, not in the config, so you can
+  share the config. It is only ever sent to this server; all addresses of a source have to be on the same one.
+- `url` may be a list. The rows are joined by time, like those of several files.
+- `latest` is an address that answers with the last row, for servers whose data does not reach until now.
+- `body` is sent along as a POST. `insecure = true` accepts any certificate, for servers that signed their own.
 
 ### Formulas
 
