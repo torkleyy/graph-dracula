@@ -245,7 +245,9 @@ fn ask(
     let provider = TlsProvider::NativeTls;
     #[cfg(not(any(target_os = "macos", windows)))]
     let provider = {
-        // Fails if it is set already, which is just as well.
+        // Deprecated only for its lack of post-quantum algorithms. The license of the alternative, aws-lc, does not go
+        // with the GPL. Fails if it is set already, which is just as well.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         TlsProvider::Rustls
     };
