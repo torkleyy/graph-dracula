@@ -85,7 +85,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
         let folder = [dir.clone()];
-        let rows = || Doc::open_files(&folder, &Open::Matching).map(|d| (d.table.rows, d.joined));
+        let inputs = folder.clone().map(crate::doc::Input::from);
+        let rows = || Doc::open_files(&inputs, false, &Open::Matching).map(|d| (d[0].table.rows, d[0].joined));
         assert!(rows().is_err());
         write("a.csv", "time,v\n2025-01-01 00:00:00,5\n2025-01-01 00:00:01,7\n");
         write("notes.txt", "not a table");

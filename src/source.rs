@@ -5,7 +5,7 @@
 
 use crate::{
     config::{self, Choices, Config, SourceConfig},
-    doc::{Doc, Failure, Open, Range},
+    doc::{Doc, Failure, Input, Open, Range},
     par,
     time::{self, DAY, SEC},
 };
@@ -437,7 +437,8 @@ impl Feed {
     fn latest(&self, url: &String) -> Result<Option<i64>, String> {
         let answers = ask_all(&self.source, std::slice::from_ref(url), None, &self.values, &self.secrets, (0, now()))?;
         let Some(answer) = answers.into_iter().find(|a| has_rows(a)) else { return Ok(None) };
-        let doc = Doc::read(&self.path, answer, &Open::Matching, Instant::now()).map_err(|f| f.text)?;
+        let docs = Doc::read(&self.path.clone().into(), answer, &Open::Matching, Instant::now()).map_err(|f| f.text)?;
+        let Some(doc) = docs.first() else { return Ok(None) };
         let last = doc.x.as_ref().and_then(|x| x.values.iter().copied().reduce(f64::max));
         Ok(last.and_then(|x| doc.moments((x, x))).map(|t| t.1 + 1))
     }
@@ -457,9 +458,10 @@ impl Feed {
     /// Makes a document of all answers.
     pub fn read(self, how: &Open) -> Result<Doc, Failure> {
         let start = Instant::now();
+        let input = Input::from(self.path.clone());
         let mut doc = match self.answers.as_slice() {
-            [one] => Doc::read(&self.path, one.to_vec(), how, start)?,
-            all => Doc::join(all.iter().map(|a| (self.path.clone(), Ok(a.to_vec()))).collect(), how, start)?,
+            [one] => Doc::read(&input, one.to_vec(), how, start)?.swap_remove(0),
+            all => Doc::join(all.iter().map(|a| (input.clone(), Ok(a.to_vec()))).collect(), how, start)?,
         };
         doc.feed = Some(Box::new(self));
         Ok(doc)
@@ -479,9 +481,15 @@ impl Feed {
     }
 }
 
-/// Whether there is more than a header.
+/// Whether there is more than a header. Answers may have any of the formats that files have.
 fn has_rows(answer: &[u8]) -> bool {
-    answer.split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty()).nth(1).is_some()
+    let answer = answer.trim_ascii();
+    match answer {
+        [] => false,
+        [b'[' | b'{', ..] => answer.len() > 2,
+        _ if answer.iter().take(512).any(|b| *b == 0) => true,
+        _ => answer.split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty()).nth(1).is_some(),
+    }
 }
 
 impl Doc {
@@ -656,6 +664,24 @@ mod tests {
         assert_eq!((f.missing(minutes(4500, 9000), now), f.loaded.1), (None, minutes(0, 8001).1));
         assert!(f.missing(minutes(0, 9000), now).is_some(), "the other side goes on");
         assert!(asked.lock().unwrap().iter().all(|a| a.contains("graph-dracula") && a.contains("Token right")));
+    }
+
+    #[test]
+    fn answers_may_be_json() {
+        for (answer, rows) in [("", false), ("a,b\n", false), ("a,b\n1,2", true), ("[]", false), ("[{\"a\":1}]", true)]
+        {
+            assert_eq!(has_rows(answer.as_bytes()), rows, "{answer}");
+        }
+        let mut f = feed("[source]\nurl = 'http://a.b'", "");
+        let part = |from: i64| {
+            let rows: Vec<_> =
+                (from..from + 20).map(|m| format!("{{\"time\":\"{}\",\"a\":{}}}", iso(m), m % 7)).collect();
+            Arc::new(format!("[{}]", rows.join(",")).into_bytes())
+        };
+        f.answers.push(part(1000));
+        assert_eq!(f.clone().read(&Open::Matching).unwrap().table.rows, 20);
+        f.answers.push(part(1010));
+        assert_eq!(f.read(&Open::Matching).unwrap().table.rows, 30);
     }
 
     #[test]
