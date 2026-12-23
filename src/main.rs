@@ -1,4 +1,4 @@
-//! Graph Dracula: a fast viewer for time series in CSV files.
+//! Graph Dracula: a fast viewer for time series in CSV and other files.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
@@ -9,6 +9,7 @@ mod doc;
 mod draw;
 mod events;
 mod expr;
+mod formats;
 mod gpu;
 mod icon;
 mod join;
@@ -35,7 +36,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 #[cfg(not(target_arch = "wasm32"))]
 const USAGE: &str = "\
-Usage: graph-dracula [--join] [--config FILE] [CSV or folder …]
+Usage: graph-dracula [--join] [--config FILE] [FILE or folder …]
 
   --join          show the files as one timeline, as is done with those in a folder
   --config FILE   use this config instead of choosing one by its [match] rules

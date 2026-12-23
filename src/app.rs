@@ -2,7 +2,7 @@
 
 use crate::{
     config::{self, Config, Settings},
-    doc::{Doc, Failure, Open},
+    doc::{Doc, Failure, Input, Open},
     events,
     gpu::Gpu,
     layout::{self, medium},
@@ -17,6 +17,7 @@ use eframe::{
     glow,
 };
 use std::{
+    collections::{BTreeMap, btree_map::Entry},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
 };
@@ -53,7 +54,8 @@ const KEYS: [(&str, &str); 10] = [
     ("⇥", "Next file, with Shift the previous one"),
 ];
 
-type Loaded = mpsc::Receiver<(Stamp, Result<Doc, Failure>)>;
+/// A file may have several tables, such as the sheets of a workbook.
+type Loaded = mpsc::Receiver<(Stamp, Result<Vec<Doc>, Failure>)>;
 
 enum Body {
     Loading(Instant, Loaded),
@@ -65,8 +67,12 @@ struct Tab {
     id: u64,
     /// A file or folder.
     path: PathBuf,
-    /// All files, if there are several, which begin with `path`.
-    joined: Vec<PathBuf>,
+    /// The table in the file that this shows, once it is known.
+    part: Option<String>,
+    /// The file has others, too.
+    several: bool,
+    /// The files that are one timeline here, which begin with `path`; empty if the file is on its own.
+    joined: Vec<Input>,
     body: Body,
     plots: PlotState,
     /// The config from the command line.
@@ -80,14 +86,54 @@ struct Tab {
 }
 
 impl Tab {
+    fn new(id: u64, path: PathBuf, config: Option<PathBuf>, body: Body) -> Self {
+        Self {
+            id,
+            path,
+            part: None,
+            several: false,
+            joined: Vec::new(),
+            body,
+            plots: PlotState::default(),
+            config,
+            stamp: None,
+            failing: false,
+            next: None,
+        }
+    }
+
+    fn inputs(&self) -> Vec<Input> {
+        if self.joined.is_empty() {
+            vec![Input { path: self.path.clone(), parts: self.part.iter().cloned().collect() }]
+        } else {
+            self.joined.clone()
+        }
+    }
+
     fn files(&self) -> Vec<PathBuf> {
-        if self.joined.is_empty() { vec![self.path.clone()] } else { self.joined.clone() }
+        self.inputs().into_iter().map(|i| i.path).collect()
+    }
+
+    /// Whether this shows a table of the file, and nothing else.
+    fn is_from(&self, path: &Path) -> bool {
+        self.joined.is_empty() && self.path == path
+    }
+
+    fn load(&self, ctx: &egui::Context, how: Open) -> Loaded {
+        load(ctx, self.inputs(), !self.joined.is_empty(), how)
+    }
+
+    /// The name of its sheet, if the file has several.
+    fn sheet(&self) -> Option<&str> {
+        self.part.as_ref().filter(|_| self.several).and_then(|p| p.rsplit('/').next())
     }
 
     fn title(&self) -> String {
-        match self.joined.len() {
-            0 => title(&self.path),
-            n => format!("{} + {}", title(&self.path), n - 1),
+        let file = title(&self.path);
+        match (self.joined.len(), self.sheet()) {
+            (0, Some(sheet)) => format!("{file} · {sheet}"),
+            (0 | 1, _) => file,
+            (n, _) => format!("{file} + {}", n - 1),
         }
     }
 
@@ -198,7 +244,7 @@ impl App {
             script: crate::script::Script::from_env(),
         };
         if join {
-            app.open_joined(&cc.egui_ctx, files, config);
+            app.open_joined(&cc.egui_ctx, files.into_iter().map(Input::from), config);
         } else {
             app.open_all(&cc.egui_ctx, files, config);
         }
@@ -206,40 +252,59 @@ impl App {
     }
 
     fn open(&mut self, ctx: &egui::Context, path: PathBuf, config: Option<PathBuf>) {
-        self.open_tab(ctx, vec![path], config);
+        let path = std::path::absolute(&path).unwrap_or(path);
+        self.open_tab(ctx, vec![path.into()], false, config);
     }
 
     /// Opens each file in its own tab.
     fn open_all(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, config: Option<PathBuf>) {
-        let tabs: Vec<u64> = files.into_iter().map(|f| self.open_tab(ctx, vec![f], config.clone())).collect();
+        let files = files.into_iter().map(|f| std::path::absolute(&f).unwrap_or(f).into());
+        let tabs: Vec<u64> = files.map(|f| self.open_tab(ctx, vec![f], false, config.clone())).collect();
         if tabs.len() > 1 {
             self.offer = Some(Offer { tabs, until: None });
         }
     }
 
     /// Opens the files as one timeline.
-    fn open_joined(&mut self, ctx: &egui::Context, mut files: Vec<PathBuf>, config: Option<PathBuf>) {
-        files.sort();
-        files.dedup();
-        if !files.is_empty() {
-            self.open_tab(ctx, files, config);
+    fn open_joined(&mut self, ctx: &egui::Context, inputs: impl IntoIterator<Item = Input>, config: Option<PathBuf>) {
+        let mut files: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        for i in inputs {
+            let path = std::path::absolute(&i.path).unwrap_or(i.path);
+            match files.entry(path) {
+                Entry::Vacant(e) => _ = e.insert(i.parts),
+                // All tables of a file include the wanted ones.
+                Entry::Occupied(mut e) if e.get().is_empty() || i.parts.is_empty() => e.get_mut().clear(),
+                Entry::Occupied(mut e) => e.get_mut().extend(i.parts),
+            }
+        }
+        let inputs: Vec<Input> = files.into_iter().map(|(path, parts)| Input { path, parts }).collect();
+        match &inputs[..] {
+            [] => {}
+            // A file with one table needs no joining.
+            [one] if self.tabs.iter().any(|t| t.is_from(&one.path) && !t.several && t.doc().is_some()) => {
+                self.open(ctx, one.path.clone(), config);
+            }
+            _ => _ = self.open_tab(ctx, inputs, true, config),
         }
     }
 
-    /// Opens a tab with one file, or with several joined ones. Returns its number.
-    fn open_tab(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, config: Option<PathBuf>) -> u64 {
-        let files: Vec<PathBuf> = files.into_iter().map(|f| std::path::absolute(&f).unwrap_or(f)).collect();
-        if let Some(i) = self.tabs.iter().position(|t| t.files() == files) {
+    /// Opens a tab with a file, or with joined ones. Returns its number.
+    fn open_tab(&mut self, ctx: &egui::Context, inputs: Vec<Input>, join: bool, config: Option<PathBuf>) -> u64 {
+        let path = inputs[0].path.clone();
+        let same = |t: &Tab| if join { t.joined == inputs } else { t.is_from(&path) };
+        if let Some(i) = self.tabs.iter().position(same) {
             self.active = i;
-            return self.tabs[i].id;
+            // Sheets that were closed come back.
+            if !self.tabs[i].several {
+                return self.tabs[i].id;
+            }
         }
         let how = config.clone().map_or(Open::Matching, Open::Config);
-        let body = Body::Loading(Instant::now(), load(ctx, files.clone(), how));
-        let (id, plots, path) = (self.next_id, PlotState::default(), files[0].clone());
-        let joined = if files.len() > 1 { files } else { Vec::new() };
-        let tab = Tab { id, path, joined, body, plots, config, stamp: None, failing: false, next: None };
+        let body = Body::Loading(Instant::now(), load(ctx, inputs.clone(), join, how));
+        let id = self.next_id;
+        let joined = if join { inputs } else { Vec::new() };
+        self.tabs.push(Tab { joined, ..Tab::new(id, path, config, body) });
         self.next_id += 1;
-        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         id
     }
@@ -257,7 +322,7 @@ impl App {
             }
             Act::Join(ids) => {
                 let chosen = |t: &Tab| ids.contains(&t.id);
-                let files = self.tabs.iter().filter(|t| chosen(t)).flat_map(Tab::files).collect();
+                let files: Vec<Input> = self.tabs.iter().filter(|t| chosen(t)).flat_map(Tab::inputs).collect();
                 let at = self.tabs.iter().position(chosen).unwrap_or(0);
                 // The others close after this one, so that a web page keeps their files.
                 self.open_joined(ctx, files, None);
@@ -290,6 +355,13 @@ impl App {
         if alike.len() > 1 { alike } else { Vec::new() }
     }
 
+    /// Says how many files or sheets these tabs are.
+    fn count(&self, ids: &[u64]) -> String {
+        let of = || self.tabs.iter().filter(|t| ids.contains(&t.id));
+        let sheets = of().any(|a| of().any(|b| a.id != b.id && a.path == b.path));
+        format!("{} {}", ids.len(), if sheets { "tables" } else { "files" })
+    }
+
     /// Asks once whether files that were opened together should be joined.
     fn offer(&mut self, ctx: &egui::Context, theme: &Theme) {
         let Some(offer) = &mut self.offer else { return };
@@ -311,7 +383,7 @@ impl App {
         area.show(ctx, |ui| {
             egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.colored_label(theme.text, format!("{} files have the same columns.", same.len()));
+                    ui.colored_label(theme.text, format!("{} have the same columns.", self.count(&same)));
                     join = ui.link("Join them into one timeline").clicked();
                     close = ui.button(RichText::new("×").color(theme.overlay)).clicked();
                 });
@@ -326,6 +398,38 @@ impl App {
         }
     }
 
+    /// Shows the tables of a file in place of the tab that waited for them. Returns how many tabs these are.
+    fn arrive(&mut self, i: usize, stamp: Stamp, mut docs: Vec<Doc>) -> usize {
+        let old = self.tabs.remove(i);
+        if old.joined.len() < 2 {
+            self.settings.remember(&old.path);
+        }
+        docs.retain(|d| !old.joined.is_empty() || !self.tabs.iter().any(|t| t.is_from(&old.path) && t.part == d.part));
+        let (count, first) = (docs.len(), self.next_id);
+        for (k, doc) in docs.into_iter().enumerate() {
+            let id = if k == 0 { old.id } else { self.next_id };
+            self.next_id += (k > 0) as u64;
+            let (part, several) = (doc.part.clone(), doc.several || old.several);
+            let tab = Tab::new(id, old.path.clone(), old.config.clone(), Body::Ready(Box::new(doc)));
+            self.tabs.insert(i + k, Tab { part, several, stamp, joined: old.joined.clone(), ..tab });
+        }
+        if count > 1 {
+            // The sheets may belong together as well.
+            let mut tabs = self.offer.take().map_or(Vec::new(), |o| o.tabs);
+            if !tabs.contains(&old.id) {
+                tabs = vec![old.id];
+            }
+            tabs.extend(first..self.next_id);
+            self.offer = Some(Offer { tabs, until: None });
+        }
+        if self.active > i {
+            self.active = self.active + count - 1;
+        } else if self.active == i && count == 0 {
+            self.active = self.tabs.iter().position(|t| t.is_from(&old.path)).unwrap_or(0);
+        }
+        count
+    }
+
     #[cfg(target_arch = "wasm32")]
     fn open_dialog(&mut self, ctx: &egui::Context, join: bool) {
         self.joining = join;
@@ -334,10 +438,11 @@ impl App {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn open_dialog(&mut self, ctx: &egui::Context, join: bool) {
-        let dialog = rfd::FileDialog::new().add_filter("Tables", &crate::csv::ENDINGS).add_filter("All files", &["*"]);
+        let dialog =
+            rfd::FileDialog::new().add_filter("Tables", &crate::formats::ENDINGS).add_filter("All files", &["*"]);
         if join {
             let files = dialog.set_title("Join files into one timeline").pick_files();
-            self.open_joined(ctx, files.unwrap_or_default(), None);
+            self.open_joined(ctx, files.unwrap_or_default().into_iter().map(Input::from), None);
         } else {
             self.open_all(ctx, dialog.pick_files().unwrap_or_default(), None);
         }
@@ -355,15 +460,15 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        for tab in &mut self.tabs {
+        let mut next = 0;
+        while let Some(tab) = self.tabs.get_mut(next) {
+            next += 1;
             let Body::Loading(_, rx) = &tab.body else { continue };
             tab.body = match rx.try_recv() {
-                Ok((stamp, Ok(doc))) => {
-                    tab.stamp = stamp;
-                    if tab.joined.is_empty() {
-                        self.settings.remember(&tab.path);
-                    }
-                    Body::Ready(Box::new(doc))
+                Ok((stamp, Ok(docs))) => {
+                    next += self.arrive(next - 1, stamp, docs);
+                    next -= 1;
+                    continue;
                 }
                 Ok((stamp, Err(e))) => {
                     // What could not be read is worth another try even without a change.
@@ -382,7 +487,8 @@ impl App {
     /// Reads files again that were written since, and keeps the view.
     fn follow_changes(&mut self, ctx: &egui::Context) {
         let changed = self.watch.changed();
-        for tab in &mut self.tabs {
+        let mut arrived = Vec::new();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
             let how = tab.first_open();
             if matches!(tab.body, Body::Loading(..)) {
                 continue;
@@ -396,7 +502,7 @@ impl App {
             let Some((started, rx)) = &tab.next else {
                 if changed.contains(&tab.files()) {
                     let how = if let Body::Ready(d) = &tab.body { Open::Again(Box::new(d.arrangement())) } else { how };
-                    tab.next = Some((revision, load(ctx, tab.files(), how)));
+                    tab.next = Some((revision, tab.load(ctx, how)));
                 }
                 continue;
             };
@@ -412,19 +518,15 @@ impl App {
                 tab.stamp = stamp;
             }
             match (new, &mut tab.body) {
-                (Ok(mut new), Body::Ready(doc)) => {
+                (Ok(new), Body::Ready(doc)) => {
+                    let Some(mut new) = new.into_iter().next() else { continue };
                     tab.plots.land(doc);
                     tab.plots.focus = None;
                     new.resume(doc);
                     **doc = new;
                     tab.failing = false;
                 }
-                (Ok(new), body) => {
-                    if tab.joined.is_empty() {
-                        self.settings.remember(&tab.path);
-                    }
-                    *body = Body::Ready(Box::new(new));
-                }
+                (Ok(new), _) => arrived.push((i, stamp, new)),
                 (Err(e), Body::Ready(_)) => {
                     if !std::mem::replace(&mut tab.failing, true) {
                         let text = format!("Could not reload {}: {}", tab.title(), e.text);
@@ -433,6 +535,9 @@ impl App {
                 }
                 (Err(e), body) => *body = Body::Failed(e.text),
             }
+        }
+        for (i, stamp, docs) in arrived.into_iter().rev() {
+            self.arrive(i, stamp, docs);
         }
         let idle = |t: &&Tab| t.next.is_none() && !matches!(t.body, Body::Loading(..));
         self.watch.set(self.tabs.iter().filter(idle).map(|t| (t.files(), t.stamp)).collect());
@@ -527,7 +632,7 @@ impl App {
             Body::Ready(d) => d.config.path.clone().map_or(Open::Matching, Open::Config),
             _ => tab.first_open(),
         };
-        tab.body = Body::Loading(Instant::now(), load(ctx, tab.files(), how));
+        tab.body = Body::Loading(Instant::now(), tab.load(ctx, how));
         (tab.plots, tab.next) = (PlotState::default(), None);
     }
 
@@ -560,7 +665,11 @@ impl App {
                         .show(ui, |ui| {
                             for (i, tab) in self.tabs.iter().enumerate() {
                                 let on = i == self.active;
-                                let name = RichText::new(tab.title()).font(medium(13.0)).color(if on {
+                                // The name of the file is on the first of its sheets.
+                                let beside = i > 0 && self.tabs[i - 1].is_from(&tab.path) && tab.joined.is_empty();
+                                let sheet = tab.sheet().filter(|_| beside).map(str::to_owned);
+                                let name = sheet.unwrap_or_else(|| tab.title());
+                                let name = RichText::new(name).font(medium(13.0)).color(if on {
                                     theme.text
                                 } else {
                                     theme.subtext
@@ -594,12 +703,14 @@ impl App {
         let mut act = None;
         let alike = self.alike(i);
         if !alike.is_empty() {
-            let text = format!("Join the {} files with these columns", alike.len());
+            let text = format!("Join the {} with these columns", self.count(&alike));
             if ui.button(text).on_hover_text("Shows them as one timeline").clicked() {
                 act = Some(Act::Join(alike));
             }
         }
-        if !self.tabs[i].joined.is_empty() && ui.button("Open the files on their own").clicked() {
+        let tab = &self.tabs[i];
+        let split = tab.joined.len() > 1 || !tab.joined.is_empty() && tab.doc().is_some_and(|d| d.joined > 1);
+        if split && ui.button("Open the files on their own").clicked() {
             act = Some(Act::Split(i));
         }
         if ui.button("Close").clicked() {
@@ -709,7 +820,7 @@ impl App {
             if c.csv == doc.config.csv {
                 doc.apply(c);
             } else if let Some(p) = c.path {
-                tab.body = Body::Loading(Instant::now(), load(ui.ctx(), tab.files(), Open::Config(p)));
+                tab.body = Body::Loading(Instant::now(), tab.load(ui.ctx(), Open::Config(p)));
             }
             (tab.plots, tab.next) = (PlotState::default(), None);
         } else if reload {
@@ -865,7 +976,7 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new("Graph Dracula").font(layout::semibold(28.0)).color(theme.text));
             ui.add_space(2.0);
-            ui.label("Drop CSV files here to plot them");
+            ui.label("Drop CSV, Excel, Parquet and other files here to plot them");
             if WEB {
                 ui.label("They stay on your computer");
             }
@@ -1004,35 +1115,36 @@ fn config_name(doc: &Doc) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load(ctx: &egui::Context, files: Vec<PathBuf>, how: Open) -> Loaded {
+fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
     js_sys::futures::spawn_local(async move {
         let start = Instant::now();
         let mut read = Vec::new();
-        for path in files {
-            let content = crate::web::read(&path).await;
-            read.push((path, content));
+        for input in inputs {
+            let content = crate::web::read(&input.path).await;
+            read.push((input, content));
         }
-        let doc = match &mut read[..] {
-            [(path, Ok(bytes))] => Doc::read(path, std::mem::take(bytes), &how, start),
+        let docs = match &mut read[..] {
+            [(input, Ok(bytes))] if !join => Doc::read(input, std::mem::take(bytes), &how, start),
             [(_, Err(text))] => Err(Failure { text: std::mem::take(text), unreadable: true }),
-            _ => Doc::join(read, &how, start),
+            _ => Doc::join(read, &how, start).map(|d| vec![d]),
         };
-        let _ = tx.send((None, doc));
+        let _ = tx.send((None, docs));
         ctx.request_repaint();
     });
     rx
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load(ctx: &egui::Context, files: Vec<PathBuf>, how: Open) -> Loaded {
+fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         // From before reading, so that a change in the meantime is noticed.
+        let files: Vec<PathBuf> = inputs.iter().map(|i| i.path.clone()).collect();
         let stamp = crate::watch::stamp(&files);
-        let _ = tx.send((stamp, Doc::open_files(&files, &how)));
+        let _ = tx.send((stamp, Doc::open_files(&inputs, join, &how)));
         ctx.request_repaint();
     });
     rx
@@ -1062,29 +1174,30 @@ fn reveal(dir: &Path) {
 
 /// What is known about the file, laid out from the right.
 fn status(doc: &Doc, ui: &mut Ui, theme: &Theme) {
-    let f = &doc.table.format;
-    let delimiter = match f.delimiter {
-        b'\t' => "tab".into(),
-        b' ' => "space".into(),
-        c => format!("“{}”", c as char),
-    };
     let mut parts = vec![
         format!("{} rows", crate::axis::grouped(doc.table.rows as f64, 0)),
         format!("{} columns", doc.columns.len()),
-        format!("{} files", doc.joined),
-        format!("{delimiter} separated"),
     ];
-    if doc.joined == 1 {
-        parts.remove(2);
+    if doc.joined > 1 {
+        parts.push(format!("{} {}", doc.joined, if doc.several { "tables" } else { "files" }));
     }
-    if f.decimal == b',' {
-        parts.push("decimal comma".into());
-    }
-    if !f.header {
-        parts.push("no header".into());
-    }
-    if f.encoding != "UTF-8" {
-        parts.push(f.encoding.into());
+    if let Some(f) = &doc.table.format {
+        parts.push(match f.delimiter {
+            b'\t' => "tab separated".into(),
+            b' ' => "space separated".into(),
+            c => format!("“{}” separated", c as char),
+        });
+        if f.decimal == b',' {
+            parts.push("decimal comma".into());
+        }
+        if !f.header {
+            parts.push("no header".into());
+        }
+        if f.encoding != "UTF-8" {
+            parts.push(f.encoding.into());
+        }
+    } else {
+        parts.push(doc.table.source.into());
     }
     if let Some(crate::axis::XKind::Time { zone, dated: true, .. }) =
         doc.x.as_ref().filter(|x| x.zoned || doc.time.zone.is_some()).map(|x| x.kind)
@@ -1134,7 +1247,7 @@ impl eframe::App for App {
         #[cfg(not(target_arch = "wasm32"))]
         let join = false;
         if join {
-            self.open_joined(&ctx, files, None);
+            self.open_joined(&ctx, files.into_iter().map(Input::from), None);
         } else {
             self.open_all(&ctx, files, None);
         }

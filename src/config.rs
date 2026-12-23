@@ -1,4 +1,4 @@
-//! Config files (TOML) that are matched against CSV files, and app settings.
+//! Config files (TOML) that are matched against files, and app settings.
 
 use crate::{
     csv::Overrides,
@@ -12,7 +12,7 @@ use std::{
     sync::OnceLock,
 };
 
-/// Name of a config that applies to the CSV files in its folder.
+/// Name of a config that applies to the files in its folder.
 pub const LOCAL_FILE: &str = "graph-dracula.toml";
 
 /// A text, or one for each language.
@@ -557,8 +557,8 @@ pub fn config_dir() -> PathBuf {
     dir().join("configs")
 }
 
-/// All readable configs for a CSV file, and messages about unreadable ones.
-pub fn available(csv: Option<&Path>) -> (Vec<Config>, Vec<String>) {
+/// All readable configs for a file, and messages about unreadable ones.
+pub fn available(file: Option<&Path>) -> (Vec<Config>, Vec<String>) {
     let mut paths: Vec<PathBuf> = fs::read_dir(config_dir())
         .into_iter()
         .flatten()
@@ -567,7 +567,7 @@ pub fn available(csv: Option<&Path>) -> (Vec<Config>, Vec<String>) {
         .collect();
     paths.sort();
     let exists = |p: &PathBuf| if cfg!(target_arch = "wasm32") { read(p).is_ok() } else { p.is_file() };
-    if let Some(local) = csv.and_then(|p| p.parent()).map(|d| d.join(LOCAL_FILE)).filter(exists) {
+    if let Some(local) = file.and_then(|p| p.parent()).map(|d| d.join(LOCAL_FILE)).filter(exists) {
         paths.insert(0, local);
     }
     let (mut configs, mut errors) = (Vec::new(), Vec::new());
