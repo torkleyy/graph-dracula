@@ -7,6 +7,7 @@ mod config;
 mod csv;
 mod doc;
 mod draw;
+mod events;
 mod expr;
 mod gpu;
 mod icon;

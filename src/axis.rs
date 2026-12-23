@@ -251,6 +251,35 @@ pub fn x_value(kind: XKind, x: f64, step: f64, file: u8) -> String {
     }
 }
 
+/// The day of an x position, such as `14 Jun`.
+pub fn date(kind: XKind, x: f64) -> Option<String> {
+    let XKind::Time { base_ns, offset, dated: true } = kind else { return None };
+    let f = time::fields(after(base_ns + offset as i64 * 60 * SEC, x));
+    Some(format!("{} {}", f.day, time::month_name(f.month)))
+}
+
+/// A length of time in its two largest units, such as `2 h 13 min`.
+pub fn duration(seconds: f64) -> String {
+    if seconds < 1.0 {
+        let ms = seconds * 1000.0;
+        return format!("{} ms", grouped(ms, if ms < 10.0 { 1 } else { 0 }));
+    }
+    if seconds < 60.0 {
+        return format!("{} s", grouped((seconds * 10.0).round() / 10.0, (seconds.fract() > 0.05) as usize));
+    }
+    const UNITS: [(&str, u64); 4] = [("d", 86_400), ("h", 3600), ("min", 60), ("s", 1)];
+    let mut rest = seconds.round() as u64;
+    let largest = UNITS.iter().position(|(_, n)| rest >= *n).unwrap_or(3);
+    let mut parts = Vec::new();
+    for (unit, n) in UNITS.iter().skip(largest).take(2) {
+        if rest >= *n {
+            parts.push(format!("{} {unit}", rest / n));
+        }
+        rest %= n;
+    }
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +319,12 @@ mod tests {
         assert_eq!(labels(&t)[..2], ["Mar", "Apr"]);
         assert_eq!(x_value(k, 0.25, 0.01, 0), "21:30:00.250");
         assert_eq!(x_value(k, 59.9999, 1.0, 0), "21:31:00");
+    }
+
+    #[test]
+    fn durations() {
+        let of = [0.25, 4.0, 12.5, 60.0, 185.0, 7980.0, 90_000.0, 86_460.0].map(duration);
+        assert_eq!(of, ["250 ms", "4 s", "12.5 s", "1 min", "3 min 5 s", "2 h 13 min", "1 d 1 h", "1 d"]);
     }
 
     #[test]

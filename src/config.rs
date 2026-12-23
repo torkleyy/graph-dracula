@@ -90,9 +90,36 @@ pub struct Config {
     pub channels: Vec<ChannelConfig>,
     /// Tables of integer code → text.
     #[serde(rename = "lookup", skip_serializing_if = "BTreeMap::is_empty")]
-    pub lookups: BTreeMap<String, BTreeMap<String, Text>>,
+    pub lookups: BTreeMap<String, BTreeMap<String, Entry>>,
     #[serde(skip)]
     pub path: Option<PathBuf>,
+}
+
+/// What a code stands for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected a text, or a table with `text` and `detail`")]
+pub enum Entry {
+    Full {
+        text: Text,
+        /// Shown on demand, such as the cause of an error.
+        detail: Text,
+    },
+    Text(Text),
+}
+
+impl Entry {
+    pub fn text(&self) -> &Text {
+        match self {
+            Self::Text(text) | Self::Full { text, .. } => text,
+        }
+    }
+
+    pub fn detail(&self) -> Option<&Text> {
+        match self {
+            Self::Full { detail, .. } => Some(detail),
+            Self::Text(_) => None,
+        }
+    }
 }
 
 /// How to show a bit of a register.
@@ -525,6 +552,8 @@ pub struct Settings {
     /// Keep the y axes fitted to the visible x range.
     pub fit_y: bool,
     pub layout: crate::layout::Layout,
+    /// Show the list of events.
+    pub events: bool,
     /// Width of the names in the layout with a column.
     pub names_width: Option<f32>,
     /// Width and height of the window when it was closed.
@@ -605,7 +634,7 @@ mod tests {
             lookup = "errors"
             [lookup.errors]
             0x10 = "Overheat"
-            7 = { en = "Low", de = "Niedrig" }
+            7 = { text = { en = "Low", de = "Niedrig" }, detail = "Charge the battery" }
         "#;
         let c = Config::parse(src).unwrap();
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap(), c);
@@ -679,7 +708,7 @@ mod tests {
         assert!(matches!(&supply.column, Some(Names::Any(v)) if v.len() == 2));
         assert_eq!(supply.name.as_ref().unwrap().get(), "Supply");
         assert_eq!(c.channels[1].bits.len(), 2);
-        assert_eq!(c.lookups["errors"]["2"].get(), "Zwei");
+        assert_eq!(c.lookups["errors"]["2"].text().get(), "Zwei");
         assert_eq!(c.lookups["errors"].len(), 2);
 
         write("private.toml", "include = [\"own.toml\"]");
