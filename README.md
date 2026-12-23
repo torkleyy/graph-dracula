@@ -49,7 +49,8 @@ You can also drop files onto the window. Several files open as tabs.
 | --- | --- |
 | Scroll, pinch | Zoom at the pointer |
 | Drag, sideways scroll, Shift + scroll | Pan |
-| Shift + drag, right drag | Zoom to a box; a flat or narrow one selects a range |
+| Right drag, Shift + left drag | Zoom to a range of x |
+| ⌘/Ctrl + drag | Zoom to a box |
 | Double-click | Reset the plot or axis |
 | Any of these on an axis | Only that axis |
 | ⌘/Ctrl + O, W, R | Open, close, reload |
@@ -62,7 +63,8 @@ You can also drop files onto the window. Several files open as tabs.
 | Drag a name | Move the channel to another plot, or below the last for a new one |
 
 Over time, scrolling and dragging move x only, so that the lines stay in view; zoom y on its axis or with a
-box. On curves, such as force over displacement, they move both.
+box. On curves, such as force over displacement, they move both. There, right drag and Shift +
+left drag zoom to a box as well; a flat or narrow one selects a range.
 
 **View** has the layouts and themes. Hidden channels and new formulas are under **+ more** below the names in
 Tracks, and under **Channels** in the top bar in Instrument.

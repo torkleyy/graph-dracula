@@ -29,7 +29,7 @@ const STRIP: f32 = 21.0;
 const LANE_NAME: f32 = 110.0;
 /// Right of the plots if there is no right axis.
 const MARGIN: f32 = 16.0;
-/// A box thinner than this only selects a range of the longer side.
+/// On curves, a box thinner than this only selects a range of the longer side.
 const THIN: f32 = 12.0;
 /// Seconds that a jump to another view takes.
 const GLIDE: f64 = 0.18;
@@ -42,10 +42,26 @@ enum Target {
     X,
 }
 
+/// What a drag in a plot selects. It is settled when the drag starts, so that a pointer that drifts changes nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Selects {
+    XRange,
+    Box,
+    /// A box, or a range if it is flat or narrow.
+    Any,
+}
+
+#[derive(Clone, Copy)]
+struct ZoomBox {
+    target: Target,
+    from: Pos2,
+    selects: Selects,
+}
+
 /// Per-document view state that is not worth saving.
 #[derive(Default)]
 pub struct PlotState {
-    zoom_box: Option<(Target, Pos2)>,
+    zoom_box: Option<ZoomBox>,
     /// Row under the cursor; its values stand next to the names.
     pub row: Option<usize>,
     /// Channel to emphasise in the next frame, set while hovering its name.
@@ -477,7 +493,7 @@ fn interact(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_a
 }
 
 fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: Rect, target: Target, r: &Response) {
-    let (shift, scroll, pinch) = ui.input(|i| (i.modifiers.shift, i.smooth_scroll_delta(), i.zoom_delta()));
+    let (keys, scroll, pinch) = ui.input(|i| (i.modifiers, i.smooth_scroll_delta(), i.zoom_delta()));
     let moves_x = !matches!(target, Target::Y(..));
     let y_axes: Vec<(usize, Side)> = match target {
         Target::Plot(p) => vec![(p, Side::Left), (p, Side::Right)],
@@ -497,10 +513,14 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
         return;
     }
 
-    let boxed = shift && r.drag_started_by(egui::PointerButton::Primary);
+    let boxed = (keys.shift || keys.command) && r.drag_started_by(egui::PointerButton::Primary);
     if boxed || r.drag_started_by(egui::PointerButton::Secondary) {
-        let origin = ui.input(|i| i.pointer.press_origin());
-        st.zoom_box = origin.map(|o| (target, o));
+        let selects = match (x_sorted(doc), keys.command) {
+            (false, _) => Selects::Any,
+            (true, true) => Selects::Box,
+            (true, false) => Selects::XRange,
+        };
+        st.zoom_box = ui.input(|i| i.pointer.press_origin()).map(|from| ZoomBox { target, from, selects });
     }
     let d = r.drag_delta();
     if r.dragged_by(egui::PointerButton::Primary) && st.zoom_box.is_none() && d != egui::Vec2::ZERO {
@@ -522,12 +542,12 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
         }
     }
     if r.drag_stopped()
-        && let Some((t, from)) = st.zoom_box.filter(|b| b.0 == target)
+        && let Some(zoom_box) = st.zoom_box.filter(|b| b.target == target)
         && let Some(to) = r.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
     {
         st.zoom_box = None;
-        let b = Rect::from_two_pos(from, to);
-        let (in_x, in_y) = box_sides(t, b);
+        let b = Rect::from_two_pos(zoom_box.from, to);
+        let (in_x, in_y) = zoom_box.sides(b);
         if in_x || in_y {
             st.land(doc);
             st.jump = Some(View::of(doc));
@@ -577,12 +597,16 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
     }
 }
 
-/// Whether a box zooms x and y. A flat or narrow one selects a range along its longer side.
-fn box_sides(target: Target, b: Rect) -> (bool, bool) {
-    match target {
-        Target::Plot(_) => (b.width() >= THIN, b.height() >= THIN),
-        Target::X => (b.width() > 4.0, false),
-        Target::Y(..) => (false, b.height() > 4.0),
+impl ZoomBox {
+    /// Whether it zooms x and y once it spans `b`.
+    fn sides(self, b: Rect) -> (bool, bool) {
+        let (wide, high) = (b.width() > 4.0, b.height() > 4.0);
+        match (self.target, self.selects) {
+            (Target::X, _) | (Target::Plot(_), Selects::XRange) => (wide, false),
+            (Target::Y(..), _) => (false, high),
+            (Target::Plot(_), Selects::Box) => (wide && high, wide && high),
+            (Target::Plot(_), Selects::Any) => (b.width() >= THIN, b.height() >= THIN),
+        }
     }
 }
 
@@ -990,13 +1014,13 @@ fn paint_events(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, rects: &[
 }
 
 fn paint_zoom_box(st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], x_axis: Rect) {
-    let Some((target, from)) = st.zoom_box else { return };
+    let Some(zoom_box) = st.zoom_box else { return };
     let Some(to) = ui.input(|i| i.pointer.latest_pos()) else { return };
-    let b = Rect::from_two_pos(from, to);
+    let b = Rect::from_two_pos(zoom_box.from, to);
     let accent = env.theme.accent();
     let mut boxes = Vec::new();
     let (x, y) = (b.x_range().intersection(x_axis.x_range()), b.y_range());
-    match (target, box_sides(target, b)) {
+    match (zoom_box.target, zoom_box.sides(b)) {
         (Target::Plot(p), (true, true)) if p < rects.len() => boxes.push(b.intersect(rects[p].area)),
         // An x range applies to all plots, so show it on all of them.
         (_, (true, _)) => boxes.extend(rects.iter().map(|r| Rect::from_x_y_ranges(x, r.area.y_range()))),
@@ -1056,6 +1080,8 @@ mod tests {
         ctx: egui::Context,
         gpu: Arc<Mutex<Gpu>>,
         time: f64,
+        /// The keys that are held.
+        keys: Modifiers,
         doc: Doc,
         st: PlotState,
     }
@@ -1067,7 +1093,8 @@ mod tests {
             let doc = Doc::for_tests(table, Config::default());
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::theme::fonts());
-            let mut rig = Self { ctx, gpu: Arc::default(), time: 0.0, doc, st: PlotState::default() };
+            let mut rig =
+                Self { ctx, gpu: Arc::default(), time: 0.0, keys: Modifiers::NONE, doc, st: PlotState::default() };
             rig.frames(3);
             rig
         }
@@ -1075,7 +1102,8 @@ mod tests {
         fn frame(&mut self, events: Vec<Event>) {
             self.time += 0.016;
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 820.0)));
-            let raw = RawInput { time: Some(self.time), events, screen_rect, ..Default::default() };
+            let mut raw = RawInput { time: Some(self.time), events, screen_rect, ..Default::default() };
+            raw.events.insert(0, Event::ModifiersChanged(self.keys));
             let theme = Choice::Mocha.theme(true);
             let env = Env { theme, gpu: &self.gpu, fit_y: false, layout: Layout::Tracks, clean: false, doc_id: 1 };
             let (doc, st, mut column) = (&mut self.doc, &mut self.st, names::COLUMN);
@@ -1097,7 +1125,7 @@ mod tests {
         }
 
         fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
-            let modifiers = Modifiers::default();
+            let modifiers = self.keys;
             self.frame(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed, modifiers }]);
         }
     }
@@ -1135,25 +1163,51 @@ mod tests {
         assert_eq!(r.doc.view, r.doc.full_view());
     }
 
+    /// Drags from the middle of the first plot, and returns whether x and y were zoomed.
+    fn drag(r: &mut Rig, button: PointerButton, modifiers: Modifiers, by: egui::Vec2) -> (bool, bool) {
+        let (x, y) = (r.doc.view, r.doc.plots[0].axes[0].view);
+        r.keys = modifiers;
+        r.button(PLOT, button, true);
+        r.frame(vec![Event::PointerMoved(PLOT + by / 2.0)]);
+        r.frame(vec![Event::PointerMoved(PLOT + by)]);
+        assert!(r.st.zoom_box.is_some());
+        r.button(PLOT + by, button, false);
+        r.frames(30);
+        let shorter = |a: Range, b: Range| a.1 - a.0 < (b.1 - b.0) * 0.9;
+        (shorter(r.doc.view, x), shorter(r.doc.plots[0].axes[0].view, y))
+    }
+
     #[test]
-    fn boxes_zoom_and_flat_ones_select_a_range() {
-        for (height, manual) in [(100.0, true), (3.0, false)] {
+    fn a_drag_over_time_selects_what_its_button_and_keys_say() {
+        use PointerButton::{Primary, Secondary};
+        let range = [(Secondary, Modifiers::NONE), (Primary, Modifiers::SHIFT)];
+        let boxed = [(Secondary, Modifiers::COMMAND), (Primary, Modifiers::COMMAND)];
+        for height in [0.0, 11.0, 13.0, 100.0] {
+            for (button, keys) in range {
+                assert_eq!(drag(&mut Rig::new(), button, keys, vec2(100.0, height)), (true, false), "{height}");
+            }
+            for (button, keys) in boxed {
+                let zooms = height > 4.0;
+                assert_eq!(drag(&mut Rig::new(), button, keys, vec2(100.0, height)), (zooms, zooms), "{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn boxes_on_curves_zoom_and_flat_or_narrow_ones_select_a_range() {
+        for (by, zooms) in
+            [((100.0, 100.0), (true, true)), ((100.0, 3.0), (true, false)), ((3.0, 100.0), (false, true))]
+        {
             let mut r = Rig::new();
-            r.button(PLOT, PointerButton::Secondary, true);
-            r.frame(vec![Event::PointerMoved(PLOT + vec2(50.0, height / 2.0))]);
-            r.frame(vec![Event::PointerMoved(PLOT + vec2(100.0, height))]);
-            assert!(r.st.zoom_box.is_some());
-            r.button(PLOT + vec2(100.0, height), PointerButton::Secondary, false);
-            r.frames(30);
-            assert!(r.doc.view.1 - r.doc.view.0 < 15.0, "{:?}", r.doc.view);
-            assert_eq!(r.doc.plots[0].axes[0].manual, manual);
+            r.doc.x.as_mut().unwrap().sorted = false;
+            assert_eq!(drag(&mut r, PointerButton::Secondary, Modifiers::NONE, by.into()), zooms, "{by:?}");
         }
     }
 
     #[test]
     fn a_box_does_not_outlive_its_button() {
         let mut r = Rig::new();
-        r.st.zoom_box = Some((Target::Plot(0), PLOT));
+        r.st.zoom_box = Some(ZoomBox { target: Target::Plot(0), from: PLOT, selects: Selects::Any });
         r.frames(1);
         assert!(r.st.zoom_box.is_none());
     }

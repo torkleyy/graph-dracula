@@ -23,10 +23,11 @@ use web_time::Instant;
 /// In a web page, which has no folders, and whose browser keeps some shortcuts for itself.
 const WEB: bool = cfg!(target_arch = "wasm32");
 
-const MOUSE: [(&str, &str); 7] = [
+const MOUSE: [(&str, &str); 8] = [
     ("Scroll, pinch", "Zoom at the pointer"),
     ("Drag, sideways scroll", "Pan"),
-    ("Shift + drag, right drag", "Zoom to a box or a range"),
+    ("Right drag, Shift + left drag", "Zoom to a range of x"),
+    ("⌘ + drag", "Zoom to a box"),
     ("Double-click", "Reset"),
     ("Any of these on an axis", "Only that axis"),
     ("Click a name, its swatch", "Edit or hide the channel"),
@@ -571,7 +572,7 @@ impl App {
                     (key, *what)
                 });
                 let keys: Vec<_> = keys.collect();
-                let mouse = MOUSE.map(|(k, what)| (k.to_owned(), what));
+                let mouse = MOUSE.map(|(k, what)| (if is_mac() { k.to_owned() } else { k.replace('⌘', "Ctrl") }, what));
                 for (n, (name, rows)) in [("Mouse", &mouse[..]), ("Keyboard", &keys[..])].into_iter().enumerate() {
                     ui.add_space(if n > 0 { 14.0 } else { 0.0 });
                     ui.label(RichText::new(name).font(layout::semibold(15.0)).color(theme.text));
@@ -786,12 +787,15 @@ fn load(ctx: &egui::Context, path: &Path, how: Open) -> Loaded {
     rx
 }
 
-fn shortcut(key: &str) -> String {
+fn is_mac() -> bool {
     #[cfg(target_arch = "wasm32")]
-    let mac = crate::web::is_mac();
+    return crate::web::is_mac();
     #[cfg(not(target_arch = "wasm32"))]
-    let mac = cfg!(target_os = "macos");
-    if mac { format!("⌘{key}") } else { format!("Ctrl+{key}") }
+    return cfg!(target_os = "macos");
+}
+
+fn shortcut(key: &str) -> String {
+    if is_mac() { format!("⌘{key}") } else { format!("Ctrl+{key}") }
 }
 
 fn reveal(dir: &Path) {
