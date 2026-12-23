@@ -18,6 +18,7 @@ mod script;
 mod series;
 mod theme;
 mod time;
+mod watch;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -58,7 +59,7 @@ fn main() -> eframe::Result {
         }
     }
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1280.0, 820.0])
+        .with_inner_size(config::Settings::load().window.unwrap_or([1280.0, 820.0]))
         .with_min_inner_size([560.0, 360.0])
         .with_icon(icon())
         .with_drag_and_drop(true);

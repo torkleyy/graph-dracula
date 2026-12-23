@@ -13,8 +13,9 @@ A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Li
   labelled blocks, and sparse comments become markers.
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
-- **Three layouts**: Tracks with names and values beside each plot, Paper with legends in the plots, and
-  Instrument with large readouts.
+- **Two layouts**: Tracks with names and values beside each plot, and Instrument with large readouts.
+- **Follows the file.** When it changes, the plots update and keep your zoom and arrangement.
+- **Copies the view as an image**, ready to paste into a chat or a report.
 - **Catppuccin** themes: Latte, Frappé, Macchiato and Mocha, or following the system.
 
 ## Install
@@ -40,22 +41,24 @@ You can also drop files onto the window. Several files open as tabs.
 
 | Input | Action |
 | --- | --- |
-| Left drag | Pan |
-| Right drag | Zoom to a box |
-| Shift + right drag | Zoom to a range on x only |
 | Scroll, pinch | Zoom at the pointer |
-| Shift + scroll | Zoom x only |
-| Sideways scroll | Pan x |
-| Any of these on an axis | Only that axis |
+| Drag, sideways scroll, Shift + scroll | Pan |
+| Shift + drag, right drag | Zoom to a box; a flat or narrow one selects a range |
 | Double-click | Reset the plot or axis |
+| Any of these on an axis | Only that axis |
 | ⌘/Ctrl + O, W, R | Open, close, reload |
+| ⌘/Ctrl + S, C | Save the view as a config, copy it as an image |
 | ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
+| Ctrl + Tab | Next file, with Shift the previous one |
 | Click a name | Edit the channel: colour, formula, unit, style, axis |
 | Click a swatch | Show or hide the channel |
 | Drag a name | Move the channel to another plot, or below the last for a new one |
 
+Over time, scrolling and dragging move x only, so that the lines stay in view; zoom y on its axis or with a
+box. On curves, such as force over displacement, they move both.
+
 **View** has the layouts and themes. Hidden channels and new formulas are under **+ more** below the names in
-Tracks, and under **Channels** in the top bar in the other layouts.
+Tracks, and under **Channels** in the top bar in Instrument.
 
 ## Configs
 

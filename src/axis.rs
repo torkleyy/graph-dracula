@@ -35,19 +35,22 @@ pub fn number_ticks(lo: f64, hi: f64, max: f64) -> Vec<Tick> {
     }
     let s = step(span, max);
     let first = (lo / s).ceil();
+    let far = lo.abs().max(hi.abs());
     (0..200)
         .map(|i| (first + i as f64) * s)
         .take_while(|v| *v <= hi)
         // The sum of -0.3 and 0.3 should read 0, not 5e-17.
         .map(|v| if v.abs() < s * 1e-6 { 0.0 } else { v })
-        .map(|at| Tick { at, label: tick_label(at, s), sub: None })
+        .map(|at| Tick { at, label: tick_label(at, s, far), sub: None })
         .collect()
 }
 
-fn tick_label(v: f64, step: f64) -> String {
-    let big = v.abs().max(step);
-    if big >= 1e7 || (big < 1e-4 && v != 0.0) {
-        return exponent(v, 3);
+/// `far` is the largest value on the axis, so that all its labels have the same form.
+fn tick_label(v: f64, step: f64, far: f64) -> String {
+    if (far >= 1e7 && step >= 1e4) || far < 1e-3 {
+        // Enough digits to tell neighbours apart.
+        let digits = ((far / step).log10().floor() + 1.0).clamp(0.0, 12.0) as usize;
+        return if v == 0.0 { "0".into() } else { exponent(v, digits) };
     }
     let decimals = (-step.log10().floor()).clamp(0.0, 9.0) as usize;
     grouped(v, decimals)
@@ -219,11 +222,11 @@ fn month_ticks(lo: f64, hi: f64, day0: i64, shift: f64, max: f64) -> Vec<Tick> {
     out
 }
 
-/// The full x position for tooltips, with sub-seconds only if the data needs them.
-pub fn x_value(kind: XKind, x: f64, step: f64) -> String {
+/// The x position without the date, with sub-seconds only if the data needs them. `file` is the number of decimals there.
+pub fn x_value(kind: XKind, x: f64, step: f64, file: u8) -> String {
     match kind {
         XKind::Number if step >= 1.0 && step.fract() == 0.0 && x.fract() == 0.0 => value(x, Some(0), 0, step),
-        XKind::Number => value(x, None, 6, step.max(x.abs() * 1e-6) * 10.0),
+        XKind::Number => value(x, None, file, step.max(x.abs() * 1e-6) * 10.0),
         XKind::Time { base_ns, offset, dated } => {
             let decimals =
                 if step >= 1.0 || step <= 0.0 { 0 } else { (-step.log10().floor() + 1.0).clamp(3.0, 9.0) as u32 };
@@ -231,13 +234,9 @@ pub fn x_value(kind: XKind, x: f64, step: f64) -> String {
             let ns = base_ns + offset as i64 * 60 * SEC + (x * SEC as f64).round() as i64;
             let ns = (ns + unit / 2).div_euclid(unit) * unit;
             let f = time::fields(ns);
-            let mut s = String::new();
-            if dated {
-                s = format!("{:04}-{:02}-{:02} ", f.year, f.month, f.day);
-            }
             // Elapsed times may exceed a day.
             let hour = if dated { f.hour } else { f.hour + ns.div_euclid(DAY) * 24 };
-            s += &format!("{hour:02}:{:02}:{:02}", f.min, f.sec);
+            let mut s = format!("{hour:02}:{:02}:{:02}", f.min, f.sec);
             if decimals > 0 {
                 s += &format!(".{:0w$}", f.ns / unit, w = decimals as usize);
             }
@@ -261,7 +260,11 @@ mod tests {
             labels(&number_ticks(0.0, 20_000.0, 4.0)),
             ["0", "5000", "10\u{a0}000", "15\u{a0}000", "20\u{a0}000"]
         );
-        assert_eq!(labels(&number_ticks(0.0, 3e8, 3.0)), ["0e0", "1e8", "2e8", "3e8"]);
+        assert_eq!(labels(&number_ticks(0.0, 3e8, 3.0)), ["0", "1e8", "2e8", "3e8"]);
+        assert_eq!(labels(&number_ticks(-1e-6, 1e-6, 4.0)), ["-1e-6", "-5e-7", "0", "5e-7", "1e-6"]);
+        // Far from zero, neighbours still differ.
+        assert_eq!(labels(&number_ticks(2e7, 2e7 + 2.0, 2.0))[..2], ["20\u{a0}000\u{a0}000", "20\u{a0}000\u{a0}001"]);
+        assert_eq!(labels(&number_ticks(1.7e9, 1.7e9 + 2e6, 2.0))[..2], ["1.7e9", "1.701e9"]);
         assert!(number_ticks(1.0, 1.0, 5.0).is_empty());
     }
 
@@ -279,8 +282,8 @@ mod tests {
         assert_eq!(labels(&t)[..2], [":00.2", ":00.3"]);
         let t = x_ticks(k, 0.0, 200.0 * 86_400.0, 8.0);
         assert_eq!(labels(&t)[..2], ["Mar", "Apr"]);
-        assert_eq!(x_value(k, 0.25, 0.01), "2025-02-11 21:30:00.250");
-        assert_eq!(x_value(k, 59.9999, 1.0), "2025-02-11 21:31:00");
+        assert_eq!(x_value(k, 0.25, 0.01, 0), "21:30:00.250");
+        assert_eq!(x_value(k, 59.9999, 1.0, 0), "21:31:00");
     }
 
     #[test]
@@ -290,7 +293,7 @@ mod tests {
         assert_eq!(value(f64::NAN, None, 3, 1.0), "–");
         assert_eq!(value(-0.0001, None, 6, 5000.0), "0.0");
         assert_eq!(value(1234567.0, Some(0), 0, 1.0), "1\u{a0}234\u{a0}567");
-        assert_eq!(x_value(XKind::Number, 525.0, 1.0), "525");
-        assert_eq!(x_value(XKind::Number, 0.525, 0.005), "0.52500");
+        assert_eq!(x_value(XKind::Number, 525.0, 1.0, 0), "525");
+        assert_eq!(x_value(XKind::Number, 0.525, 0.005, 3), "0.525");
     }
 }

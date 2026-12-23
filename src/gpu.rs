@@ -50,8 +50,6 @@ pub struct Scene {
     pub lines: Vec<Line>,
     pub fills: Vec<Fill>,
     pub blocks: Vec<Block>,
-    /// Corner radius of the plot.
-    pub radius: f32,
 }
 
 struct Target {
@@ -210,14 +208,10 @@ void main() {
 
 const COPY_FS: &str = "
 uniform sampler2D layer;
-uniform vec2 size;
-uniform float radius;
 in vec2 uv;
 out vec4 result;
 void main() {
-    vec2 q = abs(uv - 0.5) * size - size * 0.5 + radius;
-    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
-    result = texture(layer, uv) * clamp(0.5 - d, 0.0, 1.0);
+    result = texture(layer, uv);
 }";
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -482,8 +476,6 @@ impl Gpu {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(layer.target.texture));
             gl.uniform_1_i32(gl.get_uniform_location(pipeline.copy, "layer").as_ref(), 0);
-            gl.uniform_2_f32(gl.get_uniform_location(pipeline.copy, "size").as_ref(), w as f32, h as f32);
-            gl.uniform_1_f32(gl.get_uniform_location(pipeline.copy, "radius").as_ref(), scene.radius);
             gl.bind_vertex_array(Some(pipeline.empty_vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 

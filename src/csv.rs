@@ -754,6 +754,9 @@ fn decode(bytes: &[u8]) -> (Cow<'_, [u8]>, &'static str) {
 
 pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
     let (data, encoding) = decode(bytes);
+    if data[..data.len().min(4096)].contains(&0) {
+        return Err("This is not a text file.".into());
+    }
     let l = sniff(&data, overrides, encoding)?;
     let body = &data[l.data_start.min(data.len())..];
     let (mut columns, rows) = parse_columns(body, &l.format, &l.kinds);
@@ -915,6 +918,11 @@ mod tests {
         }
         let t = load_str(&s);
         assert!(matches!(t.columns[1].data, Data::Text { .. }));
+    }
+
+    #[test]
+    fn binary_input_is_an_error() {
+        assert!(load(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", &Default::default()).is_err());
     }
 
     #[test]

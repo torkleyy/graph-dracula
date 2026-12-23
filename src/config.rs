@@ -306,6 +306,8 @@ pub struct Settings {
     pub layout: crate::layout::Layout,
     /// Width of the names in the layout with a column.
     pub names_width: Option<f32>,
+    /// Width and height of the window when it was closed.
+    pub window: Option<[f32; 2]>,
     pub recent: Vec<PathBuf>,
 }
 
@@ -337,6 +339,12 @@ mod tests {
     fn globs() {
         assert!(glob("*.csv", "Log.CSV") && glob("a*b?d", "aXXbcd") && glob("*", ""));
         assert!(!glob("a*b", "abc") && !glob("", "x") && glob("temp*", "Temp °C"));
+    }
+
+    #[test]
+    fn settings_of_older_versions_load() {
+        let s: Settings = toml::from_str("theme = \"mocha\"\nlayout = \"paper\"").unwrap();
+        assert!(s.theme == crate::theme::Choice::Mocha && s.layout == crate::layout::Layout::Tracks);
     }
 
     #[test]

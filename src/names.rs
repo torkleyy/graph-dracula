@@ -1,6 +1,6 @@
-//! The names of the channels: next to the plots, on top of them or above them, depending on the
-//! layout. A swatch shows or hides its channel, a click on a name opens the editor, and dragging a
-//! name moves the channel to another plot.
+//! The names of the channels: next to the plots or above them, depending on the layout. A swatch
+//! shows or hides its channel, a click on a name opens the editor, and dragging a name moves the
+//! channel to another plot.
 
 use crate::{
     config::{Side, Style},
@@ -23,6 +23,10 @@ pub struct State {
     edited: Option<(usize, Pos2)>,
     /// Opened in this frame: a tap on a trackpad may press and release in one.
     opened: bool,
+    /// The formula in the editor is new and waits for input.
+    typing: bool,
+    /// A new formula, which goes away if it stays empty.
+    fresh: Option<usize>,
     /// The editor opens beside names left of this and below others.
     pub beside: f32,
     /// Closed by the current press, which must not open it again.
@@ -40,12 +44,15 @@ impl State {
 
     fn open(&mut self, i: usize, at: Pos2) {
         (self.edited, self.opened, self.uses) = (Some((i, at)), true, None);
+        self.bits.0 = None;
     }
 }
 
 /// Width of the column at first.
 pub const COLUMN: f32 = 236.0;
 const ROW: f32 = 23.0;
+/// Width of the card with the settings of a channel.
+const EDITOR: f32 = 270.0;
 
 pub fn cut(ui: &Ui, text: String, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
@@ -59,9 +66,10 @@ fn lines_on(doc: &Doc, p: usize, side: Side) -> Vec<usize> {
     (0..doc.channels.len()).filter(|i| on(&doc.channels[*i])).collect()
 }
 
-fn swatch(ui: &Ui, theme: &Theme, c: &Channel, at: Pos2, size: f32) {
+/// `fresh` is a formula that waits for its text, which is no error yet.
+fn swatch(ui: &Ui, theme: &Theme, c: &Channel, at: Pos2, size: f32, fresh: bool) {
     let r = Rect::from_center_size(at, vec2(size, size));
-    if c.error().is_some() {
+    if c.error().is_some() && !fresh {
         ui.painter().text(at, Align2::CENTER_CENTER, "!", semibold(13.0), theme.error());
     } else if c.visible {
         ui.painter().rect_filled(r, size / 3.0, theme.ink(c.ink));
@@ -123,58 +131,21 @@ pub fn react(
     hovered
 }
 
-// ---------------------------------------------------------------- Paper
-
-/// Names on translucent cards in the corners of the plot.
-pub fn legend(doc: &mut Doc, st: &mut PlotState, ui: &Ui, theme: &Theme, p: usize, r: &PlotRects) {
-    const ROW: f32 = 19.0;
-    let t = Layout::Paper.tones(theme);
-    let painter = ui.painter().clone();
-    for side in [Side::Left, Side::Right] {
-        let members = lines_on(doc, p, side);
-        let room = ((r.lines.height() - 24.0) / ROW).max(1.0) as usize;
-        if members.is_empty() || r.lines.height() < 20.0 {
-            continue;
-        }
-        let shown = if members.len() > room { room.saturating_sub(1).max(1) } else { members.len() };
-        let mut names: Vec<_> = members[..shown]
-            .iter()
-            .map(|i| {
-                let c = &doc.channels[*i];
-                let color = if c.visible { theme.text } else { theme.overlay };
-                (cut(ui, c.name.clone(), FontId::proportional(12.0), color, r.lines.width() * 0.4), color)
-            })
-            .collect();
-        if shown < members.len() {
-            let more = format!("+{}", members.len() - shown);
-            names.push((painter.layout_no_wrap(more, FontId::proportional(12.0), theme.overlay), theme.overlay));
-        }
-        let width = names.iter().map(|g| g.0.size().x).fold(0.0, f32::max) + 34.0;
-        let min = match side {
-            Side::Left => r.area.left_top() + vec2(8.0, 8.0),
-            Side::Right => r.area.right_top() + vec2(-8.0 - width, 8.0),
-        };
-        let card = Rect::from_min_size(min, vec2(width, ROW * names.len() as f32 + 8.0));
-        painter.rect(card, 6.0, t.plot.gamma_multiply(0.86), Stroke::new(1.0, t.edge), StrokeKind::Inside);
-        for (n, (name, color)) in names.into_iter().enumerate() {
-            let row = Rect::from_min_size(card.min + vec2(4.0, 4.0 + ROW * n as f32), vec2(width - 8.0, ROW));
-            if n < shown {
-                let i = members[n];
-                let at = pos2(row.left() + 9.0, row.center().y);
-                if react(doc, st, ui, row, Some(at), ("legend", i), i) {
-                    painter.rect_filled(row, 4.0, t.grid);
-                }
-                swatch(ui, theme, &doc.channels[i], at, 8.0);
-            }
-            painter.galley(pos2(row.left() + 19.0, row.center().y - name.size().y / 2.0), name, color);
-        }
-    }
-}
-
 // ---------------------------------------------------------------- Tracks
 
 /// One plot's part of the column: lines from the top, lanes next to their lane.
-pub fn track(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, p: usize, r: &PlotRects, x: Rangef) {
+/// `rest` is the row to show while the pointer is elsewhere.
+#[allow(clippy::too_many_arguments)]
+pub fn track(
+    doc: &mut Doc,
+    st: &mut PlotState,
+    ui: &mut Ui,
+    theme: &Theme,
+    p: usize,
+    r: &PlotRects,
+    x: Rangef,
+    rest: Option<usize>,
+) {
     let on_lane = |i: usize| r.lanes.iter().any(|l| l.0 == i);
     let list: Vec<usize> = (0..doc.channels.len()).filter(|i| doc.channels[*i].on(p) && !on_lane(*i)).collect();
     let space = Rect::from_x_y_ranges(x, r.area.top() - 2.0..=r.lines.bottom().max(r.area.top() - 2.0));
@@ -182,12 +153,13 @@ pub fn track(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, p: u
         // Rows move closer before they need to scroll.
         let height = (space.height() / list.len() as f32).clamp(18.0, ROW);
         ui.scope_builder(UiBuilder::new().max_rect(space).id_salt(("track", p)), |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let scroll = egui::ScrollArea::vertical().auto_shrink(false).min_scrolled_height(0.0);
+            scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for i in list {
                     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
                     if ui.is_rect_visible(row) {
-                        track_row(doc, st, ui, theme, i, None, row);
+                        track_row(doc, st, ui, theme, i, None, row, rest);
                     }
                 }
             });
@@ -196,23 +168,35 @@ pub fn track(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, p: u
     for (i, k, lane) in &r.lanes {
         // Hiding a channel in this frame takes its lanes away.
         let Some(bit) = doc.channels[*i].shown().map(|c| c.lanes[*k].bit) else { continue };
-        track_row(doc, st, ui, theme, *i, Some(bit), Rect::from_x_y_ranges(x, lane.y_range()));
+        track_row(doc, st, ui, theme, *i, Some(bit), Rect::from_x_y_ranges(x, lane.y_range()), rest);
     }
 }
 
 /// `lane` is set for a row next to a lane and then holds its bit, if it shows one.
-fn track_row(doc: &mut Doc, st: &mut PlotState, ui: &Ui, theme: &Theme, i: usize, lane: Option<Option<u8>>, row: Rect) {
+#[allow(clippy::too_many_arguments)]
+fn track_row(
+    doc: &mut Doc,
+    st: &mut PlotState,
+    ui: &Ui,
+    theme: &Theme,
+    i: usize,
+    lane: Option<Option<u8>>,
+    row: Rect,
+    rest: Option<usize>,
+) {
     let painter = ui.painter();
     let dot = pos2(row.left() + 12.0, row.center().y);
     let bit = lane.flatten();
     if react(doc, st, ui, row, Some(dot), ("track", i, bit), i) {
         painter.rect_filled(row, 6.0, Layout::Tracks.tones(theme).edge.gamma_multiply(0.7));
+    } else if st.near == Some(i) && bit.is_none() {
+        painter.rect_filled(row, 6.0, Layout::Tracks.tones(theme).edge.gamma_multiply(0.4));
     }
     let c = &doc.channels[i];
     let v = st.row.filter(|_| c.shown().is_some()).map(|row| c.at(row));
     let set = bit.zip(v).is_some_and(|(b, v)| !v.is_nan() && v as i64 as u64 >> b & 1 == 1);
     match lane {
-        None => swatch(ui, theme, c, dot, 9.0),
+        None => swatch(ui, theme, c, dot, 9.0, st.names.fresh == Some(i) && c.is_blank()),
         // Without the pointer on a plot, there is no value to show.
         Some(Some(_)) if !set && v.is_some() => {
             painter.circle_stroke(dot, 2.5, Stroke::new(1.2, theme.surface2));
@@ -222,10 +206,12 @@ fn track_row(doc: &mut Doc, st: &mut PlotState, ui: &Ui, theme: &Theme, i: usize
         }
     }
     let mut right = row.right() - 8.0;
-    if let Some(v) = v.filter(|_| bit.is_none()) {
-        let g = cut(ui, describe(doc, c, v), medium(12.5), theme.text, row.width() * 0.5);
+    let resting = rest.filter(|_| c.shown().is_some() && c.style != Style::Events).map(|row| c.at(row));
+    if let Some(value) = v.or(resting).filter(|_| bit.is_none()) {
+        let color = if v.is_some() { theme.text } else { theme.overlay };
+        let g = cut(ui, describe(doc, c, value), medium(12.5), color, row.width() * 0.5);
         right -= g.size().x;
-        painter.galley(pos2(right, row.center().y - g.size().y / 2.0), g, theme.text);
+        painter.galley(pos2(right, row.center().y - g.size().y / 2.0), g, color);
         right -= 8.0;
     }
     let name = bit.map_or_else(|| c.name.clone(), |b| bit_label(c, b));
@@ -247,6 +233,7 @@ pub fn foot(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, r: Re
             let hidden = doc.channels.iter().filter(|c| !c.visible).count();
             let text = if hidden > 0 { format!("+ {hidden} more") } else { "+ Add".to_owned() };
             menu(doc, st, ui, theme, &text, false);
+            ui.label(egui::RichText::new("x axis").color(theme.overlay));
             x_picker(doc, ui);
         });
     });
@@ -286,7 +273,8 @@ pub fn readouts(
                 if !c.visible {
                     continue;
                 }
-                let name = cut(ui, c.name.clone(), medium(12.0), theme.subtext, 220.0);
+                let tone = if st.near == Some(i) { theme.text } else { theme.subtext };
+                let name = cut(ui, c.name.clone(), medium(12.0), tone, 220.0);
                 let text = describe(doc, c, st.row.or(rest).map_or(f64::NAN, |row| c.at(row)));
                 // Large values have the same space between their digits.
                 let split = text.strip_suffix(c.unit.as_str()).and_then(|v| v.strip_suffix('\u{a0}'));
@@ -318,7 +306,8 @@ pub fn readouts(
         let at = pos2(x + 4.0, top + name.size().y / 2.0);
         let rect = Rect::from_min_size(pos2(x, top), vec2(width, r.header.height() - 14.0));
         react(doc, st, ui, rect, Some(at), ("readout", i), i);
-        swatch(ui, theme, &doc.channels[i], at, 8.0);
+        let fresh = st.names.fresh == Some(i) && doc.channels[i].is_blank();
+        swatch(ui, theme, &doc.channels[i], at, 8.0, fresh);
         let line = |g: &Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.glyphs.first().map_or(0.0, |g| g.pos.y));
         let (name_width, name_line) = (name.size().x, line(&name));
         painter.galley(pos2(x + 14.0, top), name, theme.subtext);
@@ -400,7 +389,7 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
                         st.focus = Some(i);
                     }
                 }
-                swatch(ui, theme, c, pos2(row.left() + 13.0, row.center().y), 9.0);
+                swatch(ui, theme, c, pos2(row.left() + 13.0, row.center().y), 9.0, false);
                 let color = if c.visible { theme.text } else { theme.subtext };
                 let g = cut(ui, c.name.clone(), FontId::proportional(13.0), color, row.width() - 72.0);
                 ui.painter().galley(pos2(row.left() + 26.0, row.center().y - g.size().y / 2.0), g, color);
@@ -412,6 +401,7 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
         ui.separator();
         if ui.button("New formula …").on_hover_text("Add a channel computed from others").clicked() {
             edit = Some(doc.add_computed());
+            (st.names.typing, st.names.fresh) = (true, edit);
             doc.refresh();
         }
         if all {
@@ -527,6 +517,8 @@ pub fn drop_target(doc: &mut Doc, ui: &Ui, theme: &Theme, bands: &[Rect], below:
 /// The card with the settings of the channel that was clicked.
 pub fn editor(doc: &mut Doc, st: &mut State, ui: &Ui, theme: &Theme, layout: Layout) {
     let ctx = ui.ctx();
+    // A tap on another name moves the editor there at once.
+    drop_blank(doc, st);
     let popup = Popup::is_any_open(ctx);
     let opened = std::mem::take(&mut st.opened);
     let pressed = ctx.input(|i| i.pointer.any_pressed()) && !opened;
@@ -542,7 +534,7 @@ pub fn editor(doc: &mut Doc, st: &mut State, ui: &Ui, theme: &Theme, layout: Lay
     let area = egui::Area::new(Id::unique("editor")).order(egui::Order::Middle).fixed_pos(at).constrain(true);
     let r = area.show(ctx, |ui| {
         frame.show(ui, |ui| {
-            ui.set_width(258.0);
+            ui.set_width(EDITOR);
             // Fields need to be told apart from the card.
             ui.visuals_mut().text_edit_bg_color = Some(layout.tones(theme).window);
             ui.visuals_mut().widgets.inactive.weak_bg_fill = layout.tones(theme).window;
@@ -556,6 +548,20 @@ pub fn editor(doc: &mut Doc, st: &mut State, ui: &Ui, theme: &Theme, layout: Lay
         st.edited = None;
         st.dismissed = pressed.then_some(i);
     }
+    drop_blank(doc, st);
+}
+
+/// Deletes a new formula that the editor has left without a text.
+fn drop_blank(doc: &mut Doc, st: &mut State) {
+    let edited = st.edited.map(|e| e.0);
+    let Some(i) = st.fresh.filter(|i| edited != Some(*i)) else { return };
+    st.fresh = None;
+    if doc.channels.get(i).is_some_and(Channel::is_blank) {
+        doc.delete(i);
+        if let Some(e) = st.edited.as_mut().filter(|e| e.0 > i) {
+            e.0 -= 1;
+        }
+    }
 }
 
 fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme) {
@@ -564,7 +570,6 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
     let mut move_to = None;
     let mut delete = false;
     let mut remove = false;
-    let mut hide = false;
     let mut name = doc.channels[i].name.clone();
     let mut renamed = false;
     let lookups: Vec<String> = doc.lookup_names().cloned().collect();
@@ -608,7 +613,11 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
 
     if let Source::Formula(f) = &mut doc.channels[i].source {
         let edit = TextEdit::multiline(f).desired_rows(2).desired_width(f32::INFINITY).hint_text("e.g. outlet - inlet");
-        recompute |= ui.add(edit).on_hover_text(expr::HELP).changed();
+        let r = ui.add(edit);
+        if std::mem::take(&mut st.typing) {
+            r.request_focus();
+        }
+        recompute |= r.on_hover_text(expr::HELP).changed();
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("insert").selected_text("Insert channel").width(150.0).show_ui(ui, |ui| {
                 for name in &others {
@@ -622,27 +631,29 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
                 }
             });
         });
-        if let Some(e) = doc.channels[i].error() {
+        let waiting = st.fresh == Some(i) && doc.channels[i].is_blank();
+        if let Some(e) = doc.channels[i].error().filter(|_| !waiting) {
             ui.colored_label(theme.error(), e);
         }
     }
 
     let c = &mut doc.channels[i];
-    egui::Grid::new("fields").num_columns(4).spacing(vec2(8.0, 5.0)).show(ui, |ui| {
+    const FIELD: f32 = 78.0;
+    egui::Grid::new("fields").num_columns(4).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
         ui.label("Style");
         let current = Style::ALL.iter().find(|s| s.0 == c.style).map_or("", |s| s.1);
-        egui::ComboBox::from_id_salt("style").selected_text(current).width(58.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("style").selected_text(current).width(FIELD).show_ui(ui, |ui| {
             for (s, name) in Style::ALL {
                 recompute |= ui.selectable_value(&mut c.style, s, name).changed();
             }
         });
         ui.label("Unit");
-        ui.add(TextEdit::singleline(&mut c.unit).desired_width(56.0));
+        redraw |= ui.add(TextEdit::singleline(&mut c.unit).desired_width(FIELD)).changed();
         ui.end_row();
 
         ui.label("Plot");
         let current = c.plot.map_or("–".to_owned(), |p| (p + 1).to_string());
-        egui::ComboBox::from_id_salt("plot").selected_text(current).width(58.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("plot").selected_text(current).width(FIELD).show_ui(ui, |ui| {
             for p in 0..plot_count {
                 if ui.selectable_label(c.plot == Some(p), format!("Plot {}", p + 1)).clicked() {
                     move_to = Some(p);
@@ -662,10 +673,11 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
         }
         ui.end_row();
 
-        if !lookups.is_empty() {
+        // Texts for codes; on a line they would only be noise.
+        if !lookups.is_empty() && (!c.style.on_axis() || c.lookup.is_some()) {
             ui.label("Lookup");
             let current = c.lookup.clone().unwrap_or_else(|| "None".into());
-            egui::ComboBox::from_id_salt("lookup").selected_text(current).width(58.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("lookup").selected_text(current).width(FIELD).truncate().show_ui(ui, |ui| {
                 redraw |= ui.selectable_value(&mut c.lookup, None, "None").changed();
                 for l in &lookups {
                     redraw |= ui.selectable_value(&mut c.lookup, Some(l.clone()), l).changed();
@@ -693,7 +705,6 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let c = &doc.channels[i];
-        hide = ui.button(if c.visible { "Hide" } else { "Show" }).clicked();
         if matches!(c.source, Source::Formula(_)) {
             delete = ui.button("Delete").clicked();
         } else {
@@ -701,9 +712,7 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
         }
     });
 
-    if hide {
-        toggle(doc, i);
-    } else if remove {
+    if remove {
         (doc.channels[i].plot, doc.channels[i].visible) = (None, false);
         st.edited = None;
         doc.prune();
