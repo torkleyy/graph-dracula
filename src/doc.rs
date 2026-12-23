@@ -8,7 +8,9 @@ use crate::{
     },
     csv::{Data, Table},
     expr::{self, Expr, Scope},
-    formats, join, par,
+    formats,
+    join::{self, Share},
+    par,
     series::{self, Runs, Series},
     theme::Ink,
     time::{self, Backwards, SEC, Stamp, Zone},
@@ -225,8 +227,8 @@ pub struct Doc {
     pub columns: Vec<String>,
     /// How many files the rows are from.
     pub joined: usize,
-    /// Columns of joined files whose empty cells only stand for rows of the other files.
-    patchy: Vec<bool>,
+    /// What each column has of the rows of joined files.
+    shares: Vec<Share>,
     stats: Vec<Stats>,
     pub x: Option<XAxis>,
     pub channels: Vec<Channel>,
@@ -327,7 +329,7 @@ fn tokens(name: &str) -> Vec<String> {
     split.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_owned).collect()
 }
 
-fn names_time(name: &str) -> bool {
+pub fn names_time(name: &str) -> bool {
     const WORDS: [&str; 12] = [
         "time",
         "timestamp",
@@ -466,7 +468,17 @@ pub fn axis_of(t: &Table, x: Option<&str>) -> join::Axis {
     let wanted = x.and_then(|x| config::find_columns(x, &names).first().copied());
     let Some(source) = wanted.map(XSource::Column).or_else(|| detect_x(t, &stats)) else { return join::Axis::Other };
     match (times(t, &stats, source), source) {
-        (Ok(Some(times)), _) if times.dated => join::Axis::Times(times.ns),
+        (Ok(Some(Times { ns, offset, dated: true })), _) => {
+            let from = match source {
+                XSource::Row => (Vec::new(), None),
+                XSource::DateClock(d, c) => (vec![d, c], None),
+                XSource::Column(i) if matches!(t.columns[i].data, Data::Number(_)) => {
+                    (vec![i], epoch_scale(&names[i], &stats[i]))
+                }
+                XSource::Column(i) => (vec![i], None),
+            };
+            join::Axis::Times(join::Times { ns, offset, from })
+        }
         (Ok(None), XSource::Column(i)) if stats[i].increasing => join::Axis::Rising(names[i].clone()),
         _ => join::Axis::Other,
     }
@@ -474,6 +486,20 @@ pub fn axis_of(t: &Table, x: Option<&str>) -> join::Axis {
 
 fn statistics(t: &Table) -> Vec<Stats> {
     par::map(t.columns.len(), |i| Stats::new(plain_values(&t.columns[i].data).map_or(&[], |v| v)))
+}
+
+/// Lets the time go on wherever a clock was set back, and tells so.
+pub fn go_on(ns: &mut [i64]) -> (Vec<time::Jump>, Option<String>) {
+    let seconds: Vec<f64> = ns.iter().map(|v| v.abs_diff(ns[0]) as f64 / SEC as f64).collect();
+    let jumps = time::go_on(ns, (median_step(&seconds) * SEC as f64) as i64);
+    let note = jumps.first().map(|first| {
+        let by = axis::duration((first.by as f64 / SEC as f64).round());
+        match jumps.len() {
+            1 => format!("The clock was set back by {by}; time goes on there"),
+            n => format!("The clock was set back {n} times, first by {by}; time goes on there"),
+        }
+    });
+    (jumps, note)
 }
 
 fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Result<XAxis, String> {
@@ -535,14 +561,8 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Re
     if x.turned {
         let mut kept: Vec<i64> = keep.iter().map(|i| ns[*i as usize]).collect();
         if time.backwards.unwrap_or_else(|| time::choose(&kept, dated)) == Backwards::Continue {
-            let seconds: Vec<f64> = kept.iter().map(|v| v.abs_diff(kept[0]) as f64 / SEC as f64).collect();
-            jumps = time::go_on(&mut kept, (median_step(&seconds) * SEC as f64) as i64);
+            (jumps, x.note) = go_on(&mut kept);
             keep.iter().zip(kept).for_each(|(i, v)| ns[*i as usize] = v);
-            let by = axis::duration((jumps[0].by as f64 / SEC as f64).round());
-            x.note = Some(match jumps.len() {
-                1 => format!("The clock was set back by {by}; time goes on there"),
-                n => format!("The clock was set back {n} times, first by {by}; time goes on there"),
-            });
             ordered = true;
         }
     }
@@ -679,6 +699,8 @@ pub enum Open {
     /// The one that matches best.
     Matching,
     Config(PathBuf),
+    /// Without a config.
+    Automatic,
     /// The file was open already.
     Again(Box<Arrangement>),
 }
@@ -695,6 +717,19 @@ impl From<PathBuf> for Input {
     fn from(path: PathBuf) -> Self {
         Self { path, parts: Vec::new() }
     }
+}
+
+/// The files, with those that are in folders among them.
+pub fn with_folders(inputs: &[Input]) -> std::io::Result<Vec<Input>> {
+    let mut all: Vec<Input> = Vec::new();
+    for input in inputs {
+        let of_folder = if input.path.is_dir() { tables_in(&input.path)? } else { Vec::new() };
+        let files = if input.path.is_dir() { Vec::new() } else { vec![input.clone()] };
+        let files = files.into_iter().chain(of_folder.into_iter().map(Input::from));
+        let files: Vec<_> = files.filter(|f| !all.contains(f)).collect();
+        all.extend(files);
+    }
+    Ok(all)
 }
 
 /// The reason in plain words.
@@ -714,6 +749,7 @@ impl Open {
         Ok(match self {
             Open::Matching => config::choose(configs, file, columns).cloned().unwrap_or_default(),
             Open::Config(p) => Config::load(p)?,
+            Open::Automatic => Config::default(),
             Open::Again(a) => a.config.clone(),
         })
     }
@@ -752,18 +788,15 @@ impl Doc {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_files(inputs: &[Input], join: bool, how: &Open) -> Result<Vec<Self>, Failure> {
         let start = Instant::now();
-        let listed: Vec<Input>;
-        let inputs = match inputs {
-            [folder] if folder.path.is_dir() => {
-                listed = tables_in(&folder.path).map_err(explain)?.into_iter().map(Input::from).collect();
-                if listed.is_empty() {
-                    return Err("This folder has no files with tables.".to_owned().into());
-                }
-                &listed
-            }
-            [input] if !join => return Self::open(input, how),
-            _ => inputs,
-        };
+        if let ([input], false) = (inputs, join)
+            && !input.path.is_dir()
+        {
+            return Self::open(input, how);
+        }
+        let inputs = with_folders(inputs).map_err(explain)?;
+        if inputs.is_empty() {
+            return Err("This folder has no files with tables.".to_owned().into());
+        }
         let read = |i: usize| (inputs[i].clone(), std::fs::read(&inputs[i].path).map_err(|e| explain(e).text));
         Ok(vec![Self::join(par::map(inputs.len(), read), how, start)?])
     }
@@ -852,11 +885,12 @@ impl Doc {
         }
         let (all, several) = (good.len(), good.len() > files.len());
         drop(files);
-        let mut j = join::join(good, config.x.as_deref());
-        let joined = all - j.notes.len();
+        let backwards = if let Open::Again(a) = how { a.time.backwards } else { config.time.backwards };
+        let mut j = join::join(good, config.x.as_deref(), backwards);
+        let joined = all - j.without;
         notes.append(&mut j.notes);
         j.table.notes = notes;
-        let mut doc = Self::new(path, file, j.table, config, configs, (joined, j.patchy));
+        let mut doc = Self::new(path, file, j.table, config, configs, (joined, j.shares));
         doc.several = several;
         if let Open::Again(a) = how {
             doc.restore(a);
@@ -866,14 +900,14 @@ impl Doc {
         Ok(doc)
     }
 
-    /// `files` is how many files the table is from, and which of its columns are patchy.
+    /// `files` is how many files the table is from, and what its columns have of it.
     fn new(
         path: PathBuf,
         file: String,
         table: Table,
         config: Config,
         configs: Vec<Config>,
-        files: (usize, Vec<bool>),
+        files: (usize, Vec<Share>),
     ) -> Self {
         let stats = statistics(&table);
         let mut doc = Self {
@@ -884,7 +918,7 @@ impl Doc {
             columns: table.columns.iter().map(|c| c.name.clone()).collect(),
             table,
             joined: files.0,
-            patchy: files.1,
+            shares: files.1,
             stats,
             x: None,
             channels: Vec::new(),
@@ -1067,9 +1101,13 @@ impl Doc {
         let before = std::mem::replace(&mut self.time, time);
         let Some(source) = self.x.as_ref().map(|x| x.source) else { return };
         let view = self.view;
+        let axes = |d: &mut Self| -> Vec<bool> { d.plots.iter().flat_map(|p| &p.axes).map(|a| a.manual).collect() };
+        let manual = axes(self);
         self.set_x(source);
         if before.backwards == self.time.backwards {
+            // The rows are the same, only their times have other names.
             self.view = view;
+            self.plots.iter_mut().flat_map(|p| &mut p.axes).zip(manual).for_each(|(a, m)| a.manual = m);
         }
     }
 
@@ -1089,7 +1127,7 @@ impl Doc {
         let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
         let s = &self.stats[column];
         match &self.table.columns[column].data {
-            Data::Text { labels, .. } if labels.len() > 40 || s.filled * 4 < self.table.rows => Style::Events,
+            Data::Text { labels, .. } if labels.len() > 40 || s.filled * 4 < self.rows_with(column) => Style::Events,
             Data::Text { .. } => Style::State,
             _ if s.two_state() => Style::State,
             _ if s.integer && s.min >= 0.0 && s.distinct > 2 && (self.table.columns[column].hex || has(&REGISTERS)) => {
@@ -1134,9 +1172,17 @@ impl Doc {
         self.plots.clear();
         if self.config.channels.is_empty() {
             self.auto_layout(&shorts);
+            self.set_up_plots();
         } else {
             self.config_layout(&shorts);
+            // They go by the numbers from the config, so this comes before plots without channels are gone.
+            self.set_up_plots();
+            self.prune();
         }
+    }
+
+    /// Takes over what the config says about the plots themselves.
+    fn set_up_plots(&mut self) {
         for (plot, c) in self.plots.iter_mut().zip(&self.config.plots) {
             plot.height = c.height.unwrap_or(1.0).clamp(0.1, 10.0);
             plot.hidden = c.visible == Some(false);
@@ -1234,7 +1280,6 @@ impl Doc {
         for c in &mut self.channels {
             c.plot = c.plot.map(|p| p.min(31));
         }
-        self.prune();
     }
 
     /// Which channels of the config cannot be there: none of their columns is, or a formula needs one of those.
@@ -1512,8 +1557,13 @@ impl Doc {
         }
     }
 
+    /// The rows of the files that have a column.
+    fn rows_with(&self, column: usize) -> usize {
+        self.shares.get(column).map_or(self.table.rows, |s| s.rows)
+    }
+
     fn is_patchy(&self, column: usize) -> bool {
-        self.patchy.get(column).is_some_and(|p| *p)
+        self.shares.get(column).is_some_and(|s| s.patchy)
     }
 
     fn compute(&self, i: usize) -> Result<Cache, String> {
@@ -1547,7 +1597,13 @@ impl Doc {
                 });
             }
             Style::State | Style::Events => {
-                let runs = Runs::new(&series.values, series.sparse && c.style == Style::State, |_, v| v);
+                // Between single events the cells are empty in their own file, too.
+                let held = match c.source {
+                    Source::Column(i) if self.is_patchy(i) => self.stats[i].filled * 2 > self.rows_with(i),
+                    _ => false,
+                };
+                let bridge = if c.style == Style::State { series.sparse } else { held };
+                let runs = Runs::new(&series.values, bridge, |_, v| v);
                 if c.style == Style::State {
                     cache.states = runs.value.iter().copied().filter(|v| !v.is_nan()).collect();
                     cache.states.sort_by(f64::total_cmp);
@@ -1839,6 +1895,7 @@ impl Doc {
             channels,
             lookups: self.config.lookups.clone(),
             path: None,
+            included: Vec::new(),
         }
     }
 }
@@ -2375,6 +2432,36 @@ mod tests {
         let d = Doc::for_tests(csv::load(SOURCE.as_bytes(), &Default::default()).unwrap(), config);
         assert!(d.messages.is_empty());
         assert_eq!(d.remarks, ["1 included column is not in this file: p"]);
+    }
+
+    #[test]
+    fn settings_of_plots_stay_with_their_numbers() {
+        let config = Config::parse(
+            "[[plot]]\nvisible = false\n[[plot]]\nleft = { max = 9 }\n[[channel]]\ncolumn = 'gone'\n\
+             [[channel]]\ncolumn = 'v'\nplot = 2",
+        );
+        let table = csv::load(b"time,v\n0,1\n1,2\n", &Default::default()).unwrap();
+        let mut d = Doc::for_tests(table, config.unwrap());
+        assert_eq!((d.plots.len(), d.plots[0].hidden, d.plots[0].axes[0].fixed.1), (1, false, Some(9.0)));
+        // Another zone changes nothing about the values.
+        d.plots[0].axes[0].manual = true;
+        d.set_time(TimeConfig { zone: Some(Zone::Local), ..d.time.clone() });
+        assert!(d.plots[0].axes[0].manual);
+    }
+
+    #[test]
+    fn states_stay_states_next_to_a_faster_file() {
+        let at = |s: usize| format!("2025-01-01 00:{:02}:{:02}", s / 60, s % 60);
+        let slow: String = (0..60).map(|n| format!("{},{}\n", at(n * 10), ["ON", "OFF"][n / 30])).collect();
+        let fast: String = (0..600).map(|n| format!("{},{}\n", at(n), n * n)).collect();
+        let files = [format!("time,mode\n{slow}"), format!("time,v\n{fast}")];
+        let files = files.map(|f| (Input::from(PathBuf::from("x.csv")), Ok(f.into_bytes())));
+        let mut d = Doc::join(files.to_vec(), &Open::Matching, Instant::now()).unwrap();
+        let mode = d.channels.iter().position(|c| c.name == "mode").unwrap();
+        assert_eq!(d.channels[mode].style, Style::State);
+        d.channels[mode].style = Style::Events;
+        d.invalidate(mode);
+        assert_eq!(d.channels[mode].shown().unwrap().lanes[0].runs.start.len(), 2);
     }
 
     #[test]

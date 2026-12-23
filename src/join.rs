@@ -4,7 +4,7 @@ use crate::{
     csv::{Column, Data, Table},
     doc::{self, Range},
     par, series,
-    time::{self, Backwards, Stamp},
+    time::{self, Backwards, Order, Stamp},
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -13,18 +13,35 @@ const MAX_LABELS: usize = 1 << 16;
 
 /// What the rows of a table are ordered by.
 pub enum Axis {
-    /// Nanoseconds since the epoch; `i64::MIN` where empty.
-    Times(Vec<i64>),
+    Times(Times),
     /// A column with numbers that rise, such as the seconds since the start.
     Rising(String),
     Other,
 }
 
+pub struct Times {
+    /// Nanoseconds since the epoch; `i64::MIN` where empty.
+    pub ns: Vec<i64>,
+    pub offset: Option<i32>,
+    /// The columns that they are from, and the nanoseconds in 1 if that has numbers.
+    pub from: (Vec<usize>, Option<f64>),
+}
+
 pub struct Joined {
     pub table: Table,
-    /// Columns whose rows lie between those of files without them. Their empty cells say nothing.
-    pub patchy: Vec<bool>,
+    pub shares: Vec<Share>,
     pub notes: Vec<String>,
+    /// How many tables were left out.
+    pub without: usize,
+}
+
+/// What a column has of a joined table.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Share {
+    /// Its rows lie between those of files without it. Their empty cells say nothing.
+    pub patchy: bool,
+    /// The rows of the files that have it.
+    pub rows: usize,
 }
 
 /// Where the rows of a table go, and what is added to a column that starts over.
@@ -35,14 +52,17 @@ struct Place {
 }
 
 /// `x` is the column for the x axis, if a config names one. There has to be at least one table.
-pub fn join(mut named: Vec<(String, Table)>, x: Option<&str>) -> Joined {
+pub fn join(mut named: Vec<(String, Table)>, x: Option<&str>, backwards: Option<Backwards>) -> Joined {
     let mut axes = par::map(named.len(), |i| doc::axis_of(&named[i].1, x));
-    let mut notes = Vec::new();
+    let (mut notes, mut without) = (Vec::new(), 0);
     if axes.iter().any(|a| matches!(a, Axis::Times(_))) {
         for i in (0..named.len()).rev().filter(|i| !matches!(axes[*i], Axis::Times(_))).collect::<Vec<_>>() {
             notes.push(format!("{} is left out, since it has no times", named.remove(i).0));
             axes.remove(i);
         }
+        without = notes.len();
+        let corrected = backwards != Some(Backwards::Sort) && correct_clocks(&named, &mut axes, &mut notes);
+        unify(&mut named, &mut axes, x, corrected);
         let start = |a: &Axis| range(a).map_or(i64::MAX, |r| r.0);
         let mut order: Vec<_> = named.into_iter().zip(axes).collect();
         order.sort_by_key(|(_, a)| start(a));
@@ -55,58 +75,134 @@ pub fn join(mut named: Vec<(String, Table)>, x: Option<&str>) -> Joined {
         _ => None,
     };
 
-    let mut index: HashMap<&str, usize> = HashMap::new();
-    let mut found: Vec<Vec<Option<&Column>>> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut found: Vec<(String, Vec<Option<&Column>>)> = Vec::new();
     for (k, t) in tables.iter().enumerate() {
         for c in &t.columns {
-            let i = *index.entry(&c.name).or_insert_with(|| {
-                found.push(vec![None; tables.len()]);
+            let unit = |i: usize| found[i].1.iter().flatten().find_map(|c| c.unit.as_ref());
+            // The same quantity in another unit is no part of the same line.
+            let name = match (index.get(&c.name).and_then(|i| unit(*i)), &c.unit) {
+                (Some(a), Some(b)) if a != b => format!("{} [{b}]", c.name),
+                _ => c.name.clone(),
+            };
+            let i = *index.entry(name).or_insert_with_key(|name| {
+                found.push((name.clone(), vec![None; tables.len()]));
                 found.len() - 1
             });
-            found[i][k] = Some(c);
+            found[i].1[k] = Some(c);
         }
     }
     let columns = par::map(found.len(), |i| {
-        let shifted = found[i].iter().flatten().next().is_some_and(|c| Some(c.name.as_str()) == restarting);
-        stack(&found[i], &places, rows, shifted)
+        let (name, parts) = &found[i];
+        Column { name: name.clone(), ..stack(parts, &places, rows, Some(name.as_str()) == restarting) }
     });
     let overlap = |a: usize, b: usize| {
         let (Some(a), Some(b)) = (places[a].range, places[b].range) else { return false };
         a.0 <= b.1 && b.0 <= a.1
     };
-    let patchy = |of: &Vec<Option<&Column>>| {
+    let share = |(_, of): &(String, Vec<Option<&Column>>)| {
         let (with, without): (Vec<usize>, Vec<usize>) = (0..of.len()).partition(|k| of[*k].is_some());
-        with.iter().any(|a| without.iter().any(|b| overlap(*a, *b)))
+        let patchy = with.iter().any(|a| without.iter().any(|b| overlap(*a, *b)));
+        Share { patchy, rows: with.iter().map(|k| tables[*k].rows).sum::<usize>().min(rows) }
     };
-    let patchy = found.iter().map(patchy).collect();
+    let shares = found.iter().map(share).collect();
     drop(found);
     let mut table = tables.into_iter().next().expect("a table");
     (table.columns, table.rows) = (columns, rows);
-    Joined { table, patchy, notes }
+    Joined { table, shares, notes, without }
 }
 
 fn range(a: &Axis) -> Option<(i64, i64)> {
-    let Axis::Times(ns) = a else { return None };
-    let valid = || ns.iter().copied().filter(|t| *t != i64::MIN);
+    let Axis::Times(t) = a else { return None };
+    let valid = || t.ns.iter().copied().filter(|t| *t != i64::MIN);
     valid().min().zip(valid().max())
+}
+
+fn overlap(axes: &[Axis]) -> bool {
+    let mut ranges: Vec<_> = axes.iter().filter_map(range).collect();
+    ranges.sort_unstable();
+    let mut last = i64::MIN;
+    ranges.iter().any(|r| {
+        let overlaps = r.0 <= last;
+        last = last.max(r.1);
+        overlaps
+    })
+}
+
+fn is_set_back(a: &Axis) -> bool {
+    let Axis::Times(t) = a else { return false };
+    let valid: Vec<i64> = t.ns.iter().copied().filter(|t| *t != i64::MIN).collect();
+    !valid.is_sorted() && time::choose(&valid, true) == Backwards::Continue
+}
+
+/// Devices that log side by side have a clock each, so one that was set back says nothing about the others.
+/// Files with the same columns are from one device, where all that follows is late as well.
+fn correct_clocks(named: &[(String, Table)], axes: &mut [Axis], notes: &mut Vec<String>) -> bool {
+    let columns = |t: &Table| {
+        let mut names: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+        names.sort();
+        names
+    };
+    let one_device = named.windows(2).all(|w| columns(&w[0].1) == columns(&w[1].1));
+    if one_device || !overlap(axes) {
+        return false;
+    }
+    let mut corrected = false;
+    for ((name, _), a) in named.iter().zip(axes).filter(|(_, a)| is_set_back(a)) {
+        let Axis::Times(t) = a else { continue };
+        let keep: Vec<usize> = (0..t.ns.len()).filter(|i| t.ns[*i] != i64::MIN).collect();
+        let mut kept: Vec<i64> = keep.iter().map(|i| t.ns[*i]).collect();
+        let (_, note) = doc::go_on(&mut kept);
+        keep.iter().zip(kept).for_each(|(i, ns)| t.ns[*i] = ns);
+        notes.extend(note.map(|note| format!("{name}: {note}")));
+        corrected = true;
+    }
+    corrected
+}
+
+/// Gives the tables one column for the time, unless they have the same one already.
+fn unify(named: &mut [(String, Table)], axes: &mut [Axis], x: Option<&str>, corrected: bool) {
+    let source = |t: &Table, a: &Axis| {
+        let Axis::Times(times) = a else { return (Vec::new(), None) };
+        (times.from.0.iter().map(|i| t.columns[*i].name.clone()).collect::<Vec<_>>(), times.from.1)
+    };
+    let sources: Vec<_> = named.iter().zip(&*axes).map(|((_, t), a)| source(t, a)).collect();
+    if !corrected && sources.windows(2).all(|w| w[0] == w[1]) {
+        return;
+    }
+    let mut names: Vec<String> = sources.iter().map(|s| s.0.join(" ")).collect();
+    names.sort_by_key(|n| (Some(n.as_str()) != x, !doc::names_time(n)));
+    names.extend((1..).map(|n| format!("time {n}")).take(named.len() + 1));
+    // Something else may go by that name in another file.
+    let taken = |name: &String| {
+        named.iter().zip(&sources).any(|((_, t), s)| t.columns.iter().any(|c| c.name == *name && !s.0.contains(name)))
+    };
+    let name = names.iter().find(|n| !taken(n)).unwrap_or(&names[0]).clone();
+    for ((_, t), a) in named.iter_mut().zip(axes) {
+        let Axis::Times(times) = a else { continue };
+        let stamp = times.from.0.iter().find_map(|i| match t.columns[*i].data {
+            Data::Time { stamp, .. } if stamp != Stamp::Clock => Some(stamp),
+            _ => None,
+        });
+        let data = Data::Time {
+            ns: Arc::new(times.ns.clone()),
+            stamp: stamp.unwrap_or(Stamp::DateTime(Order::Ymd)),
+            offset: times.offset,
+        };
+        let bad = times.from.0.iter().map(|i| t.columns[*i].bad).sum();
+        let mut i = 0..;
+        t.columns.retain(|_| !times.from.0.contains(&i.next().expect("a number")));
+        // In front, where it wins over others that are as good.
+        t.columns.insert(0, Column { name: name.clone(), unit: None, data, decimals: 0, bad, hex: false, exact: None });
+        times.from = (vec![0], None);
+    }
 }
 
 /// Finds a row for each row of the tables. Those of different files with the same time become one.
 fn place(tables: &[Table], axes: &[Axis]) -> (Vec<Place>, usize) {
     let ranges: Vec<_> = axes.iter().map(range).collect();
-    let mut last = i64::MIN;
-    let mut overlap = false;
-    for r in ranges.iter().flatten() {
-        overlap |= r.0 <= last;
-        last = last.max(r.1);
-    }
     // Rows after a clock was set back must stay behind the others of their file.
-    let set_back = |a: &Axis| {
-        let Axis::Times(ns) = a else { return false };
-        let valid: Vec<i64> = ns.iter().copied().filter(|t| *t != i64::MIN).collect();
-        !valid.is_sorted() && time::choose(&valid, true) == Backwards::Continue
-    };
-    if overlap && !axes.iter().any(set_back) {
+    if overlap(axes) && !axes.iter().any(is_set_back) {
         return merge(axes, ranges);
     }
     let (mut next, mut end) = (0u32, f64::NEG_INFINITY);
@@ -136,7 +232,7 @@ fn merge(axes: &[Axis], ranges: Vec<Option<(i64, i64)>>) -> (Vec<Place>, usize) 
     let mut all: Vec<(i64, u32, u32)> = Vec::new();
     let mut places = Vec::new();
     for ((k, a), range) in axes.iter().enumerate().zip(ranges) {
-        let Axis::Times(ns) = a else { continue };
+        let Axis::Times(Times { ns, .. }) = a else { continue };
         all.extend(ns.iter().enumerate().map(|(row, t)| (*t, k as u32, row as u32)));
         places.push(Place { rows: vec![0; ns.len()], shift: 0.0, range });
     }
@@ -269,11 +365,11 @@ fn stack_texts<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::csv;
+    use crate::{csv, time::SEC};
 
     fn joined(files: &[&str]) -> Joined {
         let load = |(i, f): (usize, &&str)| (format!("{i}.csv"), csv::load(f.as_bytes(), &Default::default()).unwrap());
-        join(files.iter().enumerate().map(load).collect(), None)
+        join(files.iter().enumerate().map(load).collect(), None, None)
     }
 
     fn numbers(j: &Joined, name: &str) -> Vec<Option<f64>> {
@@ -293,7 +389,7 @@ mod tests {
         // The labels are numbered anew.
         assert_eq!(numbers(&j, "mode"), [Some(0.0), Some(0.0), Some(1.0), Some(0.0)]);
         // Nothing lies between the rows of a file, so what is empty is empty.
-        assert!(j.patchy.iter().all(|p| !p) && j.notes.is_empty());
+        assert!(j.shares.iter().all(|s| !s.patchy) && j.notes.is_empty());
     }
 
     #[test]
@@ -304,7 +400,7 @@ mod tests {
         ]);
         assert_eq!(numbers(&j, "a"), [Some(1.0), None, Some(2.0), Some(3.0), Some(4.0)]);
         assert_eq!(numbers(&j, "b"), [None, Some(10.0), Some(20.0), None, None]);
-        assert_eq!(j.patchy, [false, true, true]);
+        assert_eq!(j.shares.iter().map(|s| (s.patchy, s.rows)).collect::<Vec<_>>(), [(false, 5), (true, 4), (true, 2)]);
         // Exports that overlap.
         let day = |from: i32| (from..from + 5).map(|s| format!("2025-01-01 00:00:0{s},{s}\n")).collect::<String>();
         let j = joined(&[&format!("time,a\n{}", day(0)), &format!("time,a\n{}", day(3))]);
@@ -316,6 +412,59 @@ mod tests {
         let j = joined(&["time_s,v\n0,1\n1,2\n2,3\n", "time_s,v\n0,4\n1,5\n"]);
         assert_eq!(numbers(&j, "time_s"), [0.0, 1.0, 2.0, 3.0, 4.0].map(Some));
         assert_eq!(numbers(&j, "v"), [1.0, 2.0, 3.0, 4.0, 5.0].map(Some));
+    }
+
+    #[test]
+    fn times_go_by_different_names_and_formats() {
+        let time = |j: &Joined, name: &str| {
+            let c = j.table.columns.iter().find(|c| c.name == name).unwrap();
+            let Data::Time { ns, .. } = &c.data else { panic!("{name}") };
+            ns.iter().map(|t| t / SEC - 1_735_689_600).collect::<Vec<_>>()
+        };
+        let iso = "time,u\n2025-01-01 00:00:00,1\n2025-01-01 00:00:02,2\n";
+        for (other, scale) in [("timestamp,i", 1), ("time,i", 1), ("time,i", 1000), ("Date,Time,i", 0)] {
+            let row = |s: i64| match scale {
+                0 => format!("2025-01-01,00:00:0{s},{s}\n"),
+                k => format!("{},{s}\n", (1_735_689_600 + s) * k),
+            };
+            let j = joined(&[iso, &format!("{other}\n{}{}", row(1), row(3))]);
+            assert_eq!(time(&j, "time"), [0, 1, 2, 3], "{other}");
+            assert_eq!(numbers(&j, "i"), [None, Some(1.0), None, Some(3.0)]);
+            assert_eq!(j.table.columns.len(), 3);
+        }
+        // Another column may have that name.
+        let j = joined(&["timestamp,time\n2025-01-01 00:00:00,7\n2025-01-01 00:00:02,8\n", iso]);
+        assert_eq!(numbers(&j, "time"), [7.0, 8.0].map(Some));
+        assert_eq!((time(&j, "timestamp"), numbers(&j, "u")), (vec![0, 2], vec![Some(1.0), Some(2.0)]));
+    }
+
+    #[test]
+    fn a_clock_that_was_set_back_does_not_move_other_devices() {
+        let at = |s: i64| format!("2025-01-01 {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+        let file = |name: &str, times: &mut dyn Iterator<Item = i64>| {
+            times.fold(format!("time,{name}\n"), |all, s| all + &format!("{},{s}\n", at(s)))
+        };
+        let steady = file("a", &mut (0..600).map(|n| 36_000 + n * 10));
+        let jump = |n: i64| 36_000 + n * 10 - if n < 300 { 0 } else { 1800 };
+        let j = joined(&[&steady, &file("b", &mut (0..600).map(jump))]);
+        // Both take one hour and 40 minutes, so they share their rows.
+        assert_eq!(j.table.rows, 600);
+        assert_eq!(numbers(&j, "b")[599], Some(jump(599) as f64));
+        assert!(j.notes.len() == 1 && j.notes[0].starts_with("1.csv: The clock was set back by"), "{:?}", j.notes);
+        // One device goes on in the next file with the clock that was set back.
+        let next = file("b", &mut (600..700).map(jump));
+        let j = joined(&[&file("b", &mut (0..600).map(jump)), &next]);
+        assert_eq!((j.table.rows, j.notes.len()), (700, 0));
+    }
+
+    #[test]
+    fn a_quantity_in_another_unit_stays_apart() {
+        let j = joined(&[
+            "time,t [°C]\n2025-01-01 00:00:00,20\n2025-01-01 00:00:01,21\n",
+            "time,t [°F]\n2025-01-01 00:00:00,68\n2025-01-01 00:00:01,70\n",
+        ]);
+        let columns: Vec<_> = j.table.columns.iter().map(|c| (c.name.as_str(), c.unit.as_deref())).collect();
+        assert_eq!(columns, [("time", None), ("t", Some("°C")), ("t [°F]", Some("°F"))]);
     }
 
     #[test]

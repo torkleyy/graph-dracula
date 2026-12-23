@@ -3,13 +3,14 @@
 use crate::{
     axis::{self, XKind},
     config::Style,
-    doc::{Channel, Doc, Range},
+    doc::{Channel, Doc, Range, Source},
     layout::{Layout, medium},
     names::cut,
     plots::{self, PlotState},
     theme::Theme,
 };
 use eframe::egui::{self, Align, CursorIcon, FontId, Layout as Flow, Rect, RichText, Sense, TextEdit, Ui, pos2, vec2};
+use std::collections::HashMap;
 
 /// Nobody reads further than this.
 const MOST: usize = 100_000;
@@ -71,22 +72,28 @@ fn collect(doc: &Doc) -> Vec<Event> {
     list
 }
 
-/// Devices report errors in several columns, and one may move from one to the next. That is still the same error.
+/// Devices report errors in several columns such as `E1` and `E2`, and one may move from one to the next. That is still
+/// the same error, which goes on in the row where it ends in the other column.
 fn join_slots(doc: &Doc, list: Vec<Event>) -> Vec<Event> {
-    let mut open: std::collections::HashMap<(&str, u64), usize> = Default::default();
+    // Columns that only differ in their numbers belong together. That something is on says nothing about another one.
+    let kind = |c: &Channel| {
+        let Source::Column(i) = c.source else { return None };
+        let table = c.lookup.clone().filter(|_| c.style == Style::State && !is_switch(c))?;
+        Some((table, doc.columns[i].chars().filter(|c| !c.is_ascii_digit()).collect::<String>()))
+    };
+    let kinds: Vec<_> = doc.channels.iter().map(kind).collect();
+    // The events that may go on, and the channel where each one was last.
+    let mut open: HashMap<_, Vec<(usize, Option<usize>)>> = HashMap::new();
     let mut out: Vec<Event> = Vec::with_capacity(list.len());
     for e in list {
-        let c = e.channel.map(|i| &doc.channels[i]).filter(|c| c.style == Style::State);
-        if let Some(table) = c.and_then(|c| c.lookup.as_deref()) {
-            let key = (table, e.value.to_bits());
-            if let Some(before) = open.get(&key).map(|i| &mut out[*i])
-                && before.span.1 >= e.span.0
-                && before.channel != e.channel
-            {
-                before.span.1 = before.span.1.max(e.span.1);
+        if let Some(kind) = e.channel.and_then(|i| kinds[i].as_ref()) {
+            let all = open.entry((kind, e.value.to_bits())).or_default();
+            all.retain(|(i, _)| out[*i].span.1 >= e.span.0);
+            if let Some((i, last)) = all.iter_mut().find(|(i, last)| out[*i].span.1 == e.span.0 && *last != e.channel) {
+                (out[*i].span.1, *last) = (e.span.1, e.channel);
                 continue;
             }
-            open.insert(key, out.len());
+            all.push((out.len(), e.channel));
         }
         out.push(e);
     }
@@ -113,8 +120,11 @@ fn text(doc: &Doc, e: &Event) -> String {
 
 /// The value of a switch without texts says no more than that it is on.
 fn is_plain_switch(doc: &Doc, c: &Channel, e: &Event) -> bool {
-    let switch = |c: &Channel| c.shown().is_some_and(|s| s.lanes.iter().any(|l| s.is_switch(l)));
-    c.style == Style::State && switch(c) && doc.label(c, e.value).is_none()
+    c.style == Style::State && is_switch(c) && doc.label(c, e.value).is_none()
+}
+
+fn is_switch(c: &Channel) -> bool {
+    c.shown().is_some_and(|s| s.lanes.iter().any(|l| s.is_switch(l)))
 }
 
 fn detail<'a>(doc: &'a Doc, e: &Event) -> Option<&'a str> {
@@ -147,7 +157,8 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme) -> bo
             let field = TextEdit::singleline(&mut st.events.filter).hint_text("Filter").margin(vec2(8.0, 3.0));
             ui.add(field.desired_width(170.0));
             let (found, all) = (st.events.found.len(), st.events.list.len());
-            let count = if found < all { format!("{found} of {all}") } else { format!("{all}") };
+            let all = if all < MOST { all.to_string() } else { format!("the first {}", axis::grouped(MOST as f64, 0)) };
+            let count = if found < st.events.list.len() { format!("{found} of {all}") } else { all };
             ui.label(RichText::new(count).size(12.0).color(theme.overlay));
         });
     });
@@ -296,5 +307,12 @@ mod tests {
         let config = "[[channel]]\ncolumn = \"E*\"\nlookup = \"e\"\nstyle = \"state\"\n[lookup.e]\n7 = \"Hot\"";
         let (_, list) = list(src, config);
         assert_eq!(list.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(), [(1.0, 4.0), (2.0, 4.0), (5.0, 6.0)]);
+        // It may come back, too.
+        let src = "time,E1,E2\n0,0,0\n1,7,0\n2,0,7\n3,7,0\n4,0,0\n";
+        assert_eq!(self::list(src, config).1, [(1.0, 4.0, "7 · Hot".to_owned())]);
+        // The same state of two devices is not the same event.
+        let src = "time,Pump 1,Pump 2\n0,0,0\n1,1,0\n2,1,1\n3,0,1\n4,0,0\n5,1,0\n6,0,1\n7,0,0\n";
+        let config = config.replace("E*", "Pump*").replace("7 =", "1 =");
+        assert_eq!(self::list(src, &config).1.len(), 4);
     }
 }

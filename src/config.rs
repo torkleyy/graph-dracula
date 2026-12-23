@@ -100,6 +100,9 @@ pub struct Config {
     pub lookups: BTreeMap<String, BTreeMap<String, Entry>>,
     #[serde(skip)]
     pub path: Option<PathBuf>,
+    /// What `include` was in the file. All of it is part of this by now.
+    #[serde(skip)]
+    pub included: Vec<String>,
 }
 
 /// How to read and show the times of the x axis.
@@ -522,13 +525,16 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
-        let mut c = Self::load_with_includes(path, &mut Vec::new())?;
-        c.check().map_err(|e| format!("{}: {e}", file_name(path)))?;
-        if c.name.is_empty() {
-            c.name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        Self::load_with_includes(path, &mut Vec::new())?.checked(path)
+    }
+
+    fn checked(mut self, path: &Path) -> Result<Self, String> {
+        self.check().map_err(|e| format!("{}: {e}", file_name(path)))?;
+        if self.name.is_empty() {
+            self.name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         }
-        c.path = Some(path.to_owned());
-        Ok(c)
+        self.path = Some(path.to_owned());
+        Ok(self)
     }
 
     /// `parents` are the configs that led to this one.
@@ -541,8 +547,9 @@ impl Config {
         let own = own.as_mut().map_err(|e| format!("{name}: {e}"))?;
         parents.push(path.to_owned());
         let mut all = Self::default();
-        for include in std::mem::take(&mut own.include) {
-            let file = include.strip_suffix('?').unwrap_or(&include);
+        let included = std::mem::take(&mut own.include);
+        for include in &included {
+            let file = include.strip_suffix('?').unwrap_or(include);
             let places = [path.parent().unwrap_or(Path::new("")).join(file), config_dir().join(file)];
             match places.iter().find(|p| p.is_file()) {
                 Some(p) => all = Self::load_with_includes(p, parents)?.over(all),
@@ -551,7 +558,7 @@ impl Config {
             }
         }
         parents.pop();
-        Ok(std::mem::take(own).over(all))
+        Ok(Self { included, ..std::mem::take(own).over(all) })
     }
 
     /// Builds upon `base`. A channel changes the one of `base` that has the same name, or else comes after them.
@@ -589,6 +596,7 @@ impl Config {
             channels,
             lookups,
             path: None,
+            included: Vec::new(),
         }
     }
 
@@ -647,11 +655,18 @@ pub fn available(file: Option<&Path>) -> (Vec<Config>, Vec<String>) {
     if let Some(local) = file.and_then(|p| p.parent()).map(|d| d.join(LOCAL_FILE)).filter(exists) {
         paths.insert(0, local);
     }
+    let loaded: Vec<_> = paths.into_iter().map(|p| (Config::load_with_includes(&p, &mut Vec::new()), p)).collect();
+    let included: Vec<String> =
+        loaded.iter().filter_map(|(c, _)| c.as_ref().ok()).flat_map(|c| &c.included).cloned().collect();
+    let is_included =
+        |p: &Path| included.iter().any(|i| Path::new(i.trim_end_matches('?')).file_name() == p.file_name());
     let (mut configs, mut errors) = (Vec::new(), Vec::new());
-    for p in paths {
-        match Config::load(&p) {
-            Ok(c) => configs.push(c),
-            Err(e) => errors.push(e),
+    for (c, p) in loaded {
+        match c.map(|c| c.checked(&p)) {
+            Ok(Ok(c)) => configs.push(c),
+            // A part of others needs not be complete by itself.
+            Ok(Err(_)) if is_included(&p) => {}
+            Ok(Err(e)) | Err(e) => errors.push(e),
         }
     }
     (configs, errors)

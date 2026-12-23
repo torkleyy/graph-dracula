@@ -1,7 +1,7 @@
 //! Notices when open files change, by looking at them once a second. That needs no dependency and also
 //! works on network drives.
 
-use crate::doc::tables_in;
+use crate::doc::{Input, with_folders};
 use eframe::egui;
 use std::{
     path::PathBuf,
@@ -15,20 +15,14 @@ pub type Stamp = Option<(SystemTime, u64)>;
 /// The files of each tab, and their stamp from when they were read.
 type Watched = Vec<(Vec<PathBuf>, Stamp)>;
 
-/// The stamp of one file, or of several or a folder as a whole.
+/// The stamp of one file, or of several and the files in folders as a whole. The others count if some are missing.
 pub fn stamp(paths: &[PathBuf]) -> Stamp {
-    let listed;
-    let files = match paths {
-        [dir] if dir.is_dir() => {
-            listed = tables_in(dir).ok()?;
-            &listed
-        }
-        _ => paths,
-    };
-    files.iter().try_fold((SystemTime::UNIX_EPOCH, 0), |(time, size), path| {
-        let m = std::fs::metadata(path).ok()?;
-        Some((time.max(m.modified().ok()?), size + m.len()))
-    })
+    let files = with_folders(&paths.iter().cloned().map(Input::from).collect::<Vec<_>>()).ok()?;
+    let stamps = files.iter().filter_map(|f| {
+        let m = std::fs::metadata(&f.path).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    });
+    stamps.reduce(|a, b| (a.0.max(b.0), a.1 + b.1))
 }
 
 pub struct Watch {
@@ -98,6 +92,15 @@ mod tests {
         assert_eq!(rows().unwrap(), (4, 2));
         write("b.csv", "time,v\n2025-01-02 00:00:00,5\n2025-01-02 00:00:01,7\n2025-01-02 00:00:02,8\n");
         assert_ne!(stamp(&folder), second);
+        // A folder and a file next to it, of which one may be gone.
+        let beside = dir.with_extension("csv");
+        std::fs::write(&beside, "time,w\n2025-01-03 00:00:00,5\n").unwrap();
+        let both = [dir.clone(), beside.clone()];
+        let inputs = both.clone().map(crate::doc::Input::from);
+        let docs = Doc::open_files(&inputs, true, &Open::Matching).unwrap();
+        assert_eq!((docs[0].table.rows, docs[0].joined), (6, 3));
+        std::fs::remove_file(&beside).unwrap();
+        assert!(stamp(&both).is_some() && stamp(&both) == stamp(&folder));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

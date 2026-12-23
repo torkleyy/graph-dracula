@@ -31,7 +31,8 @@ pub struct Ask {
     until: String,
     /// The entries for a choice, by its name and the values that they depend on.
     lists: BTreeMap<(String, Vec<String>), Listing>,
-    filter: String,
+    /// What the open list is searched for, and the choice that it belongs to.
+    filter: (String, String),
     /// The first field has had the cursor.
     begun: bool,
 }
@@ -47,6 +48,10 @@ fn capital(name: &str) -> String {
     chars.next().map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
 }
 
+fn zone_name(zone: Zone) -> String {
+    if zone == Zone::UTC { "UTC".into() } else { format!("UTC{}", String::from(zone)) }
+}
+
 impl Ask {
     /// `last` is what was chosen the last time. After a failure, the secrets are asked for `again`.
     pub fn new(config: &Config, last: Option<&Values>, again: bool) -> Option<Self> {
@@ -58,7 +63,8 @@ impl Ask {
         Some(Self {
             config: config.path.clone()?,
             name: config.name.clone(),
-            zone: config.time.zone.unwrap_or(Zone::Local),
+            // Like on the axis.
+            zone: config.time.zone.unwrap_or(Zone::UTC),
             order: source::order(&source).ok()?.into_iter().cloned().collect(),
             wanted: needed.into_iter().filter(|n| again || !secrets.contains_key(n)).collect(),
             values,
@@ -66,7 +72,7 @@ impl Ask {
             source,
             until: String::new(),
             lists: BTreeMap::new(),
-            filter: String::new(),
+            filter: Default::default(),
             begun: false,
         })
     }
@@ -120,7 +126,8 @@ impl Ask {
         list.clone()
     }
 
-    fn choice(&mut self, ui: &mut Ui, theme: &Theme, name: &String) {
+    /// Returns whether something is chosen.
+    fn choice(&mut self, ui: &mut Ui, theme: &Theme, name: &String) -> bool {
         let list = match self.list(ui.ctx(), name) {
             Ok(list) if list.is_empty() => Err("There is nothing to choose from".to_owned()),
             list => list,
@@ -129,7 +136,7 @@ impl Ask {
             Ok(list) => list,
             Err(e) => {
                 ui.add(egui::Label::new(RichText::new(e).color(theme.overlay)).wrap());
-                return;
+                return false;
             }
         };
         // What was chosen for another server or before may be gone.
@@ -142,23 +149,31 @@ impl Ask {
         let now = self.values.get(name).cloned();
         let id = Id::unique(("choice", name));
         let combo = ComboBox::from_id_salt(id).selected_text(now.as_deref().unwrap_or("Choose …")).width(FIELD);
-        combo.close_behavior(PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
+        let mut chosen = now.is_some();
+        let combo = combo.close_behavior(PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
+            if self.filter.0 != *name {
+                self.filter = (name.clone(), String::new());
+            }
             if list.len() > 12 {
-                let field = TextEdit::singleline(&mut self.filter).hint_text("Filter").desired_width(f32::INFINITY);
+                let field = TextEdit::singleline(&mut self.filter.1).hint_text("Filter").desired_width(f32::INFINITY);
                 let r = ui.add(field);
                 if ui.memory(|m| m.focused().is_none()) {
                     r.request_focus();
                 }
             }
-            let needle = self.filter.to_lowercase();
+            let needle = self.filter.1.to_lowercase();
             for entry in list.iter().filter(|e| e.to_lowercase().contains(&needle)) {
                 if ui.selectable_label(now.as_ref() == Some(entry), entry).clicked() {
                     self.values.insert(name.clone(), entry.clone());
-                    self.filter.clear();
+                    chosen = true;
                     ui.close();
                 }
             }
         });
+        if combo.inner.is_none() && self.filter.0 == *name {
+            self.filter = Default::default();
+        }
+        chosen
     }
 
     fn until(&self) -> Result<Option<i64>, ()> {
@@ -173,6 +188,7 @@ impl Ask {
         ui.set_width(400.0);
         ui.label(RichText::new(&self.name).font(crate::layout::semibold(16.0)).color(theme.text));
         ui.add_space(10.0);
+        let mut chosen = true;
         egui::Grid::new("source").num_columns(2).min_col_width(90.0).spacing(vec2(14.0, 8.0)).show(ui, |ui| {
             for name in self.wanted.clone() {
                 ui.label(capital(&name));
@@ -196,10 +212,14 @@ impl Ask {
             }
             for name in self.order.clone() {
                 ui.label(capital(&name));
-                self.choice(ui, theme, &name);
+                chosen &= self.choice(ui, theme, &name);
                 ui.end_row();
             }
-            ui.label("Until");
+            ui.label(if self.zone == Zone::Local {
+                "Until".into()
+            } else {
+                format!("Until ({})", zone_name(self.zone))
+            });
             let wrong = self.until().is_err();
             let field = TextEdit::singleline(&mut self.until).margin(vec2(8.0, 4.0)).desired_width(FIELD);
             let hint = if self.source.latest.is_some() { "the latest data" } else { "now" };
@@ -209,9 +229,7 @@ impl Ask {
         });
         ui.add_space(14.0);
         let there = |all: &Values, name: &String| all.get(name).is_some_and(|v| !v.is_empty());
-        let complete = self.order.iter().all(|n| there(&self.values, n))
-            && self.wanted.iter().all(|n| there(&self.secrets, n))
-            && self.until().is_ok();
+        let complete = chosen && self.wanted.iter().all(|n| there(&self.secrets, n)) && self.until().is_ok();
         let mut answer = None;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let enter = complete && ui.input(|i| i.key_pressed(Key::Enter));

@@ -160,12 +160,18 @@ fn moment(ns: i64, form: &str, up: bool) -> String {
 /// Puts the values into a template. `part` is the range of time to ask for.
 fn fill(template: &str, within: Within, values: &Values, secrets: &Values, part: (i64, i64)) -> Result<String, String> {
     let mut out = String::new();
+    // Between spaces that are written as such, a plus is one, too.
+    let plain = template.contains(' ');
     for piece in pieces(template) {
         let value = match piece {
             Piece::Text(t) if within == Within::Url => {
                 // A query may be written down as it is; what is encoded already stays.
                 let odd = |c: char| c <= ' ' || !c.is_ascii() || "\"<>\\^`{|}\u{7f}".contains(c);
-                t.chars().for_each(|c| if odd(c) { percent(&mut out, c) } else { out.push(c) });
+                let digits = |i: usize| t[i + 1..].bytes().take(2).filter(u8::is_ascii_hexdigit).count() == 2;
+                for (i, c) in t.char_indices() {
+                    let odd = odd(c) || (c == '+' && plain) || (c == '%' && !digits(i));
+                    if odd { percent(&mut out, c) } else { out.push(c) }
+                }
                 continue;
             }
             Piece::Text(t) => {
@@ -198,20 +204,28 @@ fn secrets_file() -> PathBuf {
     config::dir().join("secrets.toml")
 }
 
-fn all_secrets() -> Secrets {
-    std::fs::read_to_string(secrets_file()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+fn all_secrets() -> std::io::Result<Secrets> {
+    match std::fs::read_to_string(secrets_file()) {
+        Ok(text) => toml::from_str(&text).map_err(|_| std::io::Error::other("secrets.toml has a mistake in it")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Secrets::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Where the secrets of a source are kept. Without a check of who the server is, it only gets what was meant for that.
+fn keeper(source: &SourceConfig) -> String {
+    let server = source.url.first().and_then(|u| origin(u)).unwrap_or_default();
+    if source.insecure { format!("{server} (insecure)") } else { server.to_owned() }
 }
 
 /// Those that the user gave for the server of this source, and for no other.
 pub fn known_secrets(source: &SourceConfig) -> Values {
-    let server = source.url.first().and_then(|u| origin(u)).unwrap_or_default();
-    all_secrets().remove(server).unwrap_or_default()
+    all_secrets().unwrap_or_default().remove(&keeper(source)).unwrap_or_default()
 }
 
 pub fn keep_secrets(source: &SourceConfig, new: Values) -> std::io::Result<()> {
-    let mut all = all_secrets();
-    let server = source.url.first().and_then(|u| origin(u)).unwrap_or_default();
-    all.entry(server.to_owned()).or_default().extend(new);
+    let mut all = all_secrets()?;
+    all.entry(keeper(source)).or_default().extend(new);
     let text = toml::to_string(&all).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(config::dir())?;
     let mut options = std::fs::OpenOptions::new();
@@ -263,6 +277,7 @@ fn ask(
         .user_agent("graph-dracula")
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(120)))
+        .timeout_recv_body(Some(Duration::from_secs(600)))
         .build()
         .new_agent();
     let wrong = |e: ureq::Error| match e {
@@ -284,9 +299,7 @@ fn ask(
     }
     let bytes = answer.body_mut().with_config().limit(4 << 30).read_to_vec().map_err(wrong)?;
     if !status.is_success() {
-        let text = String::from_utf8_lossy(&bytes);
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text: String = text.chars().take(200).collect();
+        let text = brief(&bytes);
         return Err(format!("{server} answers with {status}{}{text}", if text.is_empty() { "" } else { ": " }));
     }
     Ok(bytes)
@@ -397,6 +410,10 @@ pub struct Feed {
     pub loaded: (i64, i64),
     /// How many of the last answers had no rows, towards the past and the future.
     quiet: [u8; 2],
+    /// The part that reached until now, when the server may not have had all of its rows yet.
+    fresh: Option<(i64, i64)>,
+    /// What the server said instead of rows the last time.
+    said: String,
 }
 
 impl Feed {
@@ -411,6 +428,8 @@ impl Feed {
             answers: Vec::new(),
             loaded: (0, 0),
             quiet: [0; 2],
+            fresh: None,
+            said: String::new(),
             source,
         };
         let failed = |text| Failure { text, unreadable: true };
@@ -420,11 +439,10 @@ impl Feed {
             (None, None) => now(),
         };
         feed.loaded = (end, end);
-        feed.load((end - feed.span(), end)).map_err(failed)?;
+        feed.load((end - feed.span(), end), now()).map_err(failed)?;
         if feed.answers.is_empty() {
-            let (from, to) = (moment(feed.loaded.0, "", false), moment(end, "", true));
-            let day = |t: &str| t[..16].replace('T', " ");
-            return Err(failed(format!("There are no rows from {} to {} UTC.", day(&from), day(&to))));
+            let said = if feed.said.is_empty() { String::new() } else { format!(" The server answers: {}", feed.said) };
+            return Err(failed(format!("There are no rows from {} to {} UTC.{said}", day(feed.loaded.0), day(end))));
         }
         feed.read(how)
     }
@@ -444,25 +462,58 @@ impl Feed {
     }
 
     /// Asks for one more part of the time.
-    pub fn load(&mut self, part: (i64, i64)) -> Result<(), String> {
+    pub fn load(&mut self, part: (i64, i64), now: i64) -> Result<(), String> {
         let answers =
             ask_all(&self.source, &self.source.url, self.source.body.as_ref(), &self.values, &self.secrets, part)?;
-        let before = self.answers.len();
-        self.answers.extend(answers.into_iter().filter(|a| has_rows(a)).map(Arc::new));
+        let (rows, others): (Vec<_>, Vec<_>) = answers.into_iter().partition(|a| has_rows(a));
+        let said = others.iter().map(|a| brief(a)).find(|a| !a.is_empty());
+        self.said = said.unwrap_or_default();
         let side = (part.0 >= self.loaded.0) as usize;
-        self.quiet[side] = if self.answers.len() > before { 0 } else { self.quiet[side] + 1 };
+        if part.1 >= (now - self.pause()).max(self.loaded.1) {
+            // It may just be late, so that is no reason to stop.
+            self.fresh = Some(part);
+        } else {
+            self.quiet[side] = if rows.is_empty() { self.quiet[side] + 1 } else { 0 };
+        }
+        self.answers.extend(rows.into_iter().map(Arc::new));
         self.loaded = (self.loaded.0.min(part.0), self.loaded.1.max(part.1));
         Ok(())
     }
 
+    /// How long to wait before asking for what is new.
+    fn pause(&self) -> i64 {
+        (self.span() / 100).max(10 * SEC)
+    }
+
+    /// Asks again, even where nothing was so far.
+    pub fn go_on(&mut self) {
+        self.quiet = [0; 2];
+    }
+
+    /// Tells that the last answers had no rows and it goes no further by itself.
+    pub fn gave_up(&self, before: &Self) -> Option<String> {
+        let now = |side: usize| self.quiet[side] == QUIET && before.quiet[side] < QUIET;
+        let to = match () {
+            _ if now(0) => format!("back to {}", day(self.loaded.0)),
+            _ if now(1) => format!("up to {}", day(self.loaded.1)),
+            _ => return None,
+        };
+        Some(format!("Nothing found {to} UTC. Move the view to look further."))
+    }
+
     /// Makes a document of all answers.
-    pub fn read(self, how: &Open) -> Result<Doc, Failure> {
+    pub fn read(mut self, how: &Open) -> Result<Doc, Failure> {
         let start = Instant::now();
         let input = Input::from(self.path.clone());
         let mut doc = match self.answers.as_slice() {
             [one] => Doc::read(&input, one.to_vec(), how, start)?.swap_remove(0),
             all => Doc::join(all.iter().map(|a| (input.clone(), Ok(a.to_vec()))).collect(), how, start)?,
         };
+        let last = doc.x.as_ref().and_then(|x| x.values.iter().copied().reduce(f64::max));
+        if let (Some(part), Some((_, last))) = (self.fresh, last.and_then(|x| doc.moments((x, x)))) {
+            // Rows that arrive late are still to come, so the next part begins right after the last one.
+            self.loaded.1 = last.saturating_add(1).clamp(part.0, part.1);
+        }
         doc.feed = Some(Box::new(self));
         Ok(doc)
     }
@@ -473,12 +524,22 @@ impl Feed {
         let span = self.span();
         if view.0 < from && self.quiet[0] < QUIET {
             Some((from - span, from))
-        } else if view.1 > to && now - to > (span / 100).max(10 * SEC) && self.quiet[1] < QUIET {
+        } else if view.1 > to && now - to.max(self.fresh.map_or(to, |f| f.1)) > self.pause() && self.quiet[1] < QUIET {
             Some((to, now.min(to + span)))
         } else {
             None
         }
     }
+}
+
+fn day(ns: i64) -> String {
+    moment(ns, "", false)[..16].replace('T', " ")
+}
+
+/// The beginning of a text on one line.
+fn brief(answer: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&answer[..answer.len().min(4000)]);
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
 }
 
 /// Whether there is more than a header. Answers may have any of the formats that files have.
@@ -526,6 +587,8 @@ mod tests {
             fill("http://h/q?q=SELECT * FROM \"m\" WHERE s='{system}' AND t>={from:ms}ms&x=%20", Within::Url),
             "http://h/q?q=SELECT%20*%20FROM%20%22m%22%20WHERE%20s='A%201%26%27x%22'%20AND%20t%3E=1741000000123ms&x=%20"
         );
+        assert_eq!(fill("http://h/?a=1 + 2%&b=%2B", Within::Url), "http://h/?a=1%20%2B%202%25&b=%2B");
+        assert_eq!(fill("http://h/?a=1+2", Within::Url), "http://h/?a=1+2");
         assert_eq!(fill("{from} {to}", Within::Plain), "2025-03-03T11:06:40.123Z 2025-03-03T11:06:41.001Z");
         assert_eq!(fill("{from:s} {to:s} {to:us}", Within::Plain), "1741000000 1741000002 1741000001000001");
         assert_eq!(fill("Token {secret:token}", Within::Plain), "Token s3=");
@@ -623,7 +686,17 @@ mod tests {
         let secrets = Values::from([("token".into(), secret.into())]);
         let (path, end) = (PathBuf::from("test"), 5001 * 60 * SEC);
         let source = config(text).unwrap();
-        Feed { source, path, values: Values::new(), secrets, answers: Vec::new(), loaded: (end, end), quiet: [0; 2] }
+        Feed {
+            source,
+            path,
+            values: Values::new(),
+            secrets,
+            answers: Vec::new(),
+            loaded: (end, end),
+            quiet: [0; 2],
+            fresh: None,
+            said: String::new(),
+        }
     }
 
     #[test]
@@ -638,7 +711,7 @@ mod tests {
         let mut f = feed(&text, "right");
         assert_eq!(f.latest(f.source.latest.as_ref().unwrap()).unwrap(), Some(5000 * 60 * SEC + 1));
         assert_eq!(list(&f.source, "system", &f.values, &f.secrets).unwrap(), ["0007", "0012"]);
-        f.load(minutes(4001, 5001)).unwrap();
+        f.load(minutes(4001, 5001), minutes(0, 9000).1).unwrap();
         let doc = f.read(&Open::Matching).unwrap();
         assert_eq!((doc.table.rows, doc.columns.as_slice()), (1000, &["time".to_owned(), "a".into(), "b".into()][..]));
         let (from, to) = doc.moments(doc.full_view()).unwrap();
@@ -651,18 +724,37 @@ mod tests {
         assert_eq!(f.missing(minutes(3900, 5001), now), Some(minutes(3001, 4001)));
         assert_eq!(f.missing(minutes(4500, 5100), now), Some(minutes(5001, 6001)));
         assert_eq!(f.missing(minutes(4500, 5100), 5002 * 60 * SEC), None, "too little to ask for");
-        f.load(minutes(3001, 4001)).unwrap();
+        f.load(minutes(3001, 4001), now).unwrap();
         let more = f.read(&Open::Again(Box::new(doc.arrangement()))).unwrap();
         assert_eq!(more.table.rows, 2000);
 
         // After some empty answers, it stops.
-        let mut f = *more.feed.unwrap();
+        let mut f = *more.feed.clone().unwrap();
         for _ in 0..3 {
             let part = f.missing(minutes(4500, 9000), now).unwrap();
-            f.load(part).unwrap();
+            f.load(part, now).unwrap();
         }
         assert_eq!((f.missing(minutes(4500, 9000), now), f.loaded.1), (None, minutes(0, 8001).1));
         assert!(f.missing(minutes(0, 9000), now).is_some(), "the other side goes on");
+        assert_eq!(f.said, "time,a");
+        let told = f.gave_up(more.feed.as_ref().unwrap()).unwrap();
+        assert!(told.starts_with("Nothing found up to 1970-01-06 13:21 UTC."), "{told}");
+        f.go_on();
+        assert!(f.missing(minutes(4500, 9000), now).is_some());
+
+        // Rows that reach the server late are asked for again, but not all the time.
+        let mut f = feed(&text, "right");
+        let now = minutes(0, 5010).1;
+        f.load(minutes(4010, 5010), now).unwrap();
+        let mut f = *f.read(&Open::Matching).unwrap().feed.unwrap();
+        assert_eq!(f.loaded.1, minutes(0, 5000).1 + 1);
+        assert_eq!(f.missing(minutes(4500, 5015), minutes(0, 5015).1), None);
+        let now = minutes(0, 5021).1;
+        assert_eq!(f.missing(minutes(4500, 5021), now), Some((f.loaded.1, now)));
+        f.load((f.loaded.1, now), now).unwrap();
+        assert_eq!(f.quiet, [0; 2]);
+        let f = *f.read(&Open::Matching).unwrap().feed.unwrap();
+        assert_eq!(f.loaded.1, minutes(0, 5000).1 + 1);
         assert!(asked.lock().unwrap().iter().all(|a| a.contains("graph-dracula") && a.contains("Token right")));
     }
 
@@ -688,15 +780,15 @@ mod tests {
     fn answers_with_a_problem_are_told() {
         let (at, asked) = server();
         let text = format!("[source]\nurl = '{at}/a'\nheaders = {{ Authorization = 'Token {{secret:token}}' }}");
-        let e = feed(&text, "wrong").load((0, 1)).unwrap_err();
+        let e = feed(&text, "wrong").load((0, 1), 1).unwrap_err();
         assert!(e.contains("401") && e.contains("who are you?") && !e.contains("wrong"), "{e}");
-        let e = feed(&text.replace("/a", "/moved"), "right").load((0, 1)).unwrap_err();
+        let e = feed(&text.replace("/a", "/moved"), "right").load((0, 1), 1).unwrap_err();
         assert!(e.contains("http://evil.example") && e.contains("config"), "{e}");
-        let e = feed("[source]\nurl = 'http://127.0.0.1:1/x?{secret:token}'", "hidden").load((0, 1)).unwrap_err();
+        let e = feed("[source]\nurl = 'http://127.0.0.1:1/x?{secret:token}'", "hidden").load((0, 1), 1).unwrap_err();
         assert!(e.contains("127.0.0.1:1") && !e.contains("hidden"), "{e}");
         // With a body, it is a POST.
         let post = format!("{text}\nbody = '{{\"from\": \"{{from}}\"}}'");
-        feed(&post, "right").load((0, 1)).unwrap();
+        feed(&post, "right").load((0, 1), 1).unwrap();
         let asked = asked.lock().unwrap();
         let last = asked.last().unwrap();
         assert!(last.starts_with("POST") && last.ends_with("{\"from\": \"1970-01-01T00:00:00.000Z\"}"), "{last}");

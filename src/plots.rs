@@ -567,6 +567,10 @@ fn resize(doc: &mut Doc, ui: &Ui, theme: &Theme, rects: &[PlotRects]) -> bool {
         }
         let (a, b) = (above.lines.height(), below.lines.height());
         let both = doc.plots[above.plot].height + doc.plots[below.plot].height;
+        if r.drag_stopped() || r.double_clicked() {
+            // A reload that is under way still has the old heights.
+            doc.revision += 1;
+        }
         let part = if r.double_clicked() {
             0.5
         } else if r.dragged() && r.drag_delta().y != 0.0 && a + b > 2.0 * LOWEST {

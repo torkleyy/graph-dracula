@@ -784,7 +784,8 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let c = &doc.channels[i];
-        if matches!(c.source, Source::Formula(_)) {
+        let copied = || doc.channels.iter().filter(|o| o.source == c.source).count() > 1;
+        if matches!(c.source, Source::Formula(_)) || copied() {
             delete = ui.button("Delete").clicked();
         } else {
             remove = ui.button("Remove from plot").clicked();

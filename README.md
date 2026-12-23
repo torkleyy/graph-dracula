@@ -162,7 +162,8 @@ bits = { 0 = "Running", 3 = "Hot" } # one lane per bit
 A config can also
 
 - **build upon others**, next to it or in the config folder: `include = ["base.toml", "private.toml?"]`. One that
-  ends in `?` may be missing. A channel with the name of an included one only changes what it mentions.
+  ends in `?` may be missing. A channel with the name of an included one only changes what it mentions. The app does
+  not write to such a config; saving the view makes a copy that stands alone.
 - **scale columns by their names**, such as fixed-point numbers: `[csv.scale]` with `"*_FP10" = 0.1`.
 - **say more about a bit**: `3 = { name = "Valve", on = "heat", off = "cool", color = "red" }`. Bits that are never
   set get no lane, unless they have `always = true`.
@@ -199,7 +200,8 @@ system = { url = "https://influx.example/query?db=plant&q=SHOW TAG VALUES WITH K
   share the config. It is only ever sent to this server; all addresses of a source have to be on the same one.
 - `url` may be a list. The rows are joined by time, like those of several files.
 - `latest` is an address that answers with the last row, for servers whose data does not reach until now.
-- `body` is sent along as a POST. `insecure = true` accepts any certificate, for servers that signed their own.
+- `body` is sent along as a POST. `insecure = true` accepts any certificate, for servers that signed their own. Secrets
+  are asked for anew then, as anyone could pose as the server.
 
 ### Formulas
 
