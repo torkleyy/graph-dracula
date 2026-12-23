@@ -16,25 +16,28 @@ A Windows binary links with `cargo zigbuild --release --target x86_64-pc-windows
 
 CI checks the formatting and runs the tests and clippy on stable Rust, on Linux, Windows and macOS.
 
-## Worktrees and landing
+## Worktrees and pull requests
 
-Branches land locally instead of through pull requests. Commit verified, task-related changes as you go and land
-them; no separate approval is needed.
+Changes reach `main` through pull requests; don't push to it directly. Commit verified, task-related changes as
+you go, open a pull request and merge your own once CI passes; no separate approval is needed.
 
-- Make each change in its own worktree, from the newest `main`:
-  `git pull && git worktree add ../graph-dracula-<branch> -b <branch>` in the main checkout.
+- Make each change in its own worktree, from the newest `main`. In the main checkout:
+  `git pull && git worktree add ../graph-dracula-<branch> -b <branch>`
 - Don't use `git stash`: every worktree shares one stash. Set work aside with a WIP commit.
-- To land, rebase the branch onto the newest `main` and run the tests, formatting check, clippy and Windows check
-  above. Never merge around a failure; compare with `main` first when it looks unrelated.
-- Then merge, push and clean up in the main checkout:
+- Run the formatting, tests and clippy above before pushing. CI repeats them on all three systems.
+- In the worktree, open the pull request and wait for CI, whose checks take a few seconds to appear:
 
   ```sh
-  git merge --no-ff <branch> && git push origin main
-  git worktree remove ../graph-dracula-<branch> && git branch -d <branch>
+  git push -u origin <branch> && gh pr create
+  gh pr checks --watch
   ```
 
-- CI repeats the checks after the push. Wait for it (`gh run list`, then `gh run watch <id> --exit-status`) and fix
-  what fails.
+- Never merge with a failing check; compare with `main` first when it looks unrelated. Then, in the main checkout:
+
+  ```sh
+  git worktree remove ../graph-dracula-<branch>
+  gh pr merge <branch> --merge --delete-branch && git pull
+  ```
 
 ## Release
 
