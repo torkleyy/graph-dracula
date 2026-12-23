@@ -27,38 +27,59 @@ pub struct XMap<'a> {
     pub curve: Option<&'a Series>,
 }
 
-/// The first index in `from..` where `x >= v`, fast when it is close to `from`.
-fn seek(x: &[f64], from: usize, v: f64) -> usize {
-    let (mut lo, mut jump) = (from, 1);
-    while lo + jump < x.len() && x[lo + jump] < v {
-        lo += jump;
-        jump *= 2;
+/// The first index in `from..` where `x >= v`, fast when it is close to `guess`.
+fn seek(x: &[f64], from: usize, guess: usize, v: f64) -> usize {
+    let guess = guess.clamp(from, x.len());
+    // All before `lo` is less than `v`, and nothing from `hi` on is.
+    let (mut lo, mut hi, mut jump) = (from, x.len(), 1);
+    if x.get(guess).is_some_and(|a| *a < v) {
+        lo = guess + 1;
+        while lo + jump < hi {
+            if x[lo + jump] < v {
+                lo += jump + 1;
+                jump *= 2;
+            } else {
+                hi = lo + jump;
+            }
+        }
+    } else {
+        hi = guess;
+        while lo + jump < hi {
+            if x[hi - jump] < v {
+                lo = hi - jump + 1;
+            } else {
+                hi -= jump;
+                jump *= 2;
+            }
+        }
     }
-    let end = (lo + jump + 1).min(x.len());
-    lo + x[lo.min(end)..end].partition_point(|a| *a < v)
+    lo + x[lo..hi].partition_point(|a| *a < v)
+}
+
+/// The rows within a part of an x axis that never decreases, plus one on each side.
+pub fn rows_in(x: &[f64], view: (f64, f64)) -> (usize, usize) {
+    let from = x.partition_point(|v| *v < view.0);
+    let to = x.partition_point(|v| *v <= view.1);
+    (from.saturating_sub(1), (to + 1).min(x.len()))
 }
 
 impl<'a> XMap<'a> {
     pub fn new(x: &'a [f64], view: (f64, f64), width: u32, curve: Option<&'a Series>) -> Self {
         let width = width.max(1) as f64;
         let (lo, scale) = (view.0, width / (view.1 - view.0));
-        let (mut first, mut last) = (0, x.len());
+        let (first, last) = if curve.is_some() { (0, x.len()) } else { rows_in(x, view) };
         let mut bins = Vec::new();
-        if curve.is_none() {
-            let from = x.partition_point(|v| *v < view.0);
-            let to = x.partition_point(|v| *v <= view.1);
-            first = from.saturating_sub(1);
-            last = (to + 1).min(x.len());
-            if last - first > width as usize * 4 {
-                bins.reserve(width as usize + 1);
-                let mut at = from;
-                for c in 0..=width as usize {
-                    at = seek(x, at, lo + c as f64 / scale);
-                    bins.push(at.min(to));
-                }
-                bins[0] = first;
-                bins[width as usize] = last;
+        if curve.is_none() && last - first > width as usize * 4 {
+            bins.reserve(width as usize + 1);
+            // Most samples are evenly spaced, so a column likely has as many rows as the one before.
+            let (mut before, mut at) = (first, first);
+            for c in 0..=width as usize {
+                let next = seek(x, at, at + (at - before), lo + c as f64 / scale).min(last);
+                (before, at) = (at, next);
+                bins.push(at);
             }
+            bins[0] = first;
+            bins[width as usize] = last;
         }
         Self { x, lo, scale, width, first, last, bins, curve }
     }
@@ -385,6 +406,21 @@ mod tests {
             }
         }
         assert_eq!(m.bins.windows(2).map(|w| w[1] - w[0]).sum::<usize>(), m.last - m.first);
+    }
+
+    #[test]
+    fn seeks_from_any_guess() {
+        // Even at first, then with repeated values and gaps.
+        let x: Vec<f64> = (0..300).map(|i| if i < 100 { i as f64 } else { (i / 7 * i / 9) as f64 }).collect();
+        assert!(x.is_sorted());
+        for from in [0, 5, 99, 299, 300] {
+            for guess in (0..=310).step_by(3) {
+                for v in x.iter().flat_map(|v| [*v, v + 0.5]).chain([-1.0]).step_by(5) {
+                    let want = from + x[from..].partition_point(|a| *a < v);
+                    assert_eq!(seek(&x, from, guess, v), want, "{v} from {from}, guess {guess}");
+                }
+            }
+        }
     }
 
     #[test]

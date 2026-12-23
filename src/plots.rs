@@ -235,7 +235,7 @@ pub fn free_y(doc: &mut Doc, st: &mut PlotState) {
 }
 
 /// Fits the y axes that the user did not move, and plays the animation after a jump.
-fn settle_views(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, width: u32) {
+fn settle_views(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env) {
     let now = ui.input(|i| i.time);
     if let Some(from) = st.jump.take() {
         let to = View::of(doc);
@@ -257,10 +257,7 @@ fn settle_views(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, width: u3
     let Some(x) = &doc.x else { return };
     // Fits to where the glide ends, or the scale would move twice.
     let end = st.glide.as_ref().map_or(doc.view, |g| g.to.x);
-    let rows = (env.fit_y && x.sorted()).then(|| {
-        let map = XMap::new(&x.values, end, width, None);
-        (map.first, map.last)
-    });
+    let rows = (env.fit_y && x.sorted()).then(|| draw::rows_in(&x.values, end));
     for p in 0..doc.plots.len() {
         for side in [Side::Left, Side::Right] {
             let k = side as usize;
@@ -321,7 +318,7 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let hover = interact(doc, st, ui, env.theme, &rects, x_axis).filter(|_| !env.clean);
 
     let width = ((x1 - x0) * ppp).round() as u32;
-    settle_views(doc, st, ui, env, width);
+    settle_views(doc, st, ui, env);
     let Some(x) = &doc.x else { return };
     let (values, curve) = (x.values.clone(), x.curve.clone());
     let map = XMap::new(&values, doc.view, width, curve.as_deref());
