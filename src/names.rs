@@ -444,7 +444,7 @@ pub fn choose_x(doc: &mut Doc, ui: &mut Ui, theme: &Theme) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.12).min(90.0));
         ui.heading("Which column is the x axis?");
-        ui.label("No time column was found in this file.");
+        ui.label("No column holds a time or rises in even steps.");
         ui.add_space(14.0);
         ui.allocate_ui(vec2(440.0, ui.available_height() - 20.0), |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {

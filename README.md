@@ -5,8 +5,8 @@ A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Li
 ![An e-bike ride with speed, power, motor temperature, error codes and status bits](docs/screenshot.png)
 
 - **Opens CSV files as they are.** It detects the separator, decimal comma, encoding, header, units,
-  preamble lines, column types and the time format. A time column becomes the x axis; without one, you
-  pick the x column.
+  preamble lines, column types and the time format. A time column becomes the x axis, or else one that rises
+  in even steps; without either, you pick the x column.
 - **Fast.** 3 million rows (208 MB) load in about 0.2 s, and zooming takes about 2 ms of CPU time per
   frame on an Apple silicon laptop.
 - **Lines, steps, bits, states and events.** Status registers become one lane per bit, codes become
