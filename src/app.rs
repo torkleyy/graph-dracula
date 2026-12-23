@@ -126,6 +126,9 @@ impl App {
         // Zooming the interface would fight with zooming the plots.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let settings = Settings::load();
+        if let Some(l) = &settings.language {
+            config::set_language(l);
+        }
         let mut app = Self {
             tabs: Vec::new(),
             active: 0,

@@ -143,6 +143,11 @@ pub fn set_title(title: &str) {
     document().set_title(title);
 }
 
+/// The first choice of the user, such as `de-AT`.
+pub fn language() -> String {
+    web_sys::window().and_then(|w| w.navigator().language()).unwrap_or_default()
+}
+
 pub fn is_mac() -> bool {
     static MAC: LazyLock<bool> = LazyLock::new(|| {
         let agent = web_sys::window().and_then(|w| w.navigator().user_agent().ok());
