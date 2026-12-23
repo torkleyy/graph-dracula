@@ -1,0 +1,67 @@
+name: Web
+
+# Builds the version that runs in a browser. Every push to main publishes it on graph.torkleyy.com.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TRUNK: trunk-x86_64-unknown-linux-musl.tar.gz
+      TRUNK_SHA256: 8c2ace46d7aac385096fee7e6905047a6b449b7917031f2b91e9a1caf437b827
+      ABOUT: cargo-about-0.9.3-x86_64-unknown-linux-musl
+      ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown \
+            --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the tools
+        run: |
+          mkdir "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSL --retry 3 -O "https://github.com/trunk-rs/trunk/releases/download/v0.22.3/$TRUNK"
+          curl -fsSL --retry 3 -O \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$ABOUT.tar.gz"
+          printf '%s  %s\n' "$TRUNK_SHA256" "$TRUNK" "$ABOUT_SHA256" "$ABOUT.tar.gz" | sha256sum --check
+          tar xzf "$TRUNK" && tar xzf "$ABOUT.tar.gz"
+          printf '%s\n' "$PWD" "$PWD/$ABOUT" >> "$GITHUB_PATH"
+      - run: cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+      - run: trunk build --release --locked --skip-version-check
+      - name: Add the licenses
+        run: |
+          cargo-about generate --locked about.hbs -o THIRD-PARTY.txt
+          cat LICENSE assets/Sans-LICENSE.txt THIRD-PARTY.txt > target/web/licenses.txt
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: target/web
+
+  deploy:
+    name: Publish
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: pages
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -8,7 +8,7 @@ use crate::{
     names,
     plots::{self, Env, PlotState},
     theme::{self, Choice, Theme},
-    watch::{self, Stamp, Watch},
+    watch::{Stamp, Watch},
 };
 use eframe::{
     egui::{self, Align, Align2, Button, Color32, FontId, Key, Layout, Modifiers, RichText, Sense, Ui, pos2, vec2},
@@ -17,8 +17,11 @@ use eframe::{
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
-    time::Instant,
 };
+use web_time::Instant;
+
+/// In a web page, which has no folders, and whose browser keeps some shortcuts for itself.
+const WEB: bool = cfg!(target_arch = "wasm32");
 
 const MOUSE: [(&str, &str); 7] = [
     ("Scroll, pinch", "Zoom at the pointer"),
@@ -161,6 +164,12 @@ impl App {
         self.active = self.tabs.len() - 1;
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        crate::web::pick(ctx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_dialog(&mut self, ctx: &egui::Context) {
         let files = rfd::FileDialog::new()
             .add_filter("Tables", &["csv", "tsv", "txt", "dat", "log"])
@@ -172,7 +181,9 @@ impl App {
     }
 
     fn close(&mut self, i: usize) {
-        self.tabs.remove(i);
+        let _tab = self.tabs.remove(i);
+        #[cfg(target_arch = "wasm32")]
+        crate::web::forget(&_tab.path);
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -277,7 +288,7 @@ impl App {
         }
         if press(Key::W) {
             self.close(self.active);
-        } else if press(Key::R) {
+        } else if !WEB && press(Key::R) {
             self.reload(ctx);
         } else if press(Key::Y) {
             self.toggle_fit();
@@ -288,7 +299,7 @@ impl App {
         {
             if press(Key::Num0) {
                 plots::reset(doc, plots);
-            } else if press(Key::S) {
+            } else if !WEB && press(Key::S) {
                 self.save_as = Some(config_name(doc));
             }
             // In a text field, this copies the text.
@@ -386,8 +397,8 @@ impl App {
                                     self.active = i;
                                 }
                                 let cross = RichText::new("×").color(theme.overlay);
-                                if r.middle_clicked() || (on && ui.button(cross).on_hover_text(shortcut("W")).clicked())
-                                {
+                                let hint = if WEB { "Close".into() } else { shortcut("W") };
+                                if r.middle_clicked() || (on && ui.button(cross).on_hover_text(hint).clicked()) {
                                     close = Some(i);
                                 }
                             }
@@ -447,6 +458,9 @@ impl App {
         let mut apply = None;
         let mut reload = false;
         let auto = doc.config == Config::default();
+        if WEB && doc.configs.is_empty() {
+            return;
+        }
         let label = if auto { "Config: automatic".to_owned() } else { format!("Config: {}", doc.config.name) };
         ui.menu_button(label, |ui| {
             ui.set_min_width(210.0);
@@ -461,6 +475,9 @@ impl App {
                 {
                     apply = Some(c.clone());
                 }
+            }
+            if WEB {
+                return;
             }
             ui.separator();
             if ui.add(Button::new("Save view as config …").shortcut_text(shortcut("S"))).clicked() {
@@ -549,10 +566,11 @@ impl App {
         if self.show_controls {
             let modal = dialog(ctx, "controls").show(ctx, |ui| {
                 ui.set_width(430.0);
-                let keys = KEYS.map(|(k, what)| {
-                    let key = if k == "⇥" { "Ctrl + Tab".to_owned() } else { shortcut(k) };
-                    (key, what)
+                let keys = KEYS.iter().filter(|(k, _)| !WEB || "OCY0".contains(k)).map(|(k, what)| {
+                    let key = if *k == "⇥" { "Ctrl + Tab".to_owned() } else { shortcut(k) };
+                    (key, *what)
                 });
+                let keys: Vec<_> = keys.collect();
                 let mouse = MOUSE.map(|(k, what)| (k.to_owned(), what));
                 for (n, (name, rows)) in [("Mouse", &mouse[..]), ("Keyboard", &keys[..])].into_iter().enumerate() {
                     ui.add_space(if n > 0 { 14.0 } else { 0.0 });
@@ -597,8 +615,12 @@ impl App {
     fn welcome(&mut self, ui: &mut Ui, theme: &Theme) {
         const ROW: f32 = 30.0;
         let mut pick = None;
-        let recent = self.settings.recent.len() as f32;
-        let height = 236.0 + if recent > 0.0 { 44.0 + recent * ROW } else { 0.0 };
+        #[cfg(target_arch = "wasm32")]
+        let (heading, files) = ("Samples", crate::web::samples());
+        #[cfg(not(target_arch = "wasm32"))]
+        let (heading, files) = ("Recent", self.settings.recent.clone());
+        let rows = files.len() as f32;
+        let height = 236.0 + if rows > 0.0 { 44.0 + rows * ROW } else { 0.0 } + if WEB { 54.0 } else { 0.0 };
         ui.vertical_centered(|ui| {
             ui.add_space(((ui.available_height() - height) * 0.42).max(8.0));
             ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(88.0, 88.0)));
@@ -606,18 +628,21 @@ impl App {
             ui.label(RichText::new("Graph Dracula").font(layout::semibold(28.0)).color(theme.text));
             ui.add_space(2.0);
             ui.label("Drop CSV files here to plot them");
+            if WEB {
+                ui.label("They stay on your computer");
+            }
             ui.add_space(14.0);
             if ui.add(primary(theme, "Open files …")).on_hover_text(shortcut("O")).clicked() {
                 self.open_dialog(&ui.ctx().clone());
             }
-            if recent > 0.0 {
+            if rows > 0.0 {
                 ui.add_space(26.0);
-                ui.label(RichText::new("Recent").font(medium(12.0)).color(theme.overlay));
+                ui.label(RichText::new(heading).font(medium(12.0)).color(theme.overlay));
                 ui.add_space(2.0);
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for p in &self.settings.recent {
+                for p in &files {
                     let (row, r) = ui.allocate_exact_size(vec2(440.0, ROW), Sense::click());
                     if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         pick = Some(p.clone());
@@ -632,6 +657,10 @@ impl App {
                     let folder = p.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
                     let folder = names::cut(ui, folder.into_owned(), FontId::proportional(12.0), theme.overlay, room);
                     ui.painter().galley(at(row.right() - 12.0 - folder.size().x, &folder), folder, theme.overlay);
+                }
+                if WEB {
+                    ui.add_space(18.0);
+                    links(ui);
                 }
             });
         });
@@ -653,14 +682,33 @@ fn failure(ui: &mut Ui, theme: &Theme, path: &Path, reason: &str) -> (bool, bool
         ui.label(RichText::new(path.display().to_string()).size(12.0).color(theme.overlay));
         ui.add_space(14.0);
         // Centred by hand, as a row does not know its width in advance.
-        ui.allocate_ui(vec2(168.0, 28.0), |ui| {
+        ui.allocate_ui(vec2(if WEB { 80.0 } else { 168.0 }, 28.0), |ui| {
             ui.horizontal(|ui| {
                 close = ui.add(Button::new("Close").min_size(vec2(80.0, 28.0)).fill(theme.surface0)).clicked();
-                again = ui.add(primary(theme, "Try again").min_size(vec2(80.0, 28.0))).clicked();
+                if !WEB {
+                    again = ui.add(primary(theme, "Try again").min_size(vec2(80.0, 28.0))).clicked();
+                }
             });
         });
     });
     (again, close)
+}
+
+/// Where the page comes from.
+fn links(ui: &mut Ui) {
+    let links = [
+        ("Desktop app", concat!(env!("CARGO_PKG_REPOSITORY"), "/releases")),
+        ("Source code", env!("CARGO_PKG_REPOSITORY")),
+        ("Licenses", "licenses.txt"),
+    ];
+    ui.allocate_ui(vec2(250.0, 20.0), |ui| {
+        ui.columns(links.len(), |columns| {
+            for (ui, (text, url)) in columns.iter_mut().zip(links) {
+                let link = egui::Hyperlink::from_label_and_url(RichText::new(text).size(12.0), url);
+                ui.vertical_centered(|ui| ui.add(link.open_in_new_tab(true)));
+            }
+        });
+    });
 }
 
 /// A button for the main action.
@@ -709,12 +757,29 @@ fn config_name(doc: &Doc) -> String {
     if doc.config == Config::default() { stem() } else { doc.config.name.clone() }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn load(ctx: &egui::Context, path: &Path, how: Open) -> Loaded {
+    let (tx, rx) = mpsc::channel();
+    let (ctx, path) = (ctx.clone(), path.to_owned());
+    js_sys::futures::spawn_local(async move {
+        let start = Instant::now();
+        let doc = match crate::web::read(&path).await {
+            Ok(bytes) => Doc::read(&path, bytes, &how, start),
+            Err(text) => Err(Failure { text, unreadable: true }),
+        };
+        let _ = tx.send((None, doc));
+        ctx.request_repaint();
+    });
+    rx
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn load(ctx: &egui::Context, path: &Path, how: Open) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let (ctx, path) = (ctx.clone(), path.to_owned());
     std::thread::spawn(move || {
         // From before reading, so that a change in the meantime is noticed.
-        let stamp = watch::stamp(&path);
+        let stamp = crate::watch::stamp(&path);
         let _ = tx.send((stamp, Doc::open(&path, &how)));
         ctx.request_repaint();
     });
@@ -722,7 +787,11 @@ fn load(ctx: &egui::Context, path: &Path, how: Open) -> Loaded {
 }
 
 fn shortcut(key: &str) -> String {
-    if cfg!(target_os = "macos") { format!("⌘{key}") } else { format!("Ctrl+{key}") }
+    #[cfg(target_arch = "wasm32")]
+    let mac = crate::web::is_mac();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mac = cfg!(target_os = "macos");
+    if mac { format!("⌘{key}") } else { format!("Ctrl+{key}") }
 }
 
 fn reveal(dir: &Path) {
@@ -794,8 +863,12 @@ impl eframe::App for App {
             self.applied = Some((theme, layout));
         }
         self.poll(&ctx);
-        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
-            self.open(&ctx, f.path().to_owned(), None);
+        #[cfg(target_arch = "wasm32")]
+        let files = crate::web::arrived(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        let files = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect::<Vec<_>>());
+        for f in files {
+            self.open(&ctx, f, None);
         }
         self.shortcuts(&ctx);
 
@@ -853,6 +926,9 @@ impl eframe::App for App {
         }
         let name = self.tabs.get(self.active).map_or("Graph Dracula".to_owned(), |t| title(&t.path));
         if self.window_title != name {
+            #[cfg(target_arch = "wasm32")]
+            crate::web::set_title(&name);
+            #[cfg(not(target_arch = "wasm32"))]
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(name.clone()));
             self.window_title = name;
         }

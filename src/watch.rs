@@ -26,6 +26,10 @@ impl Watch {
     pub fn new(ctx: &egui::Context) -> Self {
         let (tx, changed) = mpsc::channel();
         let files: Arc<Mutex<Vec<(PathBuf, Stamp)>>> = Arc::default();
+        // A page is not told about changes, and has no threads.
+        if cfg!(target_arch = "wasm32") {
+            return Self { files, changed };
+        }
         let (list, ctx) = (files.clone(), ctx.clone());
         std::thread::spawn(move || {
             loop {

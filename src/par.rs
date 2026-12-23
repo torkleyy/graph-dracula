@@ -3,9 +3,14 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// How many threads are worth starting. A web page has only its own.
+pub fn cores() -> usize {
+    if cfg!(target_arch = "wasm32") { 1 } else { std::thread::available_parallelism().map_or(4, |c| c.get()) }
+}
+
 /// Runs `f(0..n)` on all cores and returns the results in order.
 pub fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(4, |c| c.get()).min(n);
+    let threads = cores().min(n);
     if threads <= 1 {
         return (0..n).map(f).collect();
     }
