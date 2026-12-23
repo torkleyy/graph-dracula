@@ -73,3 +73,30 @@ impl Watch {
         self.changed.try_iter().collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::{Doc, Open};
+
+    #[test]
+    fn a_folder_changes_with_its_files() {
+        let dir = std::env::temp_dir().join(format!("graph-dracula-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let folder = [dir.clone()];
+        let rows = || Doc::open_files(&folder, &Open::Matching).map(|d| (d.table.rows, d.joined));
+        assert!(rows().is_err());
+        write("a.csv", "time,v\n2025-01-01 00:00:00,5\n2025-01-01 00:00:01,7\n");
+        write("notes.txt", "not a table");
+        assert_eq!(rows().unwrap(), (2, 1));
+        let first = stamp(&folder);
+        write("b.csv", "time,v\n2025-01-02 00:00:00,5\n2025-01-02 00:00:01,7\n");
+        let second = stamp(&folder);
+        assert!(first.is_some() && first != second);
+        assert_eq!(rows().unwrap(), (4, 2));
+        write("b.csv", "time,v\n2025-01-02 00:00:00,5\n2025-01-02 00:00:01,7\n2025-01-02 00:00:02,8\n");
+        assert_ne!(stamp(&folder), second);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -690,18 +690,18 @@ fn name_of(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// The files of a folder that are tables. If they are of several kinds, those of the most common one.
+/// The tables in a folder. If it has several kinds of files, these are the ones that come first in the list of
+/// endings, since a text next to CSV files is rather a note.
 pub fn tables_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut kinds: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    for path in std::fs::read_dir(dir)?.filter_map(|e| Some(e.ok()?.path())) {
-        let kind = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        if csv::ENDINGS.contains(&kind.as_str()) && !name_of(&path).starts_with('.') && path.is_file() {
-            kinds.entry(kind).or_default().push(path);
-        }
-    }
-    let mut files = kinds.into_values().max_by_key(Vec::len).unwrap_or_default();
+    let kind = |path: &Path| {
+        let ending = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        csv::ENDINGS.iter().position(|e| *e == ending).filter(|_| !name_of(path).starts_with('.') && path.is_file())
+    };
+    let entries = std::fs::read_dir(dir)?.filter_map(|e| Some(e.ok()?.path()));
+    let mut files: Vec<_> = entries.filter_map(|path| Some((kind(&path)?, path))).collect();
     files.sort();
-    Ok(files)
+    let first = files.first().map(|f| f.0);
+    Ok(files.into_iter().filter(|f| Some(f.0) == first).map(|f| f.1).collect())
 }
 
 impl Doc {
