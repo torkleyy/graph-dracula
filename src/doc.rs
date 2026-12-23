@@ -2,7 +2,7 @@
 
 use crate::{
     axis::XKind,
-    config::{self, AxisConfig, BitDetails, ChannelConfig, Config, Match, Names, PlotConfig, Side, Style, Text},
+    config::{self, AxisConfig, BitDetails, ChannelConfig, Config, Entry, Match, Names, PlotConfig, Side, Style, Text},
     csv::{self, Data, Table},
     expr::{self, Expr, Scope},
     par,
@@ -69,6 +69,11 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Whether a lane is only ever on or off.
+    pub fn is_switch(&self, lane: &Lane) -> bool {
+        lane.bit.is_some() || self.states.iter().all(|v| *v == 0.0 || *v == 1.0)
+    }
+
     /// The bits of the value at a row.
     fn register(&self, row: usize) -> u64 {
         self.exact.as_ref().map_or_else(|| series::register(self.series.values[row]), |e| e[row])
@@ -200,7 +205,7 @@ pub struct Doc {
     pub x: Option<XAxis>,
     pub channels: Vec<Channel>,
     pub plots: Vec<Plot>,
-    lookups: BTreeMap<String, HashMap<i64, Text>>,
+    lookups: BTreeMap<String, HashMap<i64, Entry>>,
     pub configs: Vec<Config>,
     /// The config in use, or an empty one for the automatic layout.
     pub config: Config,
@@ -1367,8 +1372,8 @@ impl Doc {
         if v.is_nan() {
             return None;
         }
-        if let Some(t) = c.lookup.as_ref().and_then(|l| self.lookups.get(l)) {
-            return t.get(&(v as i64)).filter(|_| v.fract() == 0.0).map(Text::get);
+        if c.lookup.as_ref().is_some_and(|l| self.lookups.contains_key(l)) {
+            return self.entry(c, v).map(|e| e.text().get());
         }
         match c.source {
             Source::Column(i) => match &self.table.columns[i].data {
@@ -1377,6 +1382,21 @@ impl Doc {
             },
             _ => None,
         }
+    }
+
+    /// What else the lookup table says about a value.
+    pub fn detail(&self, c: &Channel, v: f64) -> Option<&str> {
+        self.entry(c, v)?.detail().map(Text::get)
+    }
+
+    fn entry(&self, c: &Channel, v: f64) -> Option<&Entry> {
+        let table = self.lookups.get(c.lookup.as_ref()?)?;
+        table.get(&(v as i64)).filter(|_| v.fract() == 0.0)
+    }
+
+    /// Zero is the resting state of codes and switches.
+    pub fn is_resting(&self, c: &Channel, switch: bool, v: f64) -> bool {
+        v == 0.0 && (switch || !self.is_text(c))
     }
 
     pub fn is_text(&self, c: &Channel) -> bool {

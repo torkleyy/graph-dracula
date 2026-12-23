@@ -5,6 +5,7 @@ use crate::{
     config::{Side, Style},
     doc::{Channel, Doc, Range, XAxis},
     draw::{self, Span, XMap},
+    events,
     gpu::{Block, Fill, Gpu, Line, Scene},
     layout::{Layout, Metrics, medium},
     names,
@@ -76,6 +77,9 @@ pub struct PlotState {
     /// Width of the widest label of the left and the right axes in the last frame.
     ticks: [f32; 2],
     pub names: names::State,
+    pub events: events::State,
+    /// A part of the x axis to point out in the next frame, set while hovering an event.
+    pub mark: Option<Range>,
     scenes: HashMap<usize, Arc<Scene>>,
 }
 
@@ -188,6 +192,15 @@ fn limit_x(doc: &Doc, want: Range) -> Range {
     // Always keep a bit of data in reach.
     let shift = (full.0 - want.1 + span * 0.05).max(0.0) + (full.1 - want.0 - span * 0.05).min(0.0);
     (want.0 + shift, want.1 + shift)
+}
+
+/// Brings a part of the x axis into view, with some of what is around it.
+pub fn go_to(doc: &mut Doc, st: &mut PlotState, part: Range) {
+    let Some(x) = &doc.x else { return };
+    let around = ((part.1 - part.0) * 1.5).max(x.step * 60.0);
+    st.land(doc);
+    st.jump = Some(View::of(doc));
+    doc.view = limit_x(doc, (part.0 - around, part.1 + around));
 }
 
 pub fn reset(doc: &mut Doc, st: &mut PlotState) {
@@ -313,6 +326,9 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     });
     paint_x_axis(doc, ui, env, &rects, x_axis, full, pill);
     paint_events(doc, st, ui, env, &rects, &map, ppp);
+    if let Some(part) = st.mark.take().filter(|_| !env.clean) {
+        paint_mark(ui, env, &rects, &map, ppp, part);
+    }
 
     // Names come after the plots, since they react to the pointer first.
     let rest = x_sorted(doc).then(|| map.nearest(map.width)).flatten();
@@ -813,10 +829,9 @@ fn build_scene(
         let pad = (bottom - top) * if lane.bit.is_some() { m.bit_pad } else { 0.1 };
         let dark = env.theme.dark;
         let ink = env.theme.ink(c.lane_ink(lane.bit));
-        let two_state = lane.bit.is_some() || cache.states.iter().all(|v| *v == 0.0 || *v == 1.0);
+        let two_state = cache.is_switch(lane);
         for Span { from, to, value } in draw::spans(map, &lane.runs) {
-            // Zero is the resting state of codes and switches.
-            let resting = value == Some(0.0) && (two_state || !text);
+            let resting = value.is_some_and(|v| doc.is_resting(c, two_state, v));
             let (color, alpha): (Color32, f32) = match value {
                 _ if resting => (env.theme.surface1, if dark { 0.22 } else { 0.25 }),
                 None => (ink, 0.7),
@@ -1012,6 +1027,24 @@ fn paint_events(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, rects: &[
             painter.rect_filled(tag, 4.0, t.plot.lerp_to_gamma(color, if hovered { 0.3 } else { 0.18 }));
             painter.with_clip_rect(tag).galley(tag.min + vec2(6.0, (17.0 - text.size().y) / 2.0), text, ink);
         }
+    }
+}
+
+/// Points out a part of the x axis on all plots.
+fn paint_mark(ui: &Ui, env: &Env, rects: &[PlotRects], map: &XMap, ppp: f32, part: Range) {
+    let accent = env.theme.accent();
+    for r in rects {
+        let at = |x: f64| r.area.left() + (map.px(x) as f32 / ppp).clamp(-10.0, r.area.width() + 10.0);
+        let band = Rect::from_x_y_ranges(at(part.0)..=at(part.1), r.area.y_range());
+        let painter = ui.painter().with_clip_rect(r.area);
+        painter.rect(
+            // A short event has to be visible, too.
+            band.expand2(vec2(1.0, 0.0)),
+            0.0,
+            accent.gamma_multiply(0.14),
+            Stroke::new(1.0, accent.gamma_multiply(0.7)),
+            StrokeKind::Outside,
+        );
     }
 }
 

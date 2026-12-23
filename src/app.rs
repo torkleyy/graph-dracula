@@ -3,6 +3,7 @@
 use crate::{
     config::{self, Config, Settings},
     doc::{Doc, Failure, Open},
+    events,
     gpu::Gpu,
     layout::{self, medium},
     names,
@@ -35,12 +36,13 @@ const MOUSE: [(&str, &str); 8] = [
     ("Click a name, its swatch", "Edit or hide the channel"),
     ("Drag a name", "Move it to another plot"),
 ];
-const KEYS: [(&str, &str); 8] = [
+const KEYS: [(&str, &str); 9] = [
     ("O", "Open files"),
     ("W", "Close the file"),
     ("R", "Reload the file and configs"),
     ("S", "Save the view as a config"),
     ("C", "Copy the view as an image"),
+    ("E", "List the events"),
     ("Y", "Fit y to the visible range"),
     ("0", "Reset the zoom"),
     ("⇥", "Next file, with Shift the previous one"),
@@ -305,6 +307,8 @@ impl App {
         {
             if press(Key::Num0) {
                 plots::reset(doc, plots);
+            } else if !WEB && events::possible(doc) && press(Key::E) {
+                self.settings.events ^= true;
             } else if !WEB && press(Key::S) {
                 self.save_as = Some(config_name(doc));
             }
@@ -434,6 +438,7 @@ impl App {
                 && doc.x.is_some()
             {
                 ui.separator();
+                let listable = events::possible(doc);
                 let reset = ui.add(Button::new("Reset zoom").shortcut_text(shortcut("0"))).clicked();
                 if reset {
                     plots::reset(doc, plots);
@@ -443,6 +448,15 @@ impl App {
                 let what = "The y axes follow the part of the data that is in view";
                 if ui.add(fit).on_hover_text(what).clicked() {
                     self.toggle_fit();
+                }
+                if listable {
+                    let mark = if self.settings.events { "✓ " } else { "" };
+                    let list = Button::new(format!("{mark}List of events"));
+                    let list = if WEB { list } else { list.shortcut_text(shortcut("E")) };
+                    let what = "When states, bits and events began and how long they lasted";
+                    if ui.add(list).on_hover_text(what).clicked() {
+                        self.settings.events ^= true;
+                    }
                 }
                 if ui.add(Button::new("Copy as image").shortcut_text(shortcut("C"))).clicked() {
                     self.copying = Copying::Soon;
@@ -615,6 +629,26 @@ impl App {
             let edge = egui::Stroke::new(2.0, theme.accent());
             p.rect(r.shrink(14.0), 14.0, theme.accent().gamma_multiply(0.06), edge, egui::StrokeKind::Inside);
             p.text(r.center(), Align2::CENTER_CENTER, "Drop to open", layout::semibold(22.0), theme.text);
+        }
+    }
+
+    fn event_list(&mut self, ui: &mut Ui, theme: &Theme) {
+        let Tab { body: Body::Ready(doc), plots, .. } = &mut self.tabs[self.active] else { return };
+        if !self.settings.events || !events::possible(doc) {
+            return;
+        }
+        let tones = self.settings.layout.tones(theme);
+        let frame = egui::Frame::new().fill(tones.window).inner_margin(egui::Margin::symmetric(16, 6));
+        let panel = egui::Panel::bottom("events").frame(frame).resizable(true).default_size(190.0);
+        let close = panel.size_range(80.0..=ui.available_height() * 0.6).show(ui, |ui| {
+            if self.copying.is_clean() {
+                ui.visuals_mut().disabled_alpha = 1.0;
+                ui.disable();
+            }
+            events::show(doc, plots, ui, theme)
+        });
+        if close.inner {
+            self.settings.events = false;
         }
     }
 
@@ -897,6 +931,7 @@ impl eframe::App for App {
             let frame = egui::Frame::new().fill(window);
             egui::CentralPanel::default().frame(frame).show(ui, |ui| self.welcome(ui, theme));
         } else {
+            self.event_list(ui, theme);
             let env = Env {
                 theme,
                 gpu: &self.gpu,

@@ -12,6 +12,7 @@ A small, fast viewer for time series in CSV files. Runs on macOS, Windows and Li
   frame on an Apple silicon laptop.
 - **Lines, steps, bits, states and events.** Status registers become one lane per bit, codes become
   labelled blocks, and sparse comments become markers.
+- **A list of events**: when each error, state or bit began and how long it lasted. A click goes there.
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
 - **Two layouts**: Tracks with names and values beside each plot, and Instrument with large readouts.
@@ -56,6 +57,7 @@ You can also drop files onto the window. Several files open as tabs.
 | ⌘/Ctrl + O, W, R | Open, close, reload |
 | ⌘/Ctrl + S, C | Save the view as a config, copy it as an image |
 | ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
+| ⌘/Ctrl + E | List the events |
 | Ctrl + Tab | Next file, with Shift the previous one |
 | Click a name | Edit the channel: colour, formula, unit, style, axis |
 | Click a swatch | Show or hide the channel |
@@ -130,6 +132,7 @@ A config can also
 - **scale columns by their names**, such as fixed-point numbers: `[csv.scale]` with `"*_FP10" = 0.1`.
 - **say more about a bit**: `3 = { name = "Valve", on = "heat", off = "cool", color = "red" }`. Bits that are never
   set get no lane, unless they have `always = true`.
+- **say more about a code**: `21 = { text = "Overcurrent", detail = "Check the wiring" }`. The list of events shows it.
 - **have texts in several languages**: `name = { en = "Supply air", de = "Zuluft" }`, and in the same way for labels,
   bits and lookups. The system decides, or `language = "de"` in `settings.toml`.
 
