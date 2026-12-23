@@ -96,6 +96,13 @@ impl Channel {
         self.cache.as_ref()?.as_ref().ok().filter(|_| self.visible)
     }
 
+    fn column(&self) -> Option<usize> {
+        match self.source {
+            Source::Column(i) => Some(i),
+            Source::Formula(_) => None,
+        }
+    }
+
     pub fn error(&self) -> Option<&str> {
         self.cache.as_ref()?.as_ref().err().map(String::as_str)
     }
@@ -455,6 +462,63 @@ fn short_names(names: &[String]) -> Vec<String> {
                 .map_or_else(|| names[i].clone(), |(t, _)| t)
         })
         .collect()
+}
+
+// ---------------------------------------------------------------- groups for the automatic layout
+
+/// Channels that share a y axis.
+struct Group {
+    /// Only groups of the same kind can be merged.
+    kind: String,
+    members: Vec<usize>,
+    range: Range,
+    /// The smallest span that has to stay readable.
+    least: f64,
+}
+
+impl Group {
+    fn new(kind: String, member: usize, range: Range) -> Self {
+        Self { kind, members: vec![member], range, least: range.1 - range.0 }
+    }
+
+    /// The part of a common axis that the smallest span would fill.
+    fn fit(&self, o: &Self) -> f64 {
+        let span = self.range.1.max(o.range.1) - self.range.0.min(o.range.0);
+        let fit = self.least.min(o.least) / span;
+        let possible = self.kind == o.kind && !self.members.is_empty() && !o.members.is_empty();
+        if possible && fit.is_finite() { fit } else { 0.0 }
+    }
+}
+
+/// Merges the two groups that fit best, again and again, while there are more than `most` groups and the
+/// fit is at least `limit`.
+fn merge(groups: &mut Vec<Group>, most: usize, limit: f64) {
+    let best = |groups: &[Group], i: usize| {
+        let fits = (0..groups.len()).filter(|j| *j != i).map(|j| (groups[i].fit(&groups[j]), j));
+        fits.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, i))
+    };
+    let mut partners: Vec<(f64, usize)> = (0..groups.len()).map(|i| best(groups, i)).collect();
+    for _ in most..groups.len() {
+        let pairs = partners.iter().enumerate().map(|(i, (fit, j))| (*fit, i, *j));
+        let Some((_, i, j)) = pairs.max_by(|a, b| a.0.total_cmp(&b.0)).filter(|p| p.0 >= limit) else { break };
+        // The first one keeps its place, so that groups stay in the order of the file.
+        let (i, j) = (i.min(j), i.max(j));
+        let other = std::mem::take(&mut groups[j].members);
+        let (range, least) = (groups[j].range, groups[j].least);
+        let g = &mut groups[i];
+        g.members.extend(other);
+        g.range = (g.range.0.min(range.0), g.range.1.max(range.1));
+        g.least = g.least.min(least);
+        for k in 0..groups.len() {
+            if k == i || k == j || partners[k].1 == i || partners[k].1 == j {
+                // Merging never improves a fit, so one that is as good as before is still the best.
+                let same = groups[k].fit(&groups[i]);
+                partners[k] = if k != i && same >= partners[k].0 { (same, i) } else { best(groups, k) };
+            }
+        }
+    }
+    groups.retain(|g| !g.members.is_empty());
+    groups.iter_mut().for_each(|g| g.members.sort_unstable());
 }
 
 // ---------------------------------------------------------------- document
@@ -849,10 +913,31 @@ impl Doc {
         self.prune();
     }
 
-    /// Groups channels by unit or magnitude onto up to three plots with two axes each.
+    /// Channels whose values can be compared have the same key: those with the same unit, or without one,
+    /// those with the same name apart from numbers and punctuation, such as `Cell 1` and `Cell 2`.
+    fn comparable(&self, c: &Channel) -> String {
+        if !c.unit.is_empty() {
+            return format!("[{}]", c.unit.to_lowercase());
+        }
+        let name = c.column().map_or(&c.name, |i| &self.columns[i]);
+        let letters: String = name.to_lowercase().chars().filter(|c| c.is_alphabetic()).collect();
+        // `Column 1` stands for a missing name.
+        if letters == "column" { name.clone() } else { letters }
+    }
+
+    /// The range of a column together with zero, which shows how large its values are.
+    fn extent(&self, column: usize) -> Range {
+        let s = &self.stats[column];
+        (s.min.min(0.0), s.max.max(0.0))
+    }
+
+    /// Groups channels that are readable on a common axis, onto up to three plots with two axes each.
     fn auto_layout(&mut self, shorts: &[String]) {
         const SLOTS: usize = 6;
-        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        // The part of its axis that every channel should fill, and what is enough if there are too many axes.
+        const READABLE: f64 = 1.0 / 8.0;
+        const ENOUGH: f64 = 1.0 / 50.0;
+        let mut groups = Vec::new();
         let mut lanes = Vec::new();
         for i in 0..self.columns.len() {
             if !self.plottable(i) {
@@ -862,41 +947,38 @@ impl Doc {
             let s = self.stats[i];
             let varies = s.changes > 0 && !(s.counter && s.integer);
             let index = self.channels.len();
-            self.channels.push(ch);
-            let ch = &self.channels[index];
             if ch.style == Style::Events {
                 lanes.push((index, s.filled > 0 && s.changes.max(1) <= 500));
-            } else if !varies {
-                continue;
-            } else if !ch.style.on_axis() {
+            } else if varies && !ch.style.on_axis() {
                 lanes.push((index, true));
-            } else {
-                let size = s.min.abs().max(s.max.abs());
-                let key = if !ch.unit.is_empty() {
-                    ch.unit.to_lowercase()
-                } else if ch.style == Style::Step && s.distinct <= 32 && size < 1000.0 {
-                    "steps".into()
-                } else {
-                    format!("1e{}", (size / 1.5).log10().ceil())
-                };
-                match groups.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, g)) => g.push(index),
-                    None => groups.push((key, vec![index])),
-                }
+            } else if varies {
+                // Comparable channels may be flat next to each other, but not tiny.
+                groups.push(Group::new(self.comparable(&ch), index, self.extent(i)));
             }
+            self.channels.push(ch);
         }
+        merge(&mut groups, 0, READABLE);
+        // The others only need to be readable, so what counts is their own range.
+        for g in &mut groups {
+            let members = || g.members.iter().map(|i| &self.channels[*i]);
+            if members().any(|c| !c.unit.is_empty()) {
+                continue;
+            }
+            let stats = || members().filter_map(|c| c.column()).map(|i| &self.stats[i]);
+            let steps = members().all(|c| c.style == Style::Step) && stats().all(|s| s.distinct <= 32);
+            g.kind = if steps { "steps" } else { "" }.into();
+            g.range = stats().fold((f64::INFINITY, f64::NEG_INFINITY), |r, s| (r.0.min(s.min), r.1.max(s.max)));
+            g.least = g.range.1 - g.range.0;
+        }
+        merge(&mut groups, 0, READABLE);
+        merge(&mut groups, SLOTS, ENOUGH);
         // Big groups first; stable, so that equal ones keep the file order.
-        groups.sort_by_key(|(_, g)| std::cmp::Reverse(g.len()));
+        groups.sort_by_key(|g| std::cmp::Reverse(g.members.len()));
         let slots = groups.len().min(SLOTS);
         let plots = slots.div_ceil(2).max(1);
         let limit = if slots > 4 { 4 } else { 6 };
         let mut colours = vec![0; plots];
-        let mut spill = Vec::new();
-        for (g, (_, members)) in groups.into_iter().enumerate() {
-            if g >= SLOTS {
-                spill.extend(members);
-                continue;
-            }
+        for (g, Group { members, .. }) in groups.into_iter().take(SLOTS).enumerate() {
             for (n, i) in members.into_iter().enumerate() {
                 let c = &mut self.channels[i];
                 c.plot = Some(g % plots);
@@ -949,8 +1031,14 @@ impl Doc {
         if self.channels[i].plot.is_some() {
             return;
         }
-        let unit = self.channels[i].unit.clone();
-        let similar = self.channels.iter().find(|c| c.plot.is_some() && !unit.is_empty() && c.unit == unit);
+        let group = |c: &Channel| {
+            Group::new(self.comparable(c), 0, c.column().map_or((0.0, 0.0), |column| self.extent(column)))
+        };
+        let new = group(&self.channels[i]);
+        let placed = self.channels.iter().filter(|c| c.plot.is_some() && c.style.on_axis());
+        let similar = placed.map(|c| (group(c), c)).filter(|(g, _)| g.kind == new.kind);
+        // The first one of those that fit equally well.
+        let similar = similar.rev().max_by(|a, b| new.fit(&a.0).total_cmp(&new.fit(&b.0))).map(|(_, c)| c);
         let (plot, side) = similar.map_or((self.plots.len() - 1, Side::Left), |c| (c.plot.unwrap(), c.side));
         let shown = self.channels.iter().filter(|c| c.on(plot)).count();
         let c = &mut self.channels[i];
@@ -1529,6 +1617,72 @@ mod tests {
         assert_eq!((find(&d, "note").at(7), find(&d, "note").at(8).is_nan()), (0.0, true));
         assert_eq!((find(&d, "const").visible, find(&d, "const").plot), (false, None));
         assert_eq!(d.label(find(&d, "mode"), 1.0), Some("IDLE"));
+    }
+
+    /// Columns that swing between the given values, and the names that share each axis.
+    fn axes(columns: &[(&str, f64, f64)]) -> (Doc, Vec<Vec<String>>) {
+        let mut s = String::from("time");
+        columns.iter().for_each(|(name, ..)| s += &format!(",{name}"));
+        for i in 0..200 {
+            s += &format!("\n{i}");
+            for (n, (_, lo, hi)) in columns.iter().enumerate() {
+                s += &format!(",{:.4}", lo + (hi - lo) * (i * (n + 3) % 101) as f64 / 100.0);
+            }
+        }
+        let d = doc(&s, "");
+        let mut axes = BTreeMap::<_, Vec<String>>::new();
+        for c in d.channels.iter().filter(|c| c.plot.is_some()) {
+            axes.entry((c.plot, c.side as u8)).or_default().push(c.name.clone());
+        }
+        let mut axes: Vec<_> = axes.into_values().collect();
+        axes.sort();
+        (d, axes)
+    }
+
+    #[test]
+    fn channels_share_an_axis_if_all_stay_readable() {
+        let names = |columns: &[(&str, f64, f64)]| axes(columns).1.iter().map(|a| a.join(" ")).collect::<Vec<_>>();
+        // The same unit is not enough, but a steady value stays with the others.
+        let volts = [("Cell [V]", 3.2, 4.1), ("Pack [V]", 380.0, 410.0), ("Aux [V]", 3.30, 3.31)];
+        assert_eq!(names(&volts), ["Cell Aux", "Pack"]);
+        // Without units, the range counts and not the peak.
+        assert_eq!(names(&[("pressure", 1000.0, 1010.0), ("rpm", 0.0, 1400.0)]), ["pressure", "rpm"]);
+        assert_eq!(names(&[("a", 0.0, 14.0), ("b", 0.0, 16.0)]), ["a b"]);
+        // The closest ones come together first.
+        assert_eq!(names(&[("a", 0.0, 100.0), ("b", 0.0, 13.0), ("c", 0.0, 12.0)]), ["a", "b c"]);
+        // Units are never mixed.
+        assert_eq!(names(&[("a [V]", 0.0, 10.0), ("b [A]", 0.0, 10.0), ("c", 0.0, 10.0)]), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn numbered_channels_stay_together() {
+        let names = |columns: &[(&str, f64, f64)]| axes(columns).1.iter().map(|a| a.join(" ")).collect::<Vec<_>>();
+        let cells = [("Cell1", 3.2, 4.1), ("Cell2", 3.70, 3.71), ("cell_10", 3.9, 3.95), ("Aux", 3.70, 3.71)];
+        assert_eq!(names(&cells), ["Aux", "Cell1 Cell2 cell_10"]);
+        // Numbers alone do not make very different channels comparable, nor do missing names.
+        assert_eq!(names(&[("ch1", 0.0, 5.0), ("ch2", 0.0, 1000.0)]), ["ch1", "ch2"]);
+        assert_eq!(names(&[("", 3.2, 4.1), ("", 3.70, 3.71)]), ["Column 2", "Column 3"]);
+    }
+
+    #[test]
+    fn channels_are_not_hidden_to_keep_others_large() {
+        // Seven ranges, each a tenth of the next one, for six axes.
+        let sizes = ["a", "b", "c", "d", "e", "f", "g"].into_iter().zip(0..);
+        let columns: Vec<_> = sizes.map(|(name, n)| (name, 0.0, 10f64.powi(n))).collect();
+        let (d, axes) = axes(&columns);
+        assert_eq!((axes.len(), d.plots.len()), (6, 3));
+        assert!(d.channels.iter().all(|c| c.visible));
+    }
+
+    #[test]
+    fn a_column_switched_on_goes_to_the_axis_that_fits() {
+        let columns = [("Pack [V]", 380.0, 410.0), ("Cell [V]", 3.2, 4.1), ("Limit [V]", 4.2, 4.2), ("T1", 20.0, 25.0)];
+        let (mut d, _) = axes(&[&columns[..], &[("T2", 21.0, 21.0)]].concat());
+        for (new, old) in [("Limit", "Cell"), ("T2", "T1")] {
+            assert_eq!(find(&d, new).plot, None);
+            d.place(d.channels.iter().position(|c| c.name == new).unwrap());
+            assert_eq!((find(&d, new).plot, find(&d, new).side), (find(&d, old).plot, find(&d, old).side));
+        }
     }
 
     const CONFIG: &str = r#"
