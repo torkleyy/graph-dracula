@@ -1,6 +1,6 @@
 //! Formulas for computed channels, evaluated on whole columns at a time.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 pub const HELP: &str = "\
 Channels by name; quote names with other characters: \"Outlet temp\" - inlet
@@ -90,6 +90,8 @@ pub trait Scope {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    /// The channels named so far and where.
+    names: Vec<(Range<usize>, String)>,
 }
 
 impl Parser<'_> {
@@ -155,7 +157,9 @@ impl Parser<'_> {
             let body = &rest[1..];
             let Some(end) = body.find(first) else { return Err(format!("Missing closing {first}")) };
             let name = body[..end].to_owned();
+            let start = self.pos;
             self.pos += end + 2;
+            self.names.push((start..self.pos, name.clone()));
             return Ok(Node::Channel(name));
         }
         if first.is_ascii_digit() || first == '.' {
@@ -178,6 +182,7 @@ impl Parser<'_> {
             return Err(format!("Unexpected “{first}”"));
         }
         let word = rest[..len].to_owned();
+        let start = self.pos;
         self.pos += len;
         if self.eat("(") {
             return self.call(&word);
@@ -185,7 +190,10 @@ impl Parser<'_> {
         Ok(match word.as_str() {
             "t" => Node::X,
             "pi" => Node::Number(std::f64::consts::PI),
-            _ => Node::Channel(word),
+            _ => {
+                self.names.push((start..start + len, word.clone()));
+                Node::Channel(word)
+            }
         })
     }
 
@@ -279,12 +287,33 @@ impl Value {
     }
 }
 
+/// The channels that a formula names and where. After a mistake, only those before it.
+pub fn names(src: &str) -> Vec<(Range<usize>, String)> {
+    let mut p = Parser { src, pos: 0, names: Vec::new() };
+    let _ = p.binary(0);
+    p.names
+}
+
+/// How to write a channel's name in a formula, with quotes if it needs them.
+pub fn reference(name: &str) -> Option<String> {
+    let plain = !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+        && !name.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && !matches!(name, "t" | "pi");
+    if plain {
+        return Some(name.to_owned());
+    }
+    // Nothing helps with a name that has all three.
+    let quote = ['"', '\'', '`'].into_iter().find(|q| !name.contains(*q))?;
+    Some(format!("{quote}{name}{quote}"))
+}
+
 impl Expr {
     pub fn parse(src: &str) -> Result<Self, String> {
         if src.trim().is_empty() {
             return Err("Enter a formula".into());
         }
-        let mut p = Parser { src, pos: 0 };
+        let mut p = Parser { src, pos: 0, names: Vec::new() };
         let node = p.binary(0)?;
         match p.rest().chars().next() {
             None => Ok(Self(node)),
@@ -431,6 +460,20 @@ mod tests {
 
     fn run(src: &str) -> Result<Vec<f64>, String> {
         Ok(Expr::parse(src)?.eval(&mut Fixture)?.to_vec())
+    }
+
+    #[test]
+    fn names_are_found_and_quoted() {
+        let src = "mean( a,2) + \"Outlet temp\"*t - max(été, 'x\"') / pi";
+        let found: Vec<_> = names(src).into_iter().map(|(at, n)| (src[at].to_owned(), n)).collect();
+        let want = [("a", "a"), ("\"Outlet temp\"", "Outlet temp"), ("été", "été"), ("'x\"'", "x\"")];
+        assert_eq!(found, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
+        assert_eq!(names("a + (b").len(), 2, "also in an unfinished formula");
+        for name in ["a", "été_2.x", "Outlet temp", "x\"", "t", "pi", "2nd", "", "min", "a-b"] {
+            let r = reference(name).unwrap();
+            assert_eq!(names(&r), [(0..r.len(), name.to_owned())]);
+        }
+        assert_eq!(reference("'\"`"), None);
     }
 
     #[test]

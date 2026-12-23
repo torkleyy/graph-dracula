@@ -4,7 +4,7 @@
 
 use crate::{
     config::{Side, Style},
-    doc::{Channel, Doc, Source, XSource},
+    doc::{Channel, Doc, Source, Use, XSource},
     expr,
     layout::{Layout, medium, semibold},
     plots::{PlotRects, PlotState, bit_label, describe},
@@ -27,6 +27,8 @@ pub struct State {
     pub beside: f32,
     /// Closed by the current press, which must not open it again.
     dismissed: Option<usize>,
+    /// The formulas that use the channel being renamed, from before the first change.
+    uses: Option<Vec<Use>>,
     /// Text being edited, so that a half-typed bit list is not lost.
     bits: (Option<usize>, String),
 }
@@ -37,7 +39,7 @@ impl State {
     }
 
     fn open(&mut self, i: usize, at: Pos2) {
-        (self.edited, self.opened) = (Some((i, at)), true);
+        (self.edited, self.opened, self.uses) = (Some((i, at)), true, None);
     }
 }
 
@@ -563,6 +565,8 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
     let mut delete = false;
     let mut remove = false;
     let mut hide = false;
+    let mut name = doc.channels[i].name.clone();
+    let mut renamed = false;
     let lookups: Vec<String> = doc.lookup_names().cloned().collect();
     let plot_count = doc.plots.len();
     let others: Vec<String> =
@@ -590,9 +594,17 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
             if ui.button("×").on_hover_text("Close").clicked() {
                 st.edited = None;
             }
-            ui.add(TextEdit::singleline(&mut c.name).desired_width(f32::INFINITY).hint_text("Name"));
+            let r = ui.add(TextEdit::singleline(&mut name).desired_width(f32::INFINITY).hint_text("Name"));
+            renamed = r.changed();
+            if !r.has_focus() && !renamed {
+                st.uses = None;
+            }
         });
     });
+    if renamed {
+        let uses = st.uses.get_or_insert_with(|| doc.uses(i));
+        doc.rename(i, name, uses);
+    }
 
     if let Source::Formula(f) = &mut doc.channels[i].source {
         let edit = TextEdit::multiline(f).desired_rows(2).desired_width(f32::INFINITY).hint_text("e.g. outlet - inlet");
@@ -604,10 +616,7 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
                         if !f.is_empty() && !f.ends_with([' ', '(']) {
                             f.push(' ');
                         }
-                        let plain = name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
-                            && !name.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-                            && name != "t";
-                        *f += &if plain { name.clone() } else { format!("\"{name}\"") };
+                        *f += &expr::reference(name).unwrap_or_else(|| name.clone());
                         recompute = true;
                     }
                 }
@@ -700,11 +709,9 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
         doc.prune();
         doc.refresh();
     } else if delete {
-        doc.channels.remove(i);
+        doc.delete(i);
         st.edited = None;
         st.bits.0 = None;
-        doc.prune();
-        doc.refresh();
     } else if let Some(p) = move_to {
         doc.move_to(i, p);
     } else if recompute {

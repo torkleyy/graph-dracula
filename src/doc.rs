@@ -4,7 +4,7 @@ use crate::{
     axis::XKind,
     config::{self, AxisConfig, ChannelConfig, Config, Match, Names, PlotConfig, Side, Style},
     csv::{self, Data, Table},
-    expr::{Expr, Scope},
+    expr::{self, Expr, Scope},
     par,
     series::{Runs, Series},
     theme::Ink,
@@ -842,10 +842,77 @@ impl Doc {
     /// Recomputes a channel, and all formulas since they may depend on it.
     pub fn invalidate(&mut self, i: usize) {
         self.channels[i].cache = None;
+        self.forget_formulas();
+        self.refresh();
+    }
+
+    /// Deletes a channel. Formulas that use it then report that it is missing.
+    pub fn delete(&mut self, i: usize) {
+        self.channels.remove(i);
+        self.forget_formulas();
+        self.prune();
+        self.refresh();
+    }
+
+    /// The formulas that use a channel, to pass to `rename`.
+    pub fn uses(&self, i: usize) -> Vec<Use> {
+        let formulas = self.channels.iter().enumerate().filter_map(|(k, c)| match &c.source {
+            Source::Formula(f) => Some((k, f)),
+            Source::Column(_) => None,
+        });
+        formulas
+            .map(|(k, f)| {
+                let hits = expr::names(f).into_iter().filter(|(_, n)| self.resolve(n, Some(k)) == Some(Ok(i)));
+                Use { formula: k, source: f.clone(), at: hits.map(|(at, _)| at).collect() }
+            })
+            .filter(|u| !u.at.is_empty())
+            .collect()
+    }
+
+    /// Renames a channel, also in the formulas that use it. While a name is being typed it may match other
+    /// channels for a moment, so `uses` has to be from before the first change.
+    pub fn rename(&mut self, i: usize, name: String, uses: &[Use]) {
+        let before = self.references();
+        if let Some(r) = expr::reference(&name) {
+            for u in uses {
+                let mut f = u.source.clone();
+                u.at.iter().rev().for_each(|at| f.replace_range(at.clone(), &r));
+                self.channels[u.formula].source = Source::Formula(f);
+            }
+        }
+        self.channels[i].name = name;
+        // Usually the values stay the same, and computing them for every letter would be slow. An error may
+        // have the name in its text or be about one that was missing.
+        let broken = |c: &Channel| matches!(c.source, Source::Formula(_)) && c.error().is_some();
+        if self.references() != before || self.channels.iter().any(broken) {
+            self.forget_formulas();
+        }
+        self.refresh();
+    }
+
+    /// The channels and columns that each formula refers to.
+    fn references(&self) -> Vec<Vec<Option<Result<usize, usize>>>> {
+        let of = |(k, c): (usize, &Channel)| match &c.source {
+            Source::Formula(f) => expr::names(f).iter().map(|(_, n)| self.resolve(n, Some(k))).collect(),
+            Source::Column(_) => Vec::new(),
+        };
+        self.channels.iter().enumerate().map(of).collect()
+    }
+
+    /// Finds the channel, or else the column, that a formula means. A formula does not see itself.
+    fn resolve(&self, name: &str, own: Option<usize>) -> Option<Result<usize, usize>> {
+        let find = |same: &dyn Fn(&str) -> bool| {
+            let mut channels = self.channels.iter().enumerate();
+            let channel = channels.find(|(i, c)| Some(*i) != own && same(&c.name)).map(|(i, _)| Ok(i));
+            channel.or_else(|| self.columns.iter().position(|c| same(c)).map(Err))
+        };
+        find(&|n| n == name).or_else(|| find(&|n| n.eq_ignore_ascii_case(name)))
+    }
+
+    fn forget_formulas(&mut self) {
         for c in self.channels.iter_mut().filter(|c| matches!(c.source, Source::Formula(_))) {
             c.cache = None;
         }
-        self.refresh();
     }
 
     pub fn full_view(&self) -> Range {
@@ -1001,6 +1068,14 @@ impl Doc {
     }
 }
 
+/// A formula that uses a certain channel.
+pub struct Use {
+    formula: usize,
+    source: String,
+    /// Where it names the channel.
+    at: Vec<std::ops::Range<usize>>,
+}
+
 struct Formula<'a> {
     doc: &'a Doc,
     /// Channels being evaluated, to stop at circular references.
@@ -1014,13 +1089,7 @@ impl Scope for Formula<'_> {
 
     fn channel(&mut self, name: &str) -> Result<Arc<Vec<f64>>, String> {
         let d = self.doc;
-        let own = self.stack.last().copied();
-        let find = |same: &dyn Fn(&str) -> bool| {
-            let ch = d.channels.iter().enumerate().find(|(i, c)| Some(*i) != own && same(&c.name)).map(|(i, _)| Ok(i));
-            ch.or_else(|| d.columns.iter().position(|c| same(c)).map(Err))
-        };
-        let hit = find(&|n| n == name).or_else(|| find(&|n| n.eq_ignore_ascii_case(name)));
-        match hit {
+        match d.resolve(name, self.stack.last().copied()) {
             Some(Err(column)) => Ok(d.column(column)),
             Some(Ok(i)) => match &d.channels[i].source {
                 Source::Column(c) => Ok(d.column(*c)),
@@ -1176,6 +1245,48 @@ mod tests {
         let again = doc(SOURCE, &text);
         assert_eq!(again.to_config("Saved"), saved);
         assert_eq!(find(&again, "Voltage").ink, find(&d, "Voltage").ink);
+    }
+
+    #[test]
+    fn deleting_a_channel_updates_formulas() {
+        let config = "[[channel]]\nformula = \"a * 2\"\nname = \"twice\"\n\
+                      [[channel]]\nformula = \"twice + 1\"\nname = \"sum\"\n\
+                      [[channel]]\nformula = \"a + 1\"\nname = \"other\"";
+        let mut d = doc("time,a\n0,1\n1,2\n2,3\n", config);
+        assert!(d.channels.iter().all(|c| c.error().is_none()));
+        let i = d.channels.iter().position(|c| c.name == "twice").unwrap();
+        d.delete(i);
+        assert!(find(&d, "sum").error().is_some_and(|e| e.contains("twice")));
+        assert_eq!(find(&d, "other").at(2), 4.0);
+    }
+
+    #[test]
+    fn renaming_a_channel_updates_formulas() {
+        let config = "[[channel]]\nformula = \"a * 2\"\nname = \"twice\"\n\
+                      [[channel]]\nformula = \"Twice + b + twice\"\nname = \"sum\"\n\
+                      [[channel]]\nformula = \"b * 10\"\nname = \"tens\"\n\
+                      [[channel]]\nformula = \"double + 1\"\nname = \"broken\"";
+        let mut d = doc("time,a,b\n0,1,5\n1,2,6\n2,3,7\n", config);
+        let at = |d: &Doc, name: &str| d.channels.iter().position(|c| c.name == name).unwrap();
+        let formula = |d: &Doc, name: &str| match &find(d, name).source {
+            Source::Formula(f) => f.clone(),
+            Source::Column(_) => panic!("{name} is a column"),
+        };
+        assert_eq!(find(&d, "sum").at(2), 19.0);
+        assert!(find(&d, "broken").error().is_some());
+        // On the way, the name is empty and the same as that of a column that formulas use.
+        let i = at(&d, "twice");
+        let uses = d.uses(i);
+        for name in ["", "b", "b x", "double"] {
+            d.rename(i, name.into(), &uses);
+        }
+        assert_eq!(formula(&d, "sum"), "double + b + double");
+        assert_eq!((formula(&d, "tens"), formula(&d, "double")), ("b * 10".into(), "a * 2".into()));
+        assert_eq!((find(&d, "sum").at(2), find(&d, "tens").at(2)), (19.0, 70.0));
+        assert_eq!(find(&d, "broken").at(2), 7.0, "the name it was missing");
+        d.rename(i, "2 x a".into(), &d.uses(i));
+        assert_eq!(formula(&d, "sum"), "\"2 x a\" + b + \"2 x a\"");
+        assert_eq!(find(&d, "sum").at(2), 19.0);
     }
 
     #[test]
