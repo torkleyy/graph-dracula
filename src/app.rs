@@ -9,6 +9,7 @@ use crate::{
     names,
     plots::{self, Env, PlotState},
     theme::{self, Choice, Theme},
+    time::Zone,
     watch::{Stamp, Watch},
 };
 use eframe::{
@@ -26,13 +27,14 @@ const WEB: bool = cfg!(target_arch = "wasm32");
 /// The size of the logo on the start page, in points.
 const LOGO: usize = 88;
 
-const MOUSE: [(&str, &str); 8] = [
+const MOUSE: [(&str, &str); 9] = [
     ("Scroll, pinch", "Zoom at the pointer"),
     ("Drag, sideways scroll", "Pan"),
     ("Right drag, Shift + left drag", "Zoom to a range of x"),
     ("⌘ + drag", "Zoom to a box"),
     ("Double-click", "Reset"),
     ("Any of these on an axis", "Only that axis"),
+    ("Right-click an axis", "Exact limits, time zone"),
     ("Click a name, its swatch", "Edit or hide the channel"),
     ("Drag a name", "Move it to another plot"),
 ];
@@ -871,11 +873,14 @@ fn status(doc: &Doc, ui: &mut Ui, theme: &Theme) {
     if f.encoding != "UTF-8" {
         parts.push(f.encoding.into());
     }
-    if let Some(crate::axis::XKind::Time { offset, dated: true, .. }) =
-        doc.x.as_ref().filter(|x| x.zoned).map(|x| x.kind)
+    if let Some(crate::axis::XKind::Time { zone, dated: true, .. }) =
+        doc.x.as_ref().filter(|x| x.zoned || doc.time.zone.is_some()).map(|x| x.kind)
     {
-        let (h, m) = (offset.abs() / 60, offset.abs() % 60);
-        parts.push(format!("UTC{}{h:02}:{m:02}", if offset < 0 { '-' } else { '+' }));
+        parts.push(match zone {
+            Zone::Local => "local time".into(),
+            Zone::UTC => "UTC".into(),
+            zone => format!("UTC{}", String::from(zone)),
+        });
     }
     parts.push(format!("loaded in {} ms", doc.load_time.as_millis()));
     let faint = |t: String| egui::Label::new(RichText::new(t).size(12.0).color(theme.overlay));

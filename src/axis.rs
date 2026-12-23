@@ -1,6 +1,6 @@
 //! Tick positions and value formatting.
 
-use crate::time::{self, DAY, SEC};
+use crate::time::{self, DAY, SEC, Zone};
 
 pub struct Tick {
     pub at: f64,
@@ -13,10 +13,10 @@ pub struct Tick {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum XKind {
     Number,
-    /// Seconds after `base_ns`, shown at a UTC offset in minutes.
+    /// Seconds after `base_ns`, which is in UTC.
     Time {
         base_ns: i64,
-        offset: i32,
+        zone: Zone,
         dated: bool,
     },
 }
@@ -109,7 +109,7 @@ pub fn value(v: f64, decimals: Option<u8>, file: u8, range: f64) -> String {
 pub fn x_ticks(kind: XKind, lo: f64, hi: f64, max: f64) -> Vec<Tick> {
     match kind {
         XKind::Number => number_ticks(lo, hi, max),
-        XKind::Time { base_ns, offset, dated } => time_ticks(lo, hi, base_ns, offset, dated, max),
+        XKind::Time { base_ns, zone, dated } => time_ticks(lo, hi, base_ns, zone, dated, max),
     }
 }
 
@@ -119,7 +119,7 @@ fn after(base: i64, x: f64) -> i64 {
     (base as i128 + (x * SEC as f64).round() as i128).clamp(-LAST, LAST) as i64
 }
 
-fn time_ticks(lo: f64, hi: f64, base_ns: i64, offset: i32, dated: bool, max: f64) -> Vec<Tick> {
+fn time_ticks(lo: f64, hi: f64, base_ns: i64, zone: Zone, dated: bool, max: f64) -> Vec<Tick> {
     const STEPS: [f64; 24] = [
         1.0,
         2.0,
@@ -151,12 +151,18 @@ fn time_ticks(lo: f64, hi: f64, base_ns: i64, offset: i32, dated: bool, max: f64
         return Vec::new();
     }
     // Work relative to local midnight before the base, where f64 seconds stay exact.
+    let offset = zone.offset(after(base_ns, lo));
     let local = base_ns + offset as i64 * 60 * SEC;
     let day0 = local.div_euclid(DAY);
     let shift = local.rem_euclid(DAY) as f64 / SEC as f64;
     let raw = span / max.max(1.0);
+    // Where a local time is on the axis. The zone may change its offset within view.
+    let place = |v: f64| match zone {
+        Zone::Fixed(_) => v - shift,
+        Zone::Local => (zone.utc(after(day0 * DAY, v)) as i128 - base_ns as i128) as f64 / SEC as f64,
+    };
     if raw > 1_728_000.0 && dated {
-        return month_ticks(lo + shift, hi + shift, day0, shift, max);
+        return month_ticks(lo + shift, hi + shift, day0, place, max);
     }
     let s = if raw < 1.0 { step(span, max) } else { STEPS.into_iter().find(|s| *s >= raw).unwrap_or(raw) };
     let first = ((lo + shift) / s).ceil();
@@ -166,11 +172,14 @@ fn time_ticks(lo: f64, hi: f64, base_ns: i64, offset: i32, dated: bool, max: f64
     let mut out = Vec::new();
     for i in 0..200 {
         let v = (first + i as f64) * s;
-        if v > hi + shift {
+        // Up to an hour, ticks are evenly spaced, and only their labels differ.
+        let at = if s > 3600.0 { place(v) } else { v - shift };
+        if at > hi {
             break;
         }
         // Round so that 59.9999999 does not print as :59.
-        let ns = after(day0 * DAY, v);
+        let change = zone.offset(after(base_ns, at)) - offset;
+        let ns = after(day0 * DAY, if s > 3600.0 { at + shift } else { v }) + change as i64 * 60 * SEC;
         let f = time::fields(ns);
         let day = ns.div_euclid(DAY);
         let date = || format!("{} {} {}", f.day, time::month_name(f.month), f.year);
@@ -194,12 +203,13 @@ fn time_ticks(lo: f64, hi: f64, base_ns: i64, offset: i32, dated: bool, max: f64
             last_min = minute;
         }
         last_day = day;
-        out.push(Tick { at: v - shift, label, sub });
+        out.push(Tick { at, label, sub });
     }
     out
 }
 
-fn month_ticks(lo: f64, hi: f64, day0: i64, shift: f64, max: f64) -> Vec<Tick> {
+/// `place` turns seconds after `day0` into a position.
+fn month_ticks(lo: f64, hi: f64, day0: i64, place: impl Fn(f64) -> f64, max: f64) -> Vec<Tick> {
     let months = (hi - lo) / (30.44 * 86_400.0) / max;
     let s = [1, 2, 3, 6].into_iter().find(|s| *s as f64 >= months);
     let s = s.unwrap_or_else(|| step((hi - lo) / (365.25 * 86_400.0), max).max(1.0) as i64 * 12);
@@ -223,7 +233,7 @@ fn month_ticks(lo: f64, hi: f64, day0: i64, shift: f64, max: f64) -> Vec<Tick> {
             (time::month_name(m).to_owned(), (y != last_year).then(|| y.to_string()))
         };
         last_year = y;
-        out.push(Tick { at: v - shift, label, sub });
+        out.push(Tick { at: place(v), label, sub });
     }
     out
 }
@@ -233,11 +243,11 @@ pub fn x_value(kind: XKind, x: f64, step: f64, file: u8) -> String {
     match kind {
         XKind::Number if step >= 1.0 && step.fract() == 0.0 && x.fract() == 0.0 => value(x, Some(0), 0, step),
         XKind::Number => value(x, None, file, step.max(x.abs() * 1e-6) * 10.0),
-        XKind::Time { base_ns, offset, dated } => {
+        XKind::Time { base_ns, zone, dated } => {
             let decimals =
                 if step >= 1.0 || step <= 0.0 { 0 } else { (-step.log10().floor() + 1.0).clamp(3.0, 9.0) as u32 };
             let unit = SEC / 10i64.pow(decimals);
-            let ns = after(base_ns + offset as i64 * 60 * SEC, x);
+            let ns = zone.local(after(base_ns, x));
             let ns = (ns + unit / 2).div_euclid(unit) * unit;
             let f = time::fields(ns);
             // Elapsed times may exceed a day.
@@ -251,11 +261,37 @@ pub fn x_value(kind: XKind, x: f64, step: f64, file: u8) -> String {
     }
 }
 
+fn day_of(kind: XKind, x: f64) -> Option<time::Fields> {
+    let XKind::Time { base_ns, zone, dated: true } = kind else { return None };
+    Some(time::fields(zone.local(after(base_ns, x))))
+}
+
 /// The day of an x position, such as `14 Jun`.
 pub fn date(kind: XKind, x: f64) -> Option<String> {
-    let XKind::Time { base_ns, offset, dated: true } = kind else { return None };
-    let f = time::fields(after(base_ns + offset as i64 * 60 * SEC, x));
-    Some(format!("{} {}", f.day, time::month_name(f.month)))
+    day_of(kind, x).map(|f| format!("{} {}", f.day, time::month_name(f.month)))
+}
+
+/// An x position to edit, which `read_x` understands.
+pub fn write_x(kind: XKind, x: f64, step: f64, file: u8) -> String {
+    let date = day_of(kind, x).map(|f| format!("{}-{:02}-{:02} ", f.year, f.month, f.day));
+    date.unwrap_or_default() + &x_value(kind, x, step, file).replace('\u{a0}', "")
+}
+
+/// `near` is the position that the text replaces.
+pub fn read_x(kind: XKind, text: &str, near: f64) -> Option<f64> {
+    match kind {
+        XKind::Number => read_number(text),
+        XKind::Time { base_ns, zone, dated } => {
+            let near = zone.local(after(base_ns, near));
+            let ns = time::read(text, near, dated, zone)?;
+            Some((ns as i128 - base_ns as i128) as f64 / SEC as f64)
+        }
+    }
+}
+
+pub fn read_number(text: &str) -> Option<f64> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    text.replace(',', ".").replace('−', "-").parse().ok().filter(|v: &f64| v.is_finite())
 }
 
 /// A length of time in its two largest units, such as `2 h 13 min`.
@@ -306,7 +342,7 @@ mod tests {
     #[test]
     fn clock_and_dates() {
         let base_ns = (time::days_from_civil(2025, 2, 11) * 86_400 + 20 * 3600 + 1800) * SEC;
-        let k = XKind::Time { base_ns, offset: 60, dated: true };
+        let k = XKind::Time { base_ns, zone: Zone::Fixed(60), dated: true };
         // Local time starts at 21:30.
         let t = x_ticks(k, 0.0, 4.0 * 3600.0, 5.0);
         assert_eq!(labels(&t), ["22:00", "23:00", "00:00", "01:00"]);
@@ -322,6 +358,36 @@ mod tests {
     }
 
     #[test]
+    fn ticks_when_summer_ends() {
+        // From midnight in Berlin on.
+        let base_ns = (time::days_from_civil(2025, 10, 25) * 86_400 + 22 * 3600) * SEC;
+        let k = XKind::Time { base_ns, zone: Zone::Local, dated: true };
+        let t = x_ticks(k, 0.0, 5.0 * 3600.0, 6.0);
+        assert_eq!(labels(&t), ["00:00", "01:00", "02:00", "02:00", "03:00", "04:00"]);
+        // The day has 25 hours.
+        let t = x_ticks(k, 0.0, 30.0 * 3600.0, 3.0);
+        assert_eq!(labels(&t), ["00:00", "12:00", "00:00"]);
+        assert_eq!(t.iter().map(|t| t.at / 3600.0).collect::<Vec<_>>(), [0.0, 13.0, 25.0]);
+        let t = x_ticks(k, 0.0, 200.0 * 86_400.0, 8.0);
+        assert_eq!((labels(&t)[0], t[0].at), ("Nov", 6.0 * 86_400.0 + 3600.0));
+        assert_eq!(x_value(k, 3.5 * 3600.0, 1.0, 0), "02:30:00");
+    }
+
+    #[test]
+    fn positions_are_read_as_written() {
+        let base_ns = (time::days_from_civil(2025, 2, 11) * 86_400 + 20 * 3600 + 1800) * SEC;
+        let k = XKind::Time { base_ns, zone: Zone::Local, dated: true };
+        assert_eq!(write_x(k, 60.0, 1.0, 0), "2025-02-11 21:31:00");
+        assert_eq!(read_x(k, "2025-02-11 21:31:00", 0.0), Some(60.0));
+        assert_eq!(read_x(k, "22:30", 0.0), Some(3600.0));
+        let elapsed = XKind::Time { base_ns: 0, zone: Zone::UTC, dated: false };
+        assert_eq!(write_x(elapsed, 90_061.0, 1.0, 0), "25:01:01");
+        assert_eq!(read_x(elapsed, "25:01:01", 0.0), Some(90_061.0));
+        assert_eq!(write_x(XKind::Number, 12_345.0, 1.0, 0), "12345");
+        assert_eq!((read_x(XKind::Number, "1 234,5", 0.0), read_x(XKind::Number, "x", 0.0)), (Some(1234.5), None));
+    }
+
+    #[test]
     fn durations() {
         let of = [0.25, 4.0, 12.5, 60.0, 185.0, 7980.0, 90_000.0, 86_460.0].map(duration);
         assert_eq!(of, ["250 ms", "4 s", "12.5 s", "1 min", "3 min 5 s", "2 h 13 min", "1 d 1 h", "1 d"]);
@@ -330,7 +396,7 @@ mod tests {
     #[test]
     fn far_dates() {
         let base_ns = time::days_from_civil(1680, 1, 1) * DAY;
-        let k = XKind::Time { base_ns, offset: 0, dated: true };
+        let k = XKind::Time { base_ns, zone: Zone::UTC, dated: true };
         let x = (time::days_from_civil(2260, 12, 31) - time::days_from_civil(1680, 1, 1)) as f64 * 86_400.0;
         assert_eq!(x_value(k, x + 3600.0, 1.0, 0), "01:00:00");
         let t = x_ticks(k, x, x + 4.0 * 3600.0, 5.0);

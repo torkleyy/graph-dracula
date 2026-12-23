@@ -13,6 +13,8 @@ script = []
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "system_fonts", "clipboard", "wayland", "x11"] }
+# Only for the rules of the local time zone.
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 # The clock of the standard library, or the one of the browser.

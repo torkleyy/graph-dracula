@@ -1,6 +1,9 @@
 //! Config files (TOML) that are matched against CSV files, and app settings.
 
-use crate::csv::Overrides;
+use crate::{
+    csv::Overrides,
+    time::{Backwards, Length, Zone},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -84,6 +87,8 @@ pub struct Config {
     pub rule: Match,
     #[serde(skip_serializing_if = "Overrides::is_empty")]
     pub csv: Overrides,
+    #[serde(skip_serializing_if = "TimeConfig::is_empty")]
+    pub time: TimeConfig,
     #[serde(rename = "plot", skip_serializing_if = "Vec::is_empty")]
     pub plots: Vec<PlotConfig>,
     #[serde(rename = "channel", skip_serializing_if = "Vec::is_empty")]
@@ -93,6 +98,35 @@ pub struct Config {
     pub lookups: BTreeMap<String, BTreeMap<String, Entry>>,
     #[serde(skip)]
     pub path: Option<PathBuf>,
+}
+
+/// How to read and show the times of the x axis.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimeConfig {
+    /// `local`, `utc` or an offset such as `+02:00`; as in the file if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone: Option<Zone>,
+    /// Corrects a clock that was wrong.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shift: Option<Length>,
+    /// For times that jump back; decided by the data if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backwards: Option<Backwards>,
+}
+
+impl TimeConfig {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn over(self, base: Self) -> Self {
+        Self {
+            zone: self.zone.or(base.zone),
+            shift: self.shift.or(base.shift),
+            backwards: self.backwards.or(base.backwards),
+        }
+    }
 }
 
 /// What a code stands for.
@@ -467,6 +501,7 @@ impl Config {
             x: self.x.or(base.x),
             rule: Match { file: self.rule.file.or(base.rule.file), columns },
             csv: self.csv.over(base.csv),
+            time: self.time.over(base.time),
             plots: if self.plots.is_empty() { base.plots } else { self.plots },
             channels,
             lookups,
