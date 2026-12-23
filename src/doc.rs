@@ -2,7 +2,7 @@
 
 use crate::{
     axis::XKind,
-    config::{self, AxisConfig, ChannelConfig, Config, Match, Names, PlotConfig, Side, Style},
+    config::{self, AxisConfig, BitDetails, ChannelConfig, Config, Match, Names, PlotConfig, Side, Style, Text},
     csv::{self, Data, Table},
     expr::{self, Expr, Scope},
     par,
@@ -79,6 +79,8 @@ impl Cache {
 pub struct Channel {
     pub source: Source,
     pub name: String,
+    /// The name from the config in every language. Formulas may use any of them.
+    names: Option<Text>,
     pub unit: String,
     pub style: Style,
     /// `None`: listed under “Other columns”.
@@ -87,7 +89,7 @@ pub struct Channel {
     pub ink: Ink,
     pub decimals: Option<u8>,
     pub lookup: Option<String>,
-    pub bits: BTreeMap<u8, String>,
+    pub bits: BTreeMap<u8, BitDetails>,
     pub visible: bool,
     pub cache: Option<Result<Arc<Cache>, String>>,
 }
@@ -139,6 +141,29 @@ impl Channel {
         c.series.held(row).map(|row| c.register(row))
     }
 
+    pub fn bit_name(&self, bit: u8) -> String {
+        let name = self.bits.get(&bit).and_then(|b| b.name.as_ref()).map(Text::get);
+        name.filter(|n| !n.is_empty()).map_or_else(|| format!("{} · bit {bit}", self.name), str::to_owned)
+    }
+
+    /// What a bit means while it is set or not, if the config says so.
+    pub fn bit_state(&self, bit: u8, set: bool) -> Option<&str> {
+        let b = self.bits.get(&bit)?;
+        if set { &b.on } else { &b.off }.as_ref().map(Text::get)
+    }
+
+    /// The colour of a lane, which may be the one of a bit.
+    pub fn lane_ink(&self, bit: Option<u8>) -> Ink {
+        let own = bit.and_then(|b| self.bits.get(&b)?.color.as_deref()).and_then(Ink::parse);
+        own.unwrap_or(self.ink)
+    }
+
+    /// The names of the bits that have no lane because they are never set.
+    pub fn unset_bits(&self) -> Vec<String> {
+        let Some(c) = self.shown().filter(|_| self.style == Style::Bits) else { return Vec::new() };
+        self.bits.keys().filter(|b| c.lanes.iter().all(|l| l.bit != Some(**b))).map(|b| self.bit_name(*b)).collect()
+    }
+
     pub fn on(&self, plot: usize) -> bool {
         self.plot == Some(plot)
     }
@@ -146,7 +171,7 @@ impl Channel {
 
 #[derive(Clone, Default)]
 pub struct Axis {
-    pub label: Option<String>,
+    pub label: Option<Text>,
     /// Limits from the config, used when the view is reset.
     pub fixed: (Option<f64>, Option<f64>),
     pub view: Range,
@@ -175,7 +200,7 @@ pub struct Doc {
     pub x: Option<XAxis>,
     pub channels: Vec<Channel>,
     pub plots: Vec<Plot>,
-    lookups: BTreeMap<String, HashMap<i64, String>>,
+    lookups: BTreeMap<String, HashMap<i64, Text>>,
     pub configs: Vec<Config>,
     /// The config in use, or an empty one for the automatic layout.
     pub config: Config,
@@ -657,7 +682,7 @@ impl Doc {
             .lookups
             .iter()
             .map(|(k, t)| {
-                let table = t.iter().filter_map(|(c, text)| Some((config::code(c)?, text.clone()))).collect();
+                let table = t.iter().filter_map(|(c, e)| Some((config::code(c)?, e.clone()))).collect();
                 (k.clone(), table)
             })
             .collect();
@@ -801,6 +826,7 @@ impl Doc {
         Channel {
             source: Source::Column(column),
             name: name.to_owned(),
+            names: None,
             unit: self.table.columns[column].unit.clone().unwrap_or_default(),
             style: self.auto_style(column),
             plot: None,
@@ -846,8 +872,11 @@ impl Doc {
     fn config_layout(&mut self, shorts: &[String]) {
         let mut used = vec![false; self.columns.len()];
         let mut missing = Vec::new();
+        let absent = self.absent();
         for (n, c) in self.config.channels.clone().into_iter().enumerate() {
             let found: Vec<Source> = match (&c.column, &c.formula) {
+                // It would only report what is missing once more.
+                (_, Some(_)) if absent[n] => continue,
                 (_, Some(f)) => vec![Source::Formula(f.clone())],
                 (Some(names), _) => {
                     let any = match names {
@@ -872,7 +901,8 @@ impl Doc {
                     Source::Formula(_) => Channel { style: Style::Line, ..self.computed(source) },
                 };
                 if let Some(name) = c.name.as_ref().filter(|_| single) {
-                    ch.name = name.clone();
+                    ch.name = name.get().to_owned();
+                    ch.names = Some(name.clone());
                 }
                 ch.ink = Ink::series(self.channels.len());
                 if let Some(color) = &c.color {
@@ -887,7 +917,10 @@ impl Doc {
                 ch.side = c.axis.unwrap_or_default();
                 ch.decimals = c.decimals;
                 ch.lookup = c.lookup.clone();
-                ch.bits = c.bits.iter().filter_map(|(k, v)| Some((config::code(k)? as u8, v.clone()))).collect();
+                ch.bits = c.bits.iter().filter_map(|(k, v)| Some((config::code(k)? as u8, v.details()))).collect();
+                for color in ch.bits.values().filter_map(|b| b.color.as_ref()).filter(|c| Ink::parse(c).is_none()) {
+                    self.messages.push(format!("Channel {}: unknown colour “{color}”", n + 1));
+                }
                 ch.style = c.style.unwrap_or(if !ch.bits.is_empty() {
                     Style::Bits
                 } else if ch.lookup.is_some() {
@@ -902,7 +935,8 @@ impl Doc {
         if !missing.is_empty() {
             let list = missing[..missing.len().min(4)].join(", ");
             let more = if missing.len() > 4 { ", …" } else { "" };
-            self.messages.push(format!("{} configured columns are not in this file: {list}{more}", missing.len()));
+            let columns = if missing.len() == 1 { "column is" } else { "columns are" };
+            self.messages.push(format!("{} configured {columns} not in this file: {list}{more}", missing.len()));
         }
         for i in (0..self.columns.len()).filter(|i| !used[*i]) {
             if self.plottable(i) {
@@ -915,6 +949,35 @@ impl Doc {
             c.plot = c.plot.map(|p| p.min(31));
         }
         self.prune();
+    }
+
+    /// Which channels of the config cannot be there: none of their columns is, or a formula needs one of those.
+    fn absent(&self) -> Vec<bool> {
+        let channels = &self.config.channels;
+        let has = |name: &str| !config::find_columns(name, &self.columns).is_empty();
+        let mut absent: Vec<bool> = channels
+            .iter()
+            .map(|c| match &c.column {
+                Some(Names::One(n)) => !has(n),
+                Some(Names::Any(v)) => !v.iter().any(|n| has(n)),
+                None => false,
+            })
+            .collect();
+        loop {
+            // A name may stand for several channels, of which one is enough.
+            let gone = |name: &str| {
+                let named = |c: &ChannelConfig| c.name.as_ref().is_some_and(|t| t.all().contains(&name));
+                let mut same = channels.iter().zip(&absent).filter(|(c, _)| named(c)).map(|(_, a)| *a).peekable();
+                same.peek().is_some() && same.all(|a| a) && !self.columns.iter().any(|c| c == name)
+            };
+            let needs =
+                |c: &ChannelConfig| c.formula.as_ref().is_some_and(|f| expr::names(f).iter().any(|n| gone(&n.1)));
+            let next: Vec<bool> = channels.iter().zip(&absent).map(|(c, a)| *a || needs(c)).collect();
+            if next == absent {
+                return absent;
+            }
+            absent = next;
+        }
     }
 
     /// Channels whose values can be compared have the same key: those with the same unit, or without one,
@@ -1038,6 +1101,7 @@ impl Doc {
         Channel {
             source,
             name: "Computed".into(),
+            names: None,
             unit: String::new(),
             style: Style::Line,
             plot: Some(0),
@@ -1145,13 +1209,16 @@ impl Doc {
             Style::Bits => {
                 let filled = (0..series.values.len()).filter(|row| !series.values[*row].is_nan());
                 let used = filled.fold(0, |acc, row| acc | cache.register(row));
-                let bits = (0..64u8).filter(|b| c.bits.contains_key(b) || (c.bits.is_empty() && used >> b & 1 == 1));
-                let bits: Vec<u8> = bits.collect();
-                let bits = if bits.is_empty() { vec![0] } else { bits };
+                // Bits that are never set would only take room.
+                let wanted = |b: &u8| match c.bits.get(b) {
+                    Some(d) => d.always || used >> b & 1 == 1,
+                    None => c.bits.is_empty() && used >> b & 1 == 1,
+                };
+                let bits: Vec<Option<u8>> = (0..64u8).filter(wanted).map(Some).collect();
+                let bits = if bits.is_empty() { vec![None] } else { bits };
                 cache.lanes = par::map(bits.len(), |k| {
-                    let bit = bits[k];
-                    let map = |row, _| (cache.register(row) >> bit & 1) as f64;
-                    Lane { bit: Some(bit), runs: Runs::new(&series.values, series.sparse, map) }
+                    let map = |row, _| bits[k].map_or(0.0, |bit| (cache.register(row) >> bit & 1) as f64);
+                    Lane { bit: bits[k], runs: Runs::new(&series.values, series.sparse, map) }
                 });
             }
             Style::State | Style::Events => {
@@ -1251,7 +1318,11 @@ impl Doc {
             let channel = channels.find(|(i, c)| Some(*i) != own && same(&c.name)).map(|(i, _)| Ok(i));
             channel.or_else(|| self.columns.iter().position(|c| same(c)).map(Err))
         };
-        find(&|n| n == name).or_else(|| find(&|n| n.eq_ignore_ascii_case(name)))
+        let translated = || {
+            let named = |c: &Channel| c.names.as_ref().is_some_and(|t| t.all().contains(&name));
+            self.channels.iter().enumerate().position(|(i, c)| Some(i) != own && named(c)).map(Ok)
+        };
+        find(&|n| n == name).or_else(translated).or_else(|| find(&|n| n.eq_ignore_ascii_case(name)))
     }
 
     fn forget_formulas(&mut self) {
@@ -1297,7 +1368,7 @@ impl Doc {
             return None;
         }
         if let Some(t) = c.lookup.as_ref().and_then(|l| self.lookups.get(l)) {
-            return t.get(&(v as i64)).filter(|_| v.fract() == 0.0).map(String::as_str);
+            return t.get(&(v as i64)).filter(|_| v.fract() == 0.0).map(Text::get);
         }
         match c.source {
             Source::Column(i) => match &self.table.columns[i].data {
@@ -1360,9 +1431,11 @@ impl Doc {
                 decimals: c.decimals,
                 lookup: c.lookup.clone(),
                 visible: (!c.visible).then_some(false),
-                bits: c.bits.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+                bits: c.bits.iter().map(|(k, v)| (k.to_string(), v.clone().into())).collect(),
                 ..Default::default()
             };
+            // Keep the other languages, too.
+            let name = || c.names.clone().filter(|t| t.get() == c.name).unwrap_or(Text::One(c.name.clone()));
             match &c.source {
                 Source::Column(i) => {
                     // Keep alternatives and patterns that led to this column.
@@ -1371,14 +1444,14 @@ impl Doc {
                         Names::One(_) => false,
                     });
                     out.column = Some(origin.unwrap_or_else(|| Names::One(self.columns[*i].clone())));
-                    out.name = (c.name != shorts[*i]).then(|| c.name.clone());
+                    out.name = (c.name != shorts[*i]).then(name);
                     let unit = self.table.columns[*i].unit.clone().unwrap_or_default();
                     out.unit = (c.unit != unit).then(|| c.unit.clone());
                     used.push(self.columns[*i].clone());
                 }
                 Source::Formula(f) => {
                     out.formula = Some(f.clone());
-                    out.name = Some(c.name.clone());
+                    out.name = Some(name());
                     out.unit = (!c.unit.is_empty()).then(|| c.unit.clone());
                 }
             }
@@ -1402,6 +1475,7 @@ impl Doc {
         });
         Config {
             name: name.to_owned(),
+            include: Vec::new(),
             x: x.or_else(|| self.config.x.clone()),
             rule,
             csv: self.config.csv.clone(),
@@ -1814,6 +1888,78 @@ mod tests {
         assert_eq!(bits.lanes[1].runs.start, [0, 1]);
         assert_eq!(find(&d, "i").plot, None);
         assert!(d.messages.is_empty(), "{:?}", d.messages);
+    }
+
+    #[test]
+    fn bits_without_a_lane_were_never_set() {
+        let config = r#"
+            [[channel]]
+            column = "flags"
+            name = "Flags"
+            [channel.bits]
+            0 = "ready"
+            1 = "door"
+            2 = { name = "valve", on = "heat", off = "cool", color = "red" }
+            3 = { name = "alarm", always = true }
+        "#;
+        let d = doc(SOURCE, config);
+        let c = find(&d, "Flags");
+        let lanes = |c: &Channel| c.shown().unwrap().lanes.iter().map(|l| l.bit).collect::<Vec<_>>();
+        assert_eq!(lanes(c), [Some(0), Some(2), Some(3)]);
+        assert_eq!(c.unset_bits(), ["door"]);
+        assert_eq!(
+            (c.bit_state(2, true), c.bit_state(2, false), c.bit_state(0, true)),
+            (Some("heat"), Some("cool"), None)
+        );
+        assert_eq!((c.lane_ink(Some(2)), c.lane_ink(Some(0))), (Ink::parse("red").unwrap(), c.ink));
+        // One lane has to stay, or there would be nothing to click.
+        let d = doc(SOURCE, "[[channel]]\ncolumn = \"flags\"\nbits = { 1 = \"door\" }");
+        assert_eq!(lanes(find(&d, "flags")), [None]);
+    }
+
+    #[test]
+    fn names_in_other_languages() {
+        let config = r#"
+            [[channel]]
+            column = "u"
+            name = { en = "Voltage", de = "Spannung" }
+            [[channel]]
+            formula = "Spannung * 2 + Voltage"
+            name = "Sum"
+        "#;
+        let mut d = doc(SOURCE, config);
+        assert_eq!(**find(&d, "Sum").shown().unwrap().series.values, [6.0, 12.0, 12.0]);
+        assert!(toml::to_string(&d.to_config("x")).unwrap().contains("Spannung"));
+        let uses = d.uses(0);
+        d.rename(0, "U".into(), &uses);
+        assert_eq!(d.channels[1].source, Source::Formula("U * 2 + U".into()));
+        assert_eq!(d.to_config("x").channels[0].name, Some("U".into()));
+    }
+
+    #[test]
+    fn formulas_without_their_columns_are_left_out() {
+        let config = r#"
+            [[channel]]
+            column = "p"
+            name = "Pressure"
+            [[channel]]
+            formula = "Pressure * 2"
+            name = "Twice"
+            [[channel]]
+            formula = "Twice * 2"
+            name = "Four times"
+            [[channel]]
+            formula = "u * 2"
+            name = "Other"
+            [[channel]]
+            formula = "typo * 2"
+            name = "Wrong"
+        "#;
+        let d = doc(SOURCE, config);
+        let shown: Vec<_> = d.channels.iter().filter(|c| c.visible).map(|c| c.name.as_str()).collect();
+        assert_eq!(shown, ["Other", "Wrong"]);
+        assert!(find(&d, "Wrong").error().is_some());
+        assert_eq!(d.messages, ["1 configured column is not in this file: p"]);
     }
 
     #[test]

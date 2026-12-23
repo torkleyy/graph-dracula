@@ -4,11 +4,11 @@
 
 use crate::{
     axis::{self, XKind},
-    config::{Side, Style},
+    config::{BitDetails, Side, Style, Text},
     doc::{Channel, Doc, Source, Use, XSource},
     expr,
     layout::{Layout, medium, semibold},
-    plots::{PlotRects, PlotState, bit_label, describe_at},
+    plots::{PlotRects, PlotState, describe_at},
     theme::{ACCENTS, Ink, Theme},
 };
 use eframe::egui::{
@@ -124,9 +124,15 @@ pub fn react(
         }
     }
     if !r.dragged() && st.names.edited.is_none() {
-        r.on_hover_text(match &doc.channels[i].source {
-            Source::Column(n) => doc.columns[*n].clone(),
-            Source::Formula(f) => format!("= {f}"),
+        r.on_hover_ui(|ui| {
+            ui.label(match &doc.channels[i].source {
+                Source::Column(n) => doc.columns[*n].clone(),
+                Source::Formula(f) => format!("= {f}"),
+            });
+            let unset = doc.channels[i].unset_bits();
+            if !unset.is_empty() {
+                ui.label(format!("Never set: {}", unset.join(", ")));
+            }
         });
     }
     hovered
@@ -203,19 +209,23 @@ fn track_row(
             painter.circle_stroke(dot, 2.5, Stroke::new(1.2, theme.surface2));
         }
         Some(_) => {
-            painter.circle_filled(dot, 3.0, theme.ink(c.ink));
+            painter.circle_filled(dot, 3.0, theme.ink(c.lane_ink(bit)));
         }
     }
     let mut right = row.right() - 8.0;
     let resting = rest.filter(|_| c.shown().is_some() && c.style != Style::Events);
-    if let Some(shown) = at.or(resting).filter(|_| bit.is_none()) {
+    let value = at.or(resting).and_then(|row| match bit {
+        Some(b) => c.bit_state(b, c.register(row)? >> b & 1 == 1).map(str::to_owned),
+        None => Some(describe_at(doc, c, Some(row))),
+    });
+    if let Some(value) = value {
         let color = if at.is_some() { theme.text } else { theme.overlay };
-        let g = cut(ui, describe_at(doc, c, Some(shown)), medium(12.5), color, row.width() * 0.5);
+        let g = cut(ui, value, medium(12.5), color, row.width() * 0.5);
         right -= g.size().x;
         painter.galley(pos2(right, row.center().y - g.size().y / 2.0), g, color);
         right -= 8.0;
     }
-    let name = bit.map_or_else(|| c.name.clone(), |b| bit_label(c, b));
+    let name = bit.map_or_else(|| c.name.clone(), |b| c.bit_name(b));
     let color = match lane {
         _ if !c.visible => theme.overlay,
         Some(_) if !set => theme.subtext,
@@ -749,7 +759,8 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
     });
     if c.style == Style::Bits {
         if st.bits.0 != Some(i) {
-            let lines = c.bits.iter().map(|(b, n)| format!("{b} {n}")).collect::<Vec<_>>();
+            let line = |(b, d): (&u8, &BitDetails)| format!("{b} {}", d.name.as_ref().map_or("", Text::get));
+            let lines = c.bits.iter().map(line).collect::<Vec<_>>();
             st.bits = (Some(i), lines.join("\n"));
         }
         let edit = TextEdit::multiline(&mut st.bits.1).desired_rows(3).desired_width(f32::INFINITY);
@@ -759,7 +770,13 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
                 let (bit, name) = l.trim().split_once(' ').unwrap_or((l.trim(), ""));
                 Some((bit.trim_end_matches([':', '=']).parse().ok().filter(|b| *b < 64)?, name.trim().to_owned()))
             };
-            c.bits = st.bits.1.lines().filter_map(parse).collect();
+            // The rest of what the config says about a bit stays.
+            let details = |(bit, name): (u8, String)| {
+                let old = c.bits.get(&bit).cloned().unwrap_or_default();
+                let same = old.name.clone().filter(|t| t.get() == name);
+                (bit, BitDetails { name: same.or((!name.is_empty()).then(|| name.as_str().into())), ..old })
+            };
+            c.bits = st.bits.1.lines().filter_map(parse).map(details).collect();
             recompute = true;
         }
     }

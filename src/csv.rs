@@ -7,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     hash::{BuildHasherDefault, Hasher},
     sync::{Arc, Mutex},
 };
@@ -28,11 +28,32 @@ pub struct Overrides {
     pub decimal: Option<char>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<bool>,
+    /// Column name (or pattern) → factor for its values.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub scale: BTreeMap<String, f64>,
 }
 
 impl Overrides {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// What this one leaves out is taken from `base`.
+    pub fn over(self, base: Self) -> Self {
+        let mut scale = base.scale;
+        scale.extend(self.scale);
+        Self {
+            delimiter: self.delimiter.or(base.delimiter),
+            decimal: self.decimal.or(base.decimal),
+            header: self.header.or(base.header),
+            scale,
+        }
+    }
+
+    /// The factor for a column. Its exact name wins over a pattern.
+    fn factor(&self, column: &str) -> Option<f64> {
+        let pattern = || self.scale.iter().find(|(p, _)| crate::config::glob(p, column)).map(|(_, f)| f);
+        self.scale.get(column).or_else(pattern).copied()
     }
 }
 
@@ -73,6 +94,19 @@ pub struct Column {
     pub hex: bool,
     /// Every bit of whole numbers beyond 2⁵³, which `data` rounds; 0 where empty.
     pub exact: Option<Arc<Vec<u64>>>,
+}
+
+impl Column {
+    fn scale(&mut self, factor: f64) {
+        let Data::Number(values) = &mut self.data else { return };
+        // Dividing by 10 is exact where multiplying by 0.1 is not.
+        let inverse = (1.0 / factor).round();
+        let exact = (1.0 / factor - inverse).abs() < 1e-9 * inverse.abs();
+        let scaled = |v: &f64| if exact { v / inverse } else { v * factor };
+        *values = Arc::new(values.iter().map(scaled).collect());
+        self.decimals = (self.decimals as f64 - factor.abs().log10().floor()).clamp(0.0, 9.0) as u8;
+        self.exact = None;
+    }
 }
 
 pub struct Table {
@@ -861,7 +895,7 @@ pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
     let exact = |c: usize| large[c].then(|| parse_exact(body, &l.format, c)).flatten().map(Arc::new);
     let exact: Vec<_> = (0..columns.len()).map(exact).collect();
 
-    let columns = columns
+    let mut columns: Vec<Column> = columns
         .into_iter()
         .zip(l.names)
         .zip(l.units)
@@ -878,6 +912,11 @@ pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
             exact,
         })
         .collect();
+    for c in &mut columns {
+        if let Some(factor) = overrides.factor(&c.name) {
+            c.scale(factor);
+        }
+    }
     Ok(Table { format: l.format, columns, rows })
 }
 
@@ -896,6 +935,18 @@ mod tests {
             Data::Text { codes, .. } => codes.to_vec(),
             _ => panic!("column {c} is not numeric"),
         }
+    }
+
+    #[test]
+    fn columns_are_scaled_by_their_names() {
+        let scale = [("*_FP10", 0.1), ("b_FP10", 2.0), ("half", 0.5)].map(|(k, f)| (k.to_owned(), f)).into();
+        let how = Overrides { scale, ..Default::default() };
+        let t = load(b"a_FP10,b_FP10,half,c\n3,3,3,3\n235,-1,4,1.5\n", &how).unwrap();
+        assert_eq!(numbers(&t, 0), [0.3, 23.5]);
+        assert_eq!(numbers(&t, 1), [6.0, -2.0]);
+        assert_eq!(numbers(&t, 2), [1.5, 2.0]);
+        assert_eq!(numbers(&t, 3), [3.0, 1.5]);
+        assert_eq!([0, 1, 2, 3].map(|c| t.columns[c].decimals), [1, 0, 1, 1]);
     }
 
     #[test]

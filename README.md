@@ -123,6 +123,16 @@ bits = { 0 = "Running", 3 = "Hot" } # one lane per bit
 21 = "Overcurrent"
 ```
 
+A config can also
+
+- **build upon others**, next to it or in the config folder: `include = ["base.toml", "private.toml?"]`. One that
+  ends in `?` may be missing. A channel with the name of an included one only changes what it mentions.
+- **scale columns by their names**, such as fixed-point numbers: `[csv.scale]` with `"*_FP10" = 0.1`.
+- **say more about a bit**: `3 = { name = "Valve", on = "heat", off = "cool", color = "red" }`. Bits that are never
+  set get no lane, unless they have `always = true`.
+- **have texts in several languages**: `name = { en = "Supply air", de = "Zuluft" }`, and in the same way for labels,
+  bits and lookups. The system decides, or `language = "de"` in `settings.toml`.
+
 ### Formulas
 
 Channels are used by name; quote names that contain other characters: `"Outlet temp" - inlet`. `t` is the

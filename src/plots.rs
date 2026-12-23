@@ -176,13 +176,6 @@ pub fn describe_at(doc: &Doc, c: &Channel, row: Option<usize>) -> String {
     }
 }
 
-pub fn bit_label(c: &Channel, bit: u8) -> String {
-    match c.bits.get(&bit) {
-        Some(name) if !name.is_empty() => name.clone(),
-        _ => format!("{} · bit {bit}", c.name),
-    }
-}
-
 /// The view after the pointer or keyboard asked for `want`, kept within sane limits.
 fn limit_x(doc: &Doc, want: Range) -> Range {
     let full = doc.full_view();
@@ -366,7 +359,7 @@ fn lane_names(doc: &Doc, ui: &Ui) -> f32 {
     let mut widest = 0.0f32;
     for c in doc.channels.iter().filter(|c| c.plot.is_some() && c.style != Style::Events) {
         for l in c.shown().iter().flat_map(|s| &s.lanes) {
-            let name = l.bit.map_or_else(|| c.name.clone(), |b| bit_label(c, b));
+            let name = l.bit.map_or_else(|| c.name.clone(), |b| c.bit_name(b));
             let text = ui.painter().layout_no_wrap(name, FontId::proportional(FONT), Color32::WHITE);
             widest = widest.max(text.size().x);
         }
@@ -655,7 +648,7 @@ fn line_y(doc: &Doc, p: usize, r: &PlotRects, c: &Channel, row: usize) -> f32 {
 
 fn axis_label(doc: &Doc, p: usize, side: Side) -> String {
     if let Some(l) = &doc.plots[p].axes[side as usize].label {
-        return l.clone();
+        return l.get().to_owned();
     }
     let mut units: Vec<&str> = Vec::new();
     for c in doc.channels.iter().filter(|c| c.on(p) && c.side == side && c.style.on_axis() && c.shown().is_some()) {
@@ -750,7 +743,7 @@ fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r
             let c = &doc.channels[*i];
             let bit = c.shown().and_then(|s| s.lanes[*k].bit);
             if !m.column {
-                let name = bit.map_or_else(|| c.name.clone(), |b| bit_label(c, b));
+                let name = bit.map_or_else(|| c.name.clone(), |b| c.bit_name(b));
                 let g = names::cut(ui, name, font.clone(), theme.subtext, LANE_NAME);
                 let at = pos2(lane.left() - 9.0 - g.size().x, lane.center().y - g.size().y / 2.0);
                 let rect = Rect::from_min_size(at, g.size()).expand2(vec2(5.0, 1.0));
@@ -819,14 +812,15 @@ fn build_scene(
         let text = doc.is_text(c);
         let pad = (bottom - top) * if lane.bit.is_some() { m.bit_pad } else { 0.1 };
         let dark = env.theme.dark;
+        let ink = env.theme.ink(c.lane_ink(lane.bit));
         let two_state = lane.bit.is_some() || cache.states.iter().all(|v| *v == 0.0 || *v == 1.0);
         for Span { from, to, value } in draw::spans(map, &lane.runs) {
             // Zero is the resting state of codes and switches.
             let resting = value == Some(0.0) && (two_state || !text);
             let (color, alpha): (Color32, f32) = match value {
                 _ if resting => (env.theme.surface1, if dark { 0.22 } else { 0.25 }),
-                None => (theme_ink(env.theme, c), 0.7),
-                Some(_) if two_state => (theme_ink(env.theme, c), if !m.column { 0.95 } else { 0.7 }),
+                None => (ink, 0.7),
+                Some(_) if two_state => (ink, if !m.column { 0.95 } else { 0.7 }),
                 Some(v) => {
                     let rank = cache.states.partition_point(|s| *s < v);
                     (env.theme.ink(crate::theme::Ink::series(rank)), if dark { 0.34 } else { 0.3 })
@@ -845,10 +839,18 @@ fn build_scene(
             } else {
                 blocks.push(block)
             }
-            if let Some(v) = value.filter(|_| b - a > 20.0 * ppp && lane.bit.is_none()) {
-                let label = doc.label(c, v).map(str::to_owned);
+            if let Some(v) = value.filter(|_| b - a > 20.0 * ppp) {
+                let label = match lane.bit {
+                    Some(bit) => c.bit_state(bit, v != 0.0),
+                    None => doc.label(c, v),
+                };
+                let label = label.map(str::to_owned);
                 if let Some(text) = label.or_else(|| (!two_state && !resting).then(|| format!("{v}"))) {
-                    let ink = if resting { env.theme.subtext } else { env.theme.text };
+                    let ink = match alpha > 0.5 {
+                        _ if resting => env.theme.subtext,
+                        true if dark => env.theme.crust,
+                        _ => env.theme.text,
+                    };
                     labels.push(BlockLabel { lane: n, from: a / ppp, to: b / ppp, text, ink });
                 }
             }

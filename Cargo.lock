@@ -910,6 +910,7 @@ dependencies = [
  "js-sys",
  "rfd",
  "serde",
+ "sys-locale",
  "toml",
  "web-sys",
  "web-time",
