@@ -58,6 +58,7 @@ You can also drop files onto the window. Several files open as tabs.
 | Ctrl + Tab | Next file, with Shift the previous one |
 | Click a name | Edit the channel: colour, formula, unit, style, axis |
 | Click a swatch | Show or hide the channel |
+| Click the name of the x axis | Use another column |
 | Drag a name | Move the channel to another plot, or below the last for a new one |
 
 Over time, scrolling and dragging move x only, so that the lines stay in view; zoom y on its axis or with a

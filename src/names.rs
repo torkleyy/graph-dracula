@@ -3,6 +3,7 @@
 //! channel to another plot.
 
 use crate::{
+    axis::{self, XKind},
     config::{Side, Style},
     doc::{Channel, Doc, Source, Use, XSource},
     expr,
@@ -226,17 +227,66 @@ fn track_row(
     painter.galley(pos2(left, row.center().y - g.size().y / 2.0), g, color);
 }
 
-/// Below the column: more channels, and the x axis next to its labels.
-pub fn foot(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, r: Rect) {
-    ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
-        ui.horizontal(|ui| {
-            let hidden = doc.channels.iter().filter(|c| !c.visible).count();
-            let text = if hidden > 0 { format!("+ {hidden} more") } else { "+ Add".to_owned() };
-            menu(doc, st, ui, theme, &text, false);
-            ui.label(egui::RichText::new("x axis").color(theme.overlay));
-            x_picker(doc, ui);
-        });
+/// Below the rows of the plots: the x axis next to its labels, then more channels.
+/// `rest` is the row to show while the pointer is elsewhere.
+pub fn foot(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, r: Rect, rest: Option<usize>) {
+    x_row(doc, st, ui, theme, r.with_max_y(r.top() + 20.0), rest);
+    ui.scope_builder(UiBuilder::new().max_rect(r.with_min_y(r.top() + 18.0)), |ui| {
+        let hidden = doc.channels.iter().filter(|c| !c.visible).count();
+        let text = if hidden > 0 { format!("+ {hidden} more") } else { "+ Add".to_owned() };
+        menu(doc, st, ui, theme, &text, false);
     });
+}
+
+/// The column of the x axis, laid out like a channel. A click opens the choice of another one.
+fn x_row(doc: &mut Doc, st: &PlotState, ui: &Ui, theme: &Theme, row: Rect, rest: Option<usize>) {
+    let r = ui.interact(row, Id::unique("x axis"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let popup = Popup::menu(&r);
+    let active = popup.is_open() || r.hovered();
+    popup.show(|ui| {
+        ui.set_min_width(150.0);
+        ui.label(egui::RichText::new("x axis").small().color(theme.overlay));
+        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| x_choices(doc, ui));
+    });
+    let Some(x) = &doc.x else { return };
+    if !Popup::is_id_open(ui.ctx(), Popup::default_response_id(&r)) {
+        r.on_hover_text(format!("x axis: {}", x.name));
+    }
+    let painter = ui.painter();
+    let y = row.center().y;
+    if active {
+        painter.rect_filled(row, 6.0, Layout::Tracks.tones(theme).edge.gamma_multiply(0.7));
+    }
+    // An arrow along the axis stands where channels have their swatch.
+    let (middle, stroke) = (pos2(row.left() + 12.0, y), Stroke::new(1.3, theme.subtext));
+    painter.line_segment([middle - vec2(5.5, 0.0), middle + vec2(5.5, 0.0)], stroke);
+    for d in [-1.0, 1.0] {
+        let tip = middle + vec2(5.5 * d, 0.0);
+        painter.add(egui::Shape::line(vec![tip + vec2(-2.8 * d, -2.8), tip, tip + vec2(-2.8 * d, 2.8)], stroke));
+    }
+    let mut right = row.right() - 8.0;
+    if active {
+        let tip = pos2(right - 4.0, y + 2.25);
+        let ends = vec![tip + vec2(-3.5, -3.5), tip, tip + vec2(3.5, -3.5)];
+        painter.add(egui::Shape::line(ends, Stroke::new(1.3, theme.text)));
+        right -= 16.0;
+    } else if let Some(at) = st.row.or(rest) {
+        let mut text = axis::x_value(x.kind, x.values[at], x.step, x.decimals);
+        if x.kind == XKind::Number && !x.unit.is_empty() {
+            text += &format!("\u{a0}{}", x.unit);
+        }
+        let color = if st.row.is_some() { theme.text } else { theme.overlay };
+        let g = cut(ui, text, medium(12.5), color, row.width() * 0.5);
+        right -= g.size().x;
+        painter.galley(pos2(right, y - g.size().y / 2.0), g, color);
+        right -= 8.0;
+    }
+    // The name is cut before the words that tell what it is.
+    let left = row.left() + 25.0;
+    let label = cut(ui, "x axis".to_owned(), FontId::proportional(12.0), theme.overlay, 60.0);
+    let name = cut(ui, x.name.clone(), FontId::proportional(13.0), theme.text, right - left - label.size().x - 7.0);
+    painter.galley(pos2(left + name.size().x + 7.0, y - label.size().y / 2.0 + 0.5), label, theme.overlay);
+    painter.galley(pos2(left, y - name.size().y / 2.0), name, theme.text);
 }
 
 // ---------------------------------------------------------------- Instrument
@@ -447,12 +497,6 @@ fn x_choices(doc: &mut Doc, ui: &mut Ui) {
     if let Some(s) = pick {
         doc.set_x(s);
     }
-}
-
-fn x_picker(doc: &mut Doc, ui: &mut Ui) {
-    let current = doc.x.as_ref().map_or("Choose …".to_owned(), |x| x.name.clone());
-    let combo = egui::ComboBox::from_id_salt("x axis").selected_text(current).width(ui.available_width()).truncate();
-    combo.show_ui(ui, |ui| x_choices(doc, ui)).response.on_hover_text("The x axis");
 }
 
 /// Fills the window until an x axis is chosen.
