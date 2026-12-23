@@ -132,4 +132,12 @@ Drawing happens in two steps. `src/draw.rs` reduces each channel to at most four
 using a min/max pyramid, so the cost depends on the plot width and not on the number of rows. `src/gpu.rs`
 draws the anti-aliased result into a texture that is reused until the view changes.
 
-The interface uses a subset of the [Inter](https://rsms.me/inter/) font ([licence](assets/Inter-LICENSE.txt)).
+## License
+
+Copyright © 2026 Thomas Schaller
+
+Graph Dracula is free software under the [GNU General Public License](LICENSE), version 3 or, at your option,
+any later version. It comes without any warranty.
+
+The interface uses a subset of the [Inter](https://rsms.me/inter/) font, which is under the
+[SIL Open Font License](assets/Inter-LICENSE.txt).

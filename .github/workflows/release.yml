@@ -67,7 +67,7 @@ jobs:
           mkdir "$ARCHIVE"
           cp target/${{ matrix.target }}/release/graph-dracula* "$ARCHIVE"
           rm -f "$ARCHIVE"/*.d "$ARCHIVE"/*.pdb
-          cp assets/Inter-LICENSE.txt "$ARCHIVE"
+          cp LICENSE assets/Inter-LICENSE.txt "$ARCHIVE"
           if [ "$RUNNER_OS" = Windows ]; then
             7z a "$ARCHIVE.zip" "$ARCHIVE"
           else

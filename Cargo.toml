@@ -3,6 +3,7 @@ name = "graph-dracula"
 version = "0.1.0"
 edition = "2024"
 description = "Fast viewer for time series in CSV files"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/torkleyy/graph-dracula"
 publish = false
 
