@@ -62,11 +62,11 @@ impl<S: Source + Send> Source for Arc<S> {
 struct Disk {
     path: std::path::PathBuf,
     file: Mutex<Option<Arc<std::fs::File>>>,
-    size: u64,
-    identity: (u64, u64),
+    about: std::fs::Metadata,
 }
 
-/// Stays the same when a file is written to, but not when another one takes its place.
+/// Stays the same when a file is written to, but not when another one takes its place. Windows may give both the same
+/// time, though.
 #[cfg(not(target_arch = "wasm32"))]
 fn identity(about: &std::fs::Metadata) -> (u64, u64) {
     #[cfg(unix)]
@@ -83,7 +83,10 @@ impl Disk {
             return Ok(f.clone());
         }
         let new = Arc::new(std::fs::File::open(&self.path)?);
-        if identity(&new.metadata()?) != self.identity {
+        let (old, now) = (&self.about, new.metadata()?);
+        // It may only have become longer.
+        let same = now.len() > old.len() || now.len() == old.len() && now.modified().ok() == old.modified().ok();
+        if !same || identity(&now) != identity(old) {
             return Err(io::Error::other("it was replaced in the meantime."));
         }
         *file = Some(new.clone());
@@ -94,7 +97,7 @@ impl Disk {
 #[cfg(not(target_arch = "wasm32"))]
 impl Source for Disk {
     fn size(&self) -> u64 {
-        self.size
+        self.about.len()
     }
 
     fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>> {
@@ -103,7 +106,7 @@ impl Source for Disk {
         #[cfg(windows)]
         use std::os::windows::fs::FileExt;
         let file = self.file()?;
-        let mut out = vec![0; self.size.saturating_sub(at).min(n as u64) as usize];
+        let mut out = vec![0; self.about.len().saturating_sub(at).min(n as u64) as usize];
         let mut filled = 0;
         while filled < out.len() {
             #[cfg(unix)]
@@ -134,7 +137,7 @@ pub fn open(path: &std::path::Path) -> io::Result<Box<dyn Source + Send>> {
     let about = file.metadata()?;
     if about.is_file() {
         let (path, file) = (path.to_owned(), Mutex::new(Some(Arc::new(file))));
-        return Ok(Box::new(Disk { path, file, size: about.len(), identity: identity(&about) }));
+        return Ok(Box::new(Disk { path, file, about }));
     }
     // Of a pipe, nothing can be read twice.
     let mut all = Vec::new();
@@ -554,18 +557,25 @@ pub mod tests {
 
     #[test]
     fn files_rest_between_reads() {
+        use std::{fs, time::Duration};
         let path = std::env::temp_dir().join(format!("graph-dracula-rest-{}", std::process::id()));
-        std::fs::write(&path, "abcdef").unwrap();
+        fs::write(&path, "abcdef").unwrap();
         let file = open(&path).unwrap();
         file.rest();
         assert_eq!((file.size(), &*file.read(2, 3).unwrap(), &*file.read(4, 9).unwrap()), (6, &b"cde"[..], &b"ef"[..]));
+        // More of it does not matter.
         file.rest();
-        // Another file with this name, which exists at the same time as the first one.
+        io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&path).unwrap(), b"ghi").unwrap();
+        assert_eq!((file.size(), &*file.read(4, 9).unwrap()), (6, &b"ef"[..]));
+        // Another file with this name does. Clocks may be too coarse to tell them apart in a test.
+        file.rest();
         let other = path.with_extension("new");
-        std::fs::write(&other, "ghijkl").unwrap();
-        std::fs::rename(&other, &path).unwrap();
+        fs::write(&other, "ghijkl").unwrap();
+        let later = fs::metadata(&path).unwrap().modified().unwrap() + Duration::from_secs(9);
+        fs::OpenOptions::new().write(true).open(&other).unwrap().set_modified(later).unwrap();
+        fs::rename(&other, &path).unwrap();
         assert!(file.read(0, 1).is_err());
-        std::fs::remove_file(&path).unwrap();
+        fs::remove_file(&path).unwrap();
         assert!(file.read(0, 1).is_err());
     }
 }
