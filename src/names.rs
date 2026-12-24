@@ -58,6 +58,11 @@ const ROW: f32 = 23.0;
 const EDITOR: f32 = 270.0;
 
 pub fn cut(ui: &Ui, text: String, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    // egui remembers this one, no matter how the space for it changes.
+    let whole = ui.painter().layout_no_wrap(text.clone(), font.clone(), color);
+    if whole.size().x <= width.max(10.0) && whole.rows.len() == 1 {
+        return whole;
+    }
     let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.0));
     ui.painter().layout_job(job)

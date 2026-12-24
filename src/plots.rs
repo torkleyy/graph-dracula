@@ -8,7 +8,7 @@ use crate::{
     doc::{Channel, Doc, Range, XAxis},
     draw::{self, Fade, Grid, Span, XMap},
     events,
-    gpu::{Block, Gpu, Line, Scene},
+    gpu::{Block, Gpu, Line, Placed, Scene},
     limits, names,
     theme::{Theme, medium},
 };
@@ -423,8 +423,23 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     }
     st.near = cursor.zip(st.row).and_then(|((_, pos), row)| nearest_channel(doc, &rects, pos, row));
     st.texts.clear();
+    let (mut placed, mut labels) = (Vec::new(), Vec::new());
     for r in &rects {
-        paint_plot(doc, st, inner, env, r.plot, r, &map, ppp);
+        paint_grid(doc, st, inner, env, r.plot, r, ppp);
+        let (scene, own) = build_scene(doc, st, env, r.plot, r, &map, ppp);
+        placed.push(Placed { id: env.doc_id << 16 | r.plot as u64, area: r.area, scene });
+        labels.push(own);
+    }
+    // One for all plots is less work than one for each.
+    let gpu = env.gpu.clone();
+    let paint = egui_glow::CallbackFn::new(move |info, painter| {
+        if let Ok(mut gpu) = gpu.lock() {
+            gpu.paint(painter, &info, &placed);
+        }
+    });
+    inner.painter().add(egui::PaintCallback { rect: full, callback: Arc::new(paint) });
+    for (r, labels) in rects.iter().zip(&labels) {
+        paint_lane_labels(doc, st, inner, env, r, labels);
     }
     if st.ticks != ticks {
         ui.ctx().request_repaint();
@@ -909,8 +924,8 @@ fn axis_ink(doc: &Doc, theme: &Theme, p: usize, side: Side) -> Option<Color32> {
     Some(theme.ink(only.ink).lerp_to_gamma(theme.text, if theme.dark { 0.1 } else { 0.25 }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r: &PlotRects, map: &XMap, ppp: f32) {
+/// The grid lines and the labels of the y axes.
+fn paint_grid(doc: &Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r: &PlotRects, ppp: f32) {
     let theme = env.theme;
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let grid = Stroke::new(1.0, theme.grid());
@@ -967,17 +982,12 @@ fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r
             }
         }
     }
+}
 
-    let (scene, labels) = build_scene(doc, st, env, p, r, map, ppp);
-    let gpu = env.gpu.clone();
-    let id = env.doc_id << 16 | p as u64;
-    let paint = egui_glow::CallbackFn::new(move |info, painter| {
-        if let Ok(mut gpu) = gpu.lock() {
-            gpu.paint(painter, &info, id, &scene);
-        }
-    });
-    painter.add(egui::PaintCallback { rect: r.area, callback: Arc::new(paint) });
-
+/// The names of the lanes, and what is in their blocks.
+fn paint_lane_labels(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, r: &PlotRects, labels: &[BlockLabel]) {
+    let (p, theme) = (r.plot, env.theme);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let height = r.lanes.first().map_or(20.0, |l| l.2.height());
     let font = FontId::proportional((height * 0.62).min(FONT));
     if font.size > 6.0 {
