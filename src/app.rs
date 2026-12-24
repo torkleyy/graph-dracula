@@ -4,10 +4,12 @@ use crate::{
     ask::{self, Ask},
     config::{self, Config, Settings, SourceConfig},
     connect::{self, Connect},
-    doc::{Doc, Failure, Input, Open, Range},
+    doc::{Doc, Input, Open, Range},
     events,
     gpu::Gpu,
-    limits, names,
+    limits,
+    load::Failure,
+    names,
     plots::{self, Env, PlotState},
     source::{self, Feed, Request},
     stream::{Address, State, Stream},
@@ -76,8 +78,13 @@ const KEYS: [(&str, &str); 12] = [
     ("⇥", "Next file, with Shift the previous one"),
 ];
 
-/// A file may have several tables, such as the sheets of a workbook.
-type Loaded = mpsc::Receiver<(Stamp, Result<Vec<Doc>, Failure>)>;
+/// What becomes of files. One may have several tables, such as the sheets of a workbook.
+struct Loaded {
+    rx: mpsc::Receiver<(Stamp, Result<Vec<Doc>, Failure>)>,
+    /// A page loads files only as long as somebody waits for them.
+    #[cfg(target_arch = "wasm32")]
+    _wanted: crate::worker::Wanted,
+}
 
 /// The lines that were added to a file, if nothing else has changed.
 type Tail = mpsc::Receiver<(Stamp, Option<(Vec<u8>, End)>)>;
@@ -785,8 +792,8 @@ impl App {
         let mut next = 0;
         while let Some(tab) = self.tabs.get_mut(next) {
             next += 1;
-            let Body::Loading(_, rx) = &tab.body else { continue };
-            tab.body = match rx.try_recv() {
+            let Body::Loading(_, loaded) = &tab.body else { continue };
+            tab.body = match loaded.rx.try_recv() {
                 Ok((stamp, Ok(docs))) => {
                     next += self.arrive(next - 1, stamp, docs);
                     next -= 1;
@@ -837,7 +844,7 @@ impl App {
                     whole = true;
                 }
             }
-            let Some((started, rx)) = &tab.next else {
+            let Some((started, loaded)) = &tab.next else {
                 let new = !whole && changed.contains(&tab.files());
                 if new
                     && let Body::Ready(doc) = &tab.body
@@ -850,7 +857,7 @@ impl App {
                 }
                 continue;
             };
-            let result = match rx.try_recv() {
+            let result = match loaded.rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => continue,
                 // Changes from the meantime would be lost, so this has to start over.
                 Ok(_) if *started != revision => None,
@@ -1728,22 +1735,14 @@ fn listed(included: &[String]) -> String {
 fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
+    let wanted = crate::worker::Wanted::default();
+    let inbox = wanted.inbox();
     js_sys::futures::spawn_local(async move {
-        let start = Instant::now();
-        let mut read = Vec::new();
-        for input in inputs {
-            let content = crate::web::read(&input.path).await;
-            read.push((input, content));
-        }
-        let docs = match &mut read[..] {
-            [(input, Ok(bytes))] if !join => Doc::read(input, std::mem::take(bytes), &how, start),
-            [(_, Err(text))] => Err(Failure { text: std::mem::take(text), unreadable: true }),
-            _ => Doc::join(read, &how, start).map(|d| vec![d]),
-        };
+        let docs = crate::worker::open(inputs, join, &how, inbox).await;
         let _ = tx.send((None, docs));
         ctx.request_repaint();
     });
-    rx
+    Loaded { rx, _wanted: wanted }
 }
 
 /// Loads what is not in files.
@@ -1754,7 +1753,11 @@ fn in_background(ctx: &egui::Context, load: impl FnOnce() -> Result<Doc, Failure
         let _ = tx.send((None, load().map(|d| vec![d])));
         ctx.request_repaint();
     });
-    rx
+    Loaded {
+        rx,
+        #[cfg(target_arch = "wasm32")]
+        _wanted: Default::default(),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1768,7 +1771,7 @@ fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loade
         let _ = tx.send((stamp, Doc::open_files(&inputs, join, &how)));
         ctx.request_repaint();
     });
-    rx
+    Loaded { rx }
 }
 
 /// Reads what was added to a file.

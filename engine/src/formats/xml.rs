@@ -1,5 +1,9 @@
 //! A reader for the XML in office files. It ignores namespaces, which some programs spell out and others do not.
 
+use crate::{
+    par,
+    source::{Bytes, Text, block},
+};
 use std::borrow::Cow;
 
 pub struct Xml<'a> {
@@ -19,7 +23,7 @@ pub struct Tag<'a> {
     pub empty: bool,
 }
 
-pub fn find(d: &[u8], what: &[u8]) -> Option<usize> {
+fn find(d: &[u8], what: &[u8]) -> Option<usize> {
     let first = *what.first()?;
     let mut from = 0;
     loop {
@@ -28,6 +32,65 @@ pub fn find(d: &[u8], what: &[u8]) -> Option<usize> {
             return Some(from);
         }
         from += 1;
+    }
+}
+
+/// Whether an element with this name ends right before `at`.
+fn closes(d: &[u8], at: usize, name: &[u8]) -> bool {
+    let Some(rest) = d[..at].strip_suffix(b">").and_then(|d| d.strip_suffix(name)) else { return false };
+    let prefix = rest.iter().rev().take(20).position(|c| !c.is_ascii_alphanumeric() && *c != b':');
+    prefix.is_some_and(|n| rest[..rest.len() - n].ends_with(b"</") && (n == 0 || rest.ends_with(b":")))
+}
+
+/// Cuts XML behind elements with a name, for each core or a little more.
+pub fn split<'d>(d: &'d [u8], name: &[u8]) -> Vec<&'d [u8]> {
+    let size = d.len().div_ceil((d.len() >> 19).clamp(1, par::cores()));
+    let (mut parts, mut from) = (Vec::new(), 0);
+    while from < d.len() {
+        let end = (from + size..=d.len()).find(|at| d[at - 1] == b'>' && closes(d, *at, name)).unwrap_or(d.len());
+        parts.push(&d[from..end]);
+        from = end;
+    }
+    parts
+}
+
+/// A long XML text in blocks, which end behind elements with a name.
+pub struct Pieces<'a> {
+    text: Text<'a>,
+    name: &'static [u8],
+    rest: Vec<u8>,
+    ended: bool,
+}
+
+impl<'a> Pieces<'a> {
+    pub fn new(bytes: &Bytes<'a>, name: &'static [u8]) -> Result<Self, String> {
+        Ok(Self { text: Text::new(bytes)?, name, rest: Vec::new(), ended: false })
+    }
+
+    pub fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let mut out = std::mem::take(&mut self.rest);
+        while !self.ended {
+            let from = out.len();
+            let goal = from.max(1) + block();
+            out.reserve_exact(goal - from);
+            while out.len() < goal && !self.ended {
+                self.ended = self.text.fill(&mut out, goal - from)? == 0;
+            }
+            // What was there before has no end.
+            let mut ends = (from.max(1)..=out.len()).rev().filter(|at| out[at - 1] == b'>');
+            if !self.ended
+                && let Some(end) = ends.find(|at| closes(&out, *at, self.name))
+            {
+                self.rest = out.split_off(end);
+                break;
+            }
+        }
+        Ok((!out.is_empty()).then_some(out))
+    }
+
+    /// Whether the end is missing.
+    pub fn is_cut_off(&self) -> bool {
+        self.text.is_cut_off()
     }
 }
 
@@ -203,6 +266,21 @@ mod tests {
         assert_eq!(x.text(&[b"rPh"]), b"a b");
         for cut in 0..src.len() {
             Xml::new(&src[..cut]).count();
+        }
+    }
+
+    #[test]
+    fn long_texts_come_in_pieces() {
+        let xml = "<a>1</a><n:a >2</n:a><ba>3</ba><n:a>4</n:a>5".repeat(3);
+        let file = xml.as_bytes();
+        for size in [1, 7, 30, 1000] {
+            let pieces = crate::source::tests::with_blocks(size, || {
+                let mut p = Pieces::new(&Bytes::new(&file), b"a").unwrap();
+                std::iter::from_fn(|| p.next().unwrap()).collect::<Vec<_>>()
+            });
+            assert_eq!(pieces.concat(), xml.as_bytes());
+            let good = |p: &Vec<u8>| p.ends_with(b"</a>") || p.ends_with(b"</n:a>");
+            assert!(pieces[..pieces.len() - 1].iter().all(good), "{size}");
         }
     }
 }

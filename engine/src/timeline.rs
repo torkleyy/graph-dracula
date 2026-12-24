@@ -1,8 +1,10 @@
 //! Finds the column that the rows of a table go by, and reads its times.
 
 use crate::{
-    csv::{Data, Table, find_columns},
-    join, par,
+    csv::{Column, Data, Table, find_columns},
+    join,
+    numbers::Numbers,
+    par,
     time::{self, SEC, Stamp, duration},
 };
 use std::sync::Arc;
@@ -28,12 +30,12 @@ pub struct Stats {
     pub changes: usize,
     /// Distinct values, counted up to 33.
     pub distinct: usize,
-    seen: [f64; 33],
-    last: f64,
+    pub(crate) seen: [f64; 33],
+    pub(crate) last: f64,
 }
 
 impl Stats {
-    fn new(values: &[f64]) -> Self {
+    fn new(values: Option<&Numbers>) -> Self {
         let mut s = Self {
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
@@ -46,7 +48,9 @@ impl Stats {
             seen: [0.0; 33],
             last: f64::NAN,
         };
-        s.extend(values);
+        if let Some(v) = values {
+            v.each(0..v.len(), |_, v| s.extend(v));
+        }
         s
     }
 
@@ -85,7 +89,7 @@ impl Stats {
     }
 }
 
-pub fn plain_values(d: &Data) -> Option<&Arc<Vec<f64>>> {
+pub fn plain_values(d: &Data) -> Option<&Arc<Numbers>> {
     match d {
         Data::Number(v) | Data::Text { codes: v, .. } => Some(v),
         _ => None,
@@ -123,9 +127,10 @@ fn epoch_scale(name: &str, s: &Stats) -> Option<f64> {
 }
 
 /// Whether the values rise in mostly even steps, as an x axis does. Counters and totals pause or vary.
-fn rises_evenly(v: &[f64]) -> bool {
+fn rises_evenly(v: &Numbers) -> bool {
     let step = median_step(v);
-    let even = v.windows(2).filter(|w| ((w[1] - w[0]) / step - 1.0).abs() <= 0.25).count();
+    let next = v.iter().skip(1);
+    let even = v.iter().zip(next).filter(|(a, b)| ((b - a) / step - 1.0).abs() <= 0.25).count();
     v.len() >= 4 && even * 5 >= (v.len() - 1) * 4
 }
 
@@ -177,9 +182,10 @@ pub fn detect_time(t: &Table, stats: &[Stats], columns: usize) -> Option<XSource
     (0..columns).find(numeric).or(date).map(XSource::Column)
 }
 
-pub fn median_step(x: &[f64]) -> f64 {
+pub fn median_step(x: &Numbers) -> f64 {
     let stride = (x.len() / 1000).max(1);
-    let mut d: Vec<f64> = x.windows(2).step_by(stride).map(|w| w[1] - w[0]).filter(|d| *d > 0.0).collect();
+    let steps = (1..x.len()).step_by(stride).map(|i| x.at(i) - x.at(i - 1));
+    let mut d: Vec<f64> = steps.filter(|d| *d > 0.0).collect();
     d.sort_by(f64::total_cmp);
     d.get(d.len() / 2).copied().unwrap_or(1.0)
 }
@@ -190,6 +196,12 @@ pub struct Times {
     /// As spelled out in the file, in minutes.
     pub offset: Option<i32>,
     pub dated: bool,
+}
+
+/// Whether some columns may be the time of the rows.
+pub fn has_times(t: &Table, stats: &[Stats]) -> bool {
+    let one = |(c, s): (&Column, &Stats)| matches!(c.data, Data::Time { .. }) || epoch_scale(&c.name, s).is_some();
+    t.columns.iter().zip(stats).any(one)
 }
 
 /// None if the x axis is no time.
@@ -225,7 +237,7 @@ pub fn times(t: &Table, stats: &[Stats], source: XSource) -> Result<Option<Times
             Data::Time { ns, offset, .. } => (ns.to_vec(), *offset, true),
             Data::Number(v) => {
                 let Some(scale) = epoch_scale(&t.columns[i].name, &stats[i]) else { return Ok(None) };
-                let to_ns = |v: &f64| if !v.is_finite() { i64::MIN } else { (v * scale).round() as i64 };
+                let to_ns = |v: f64| if !v.is_finite() { i64::MIN } else { (v * scale).round() as i64 };
                 (v.iter().map(to_ns).collect(), None, true)
             }
             _ => return Err(format!("“{}” cannot be an x axis", t.columns[i].name)),
@@ -258,19 +270,21 @@ pub fn axis_of(t: &Table, x: Option<&str>) -> join::Axis {
 }
 
 pub fn statistics(t: &Table) -> Vec<Stats> {
-    par::map(t.columns.len(), |i| Stats::new(plain_values(&t.columns[i].data).map_or(&[], |v| v)))
+    par::map(t.columns.len(), |i| Stats::new(plain_values(&t.columns[i].data).map(|v| &**v)))
 }
 
 /// Updates the statistics after rows were added, of which `from` is the first.
 pub fn extend_statistics(stats: &mut [Stats], t: &Table, from: usize) {
     for (s, c) in stats.iter_mut().zip(&t.columns) {
-        s.extend(plain_values(&c.data).and_then(|v| v.get(from..)).unwrap_or_default());
+        if let Some(v) = plain_values(&c.data) {
+            v.each(from..v.len(), |_, v| s.extend(v));
+        }
     }
 }
 
 /// Lets the time go on wherever a clock was set back, and tells so.
 pub fn go_on(ns: &mut [i64]) -> (Vec<time::Jump>, Option<String>) {
-    let seconds: Vec<f64> = ns.iter().map(|v| v.abs_diff(ns[0]) as f64 / SEC as f64).collect();
+    let seconds: Numbers = ns.iter().map(|v| v.abs_diff(ns[0]) as f64 / SEC as f64).collect();
     let jumps = time::go_on(ns, (median_step(&seconds) * SEC as f64) as i64);
     let note = jumps.first().map(|first| {
         let by = duration((first.by as f64 / SEC as f64).round());

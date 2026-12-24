@@ -59,7 +59,7 @@ pub fn x_card(doc: &mut Doc, st: &mut PlotState, theme: &Theme, r: &Response) {
     card(r, 210.0, |ui| {
         let Some(x) = &doc.x else { return };
         let (kind, step, decimals) = (x.kind, x.step, x.decimals);
-        let last = x.values.last().copied().filter(|_| x.sorted());
+        let last = x.values.last().filter(|_| x.sorted());
         let turned = x.turned;
         let timed = matches!(kind, XKind::Time { dated: true, .. });
         title(ui, theme, "x axis");

@@ -1,7 +1,10 @@
 //! Turns channel data into pixel geometry. The output size depends on the width
 //! of the plot, not on the number of rows.
 
-use crate::series::{Runs, Series};
+use crate::{
+    numbers::Numbers,
+    series::{Runs, Series},
+};
 
 /// Position in pixels, and the strength of the segment that ends here.
 pub type Point = [f32; 3];
@@ -14,7 +17,7 @@ const MARGIN: f64 = 32.0;
 
 /// Maps x values to pixels and knows which rows are visible.
 pub struct XMap<'a> {
-    pub x: &'a [f64],
+    pub x: &'a Numbers,
     lo: f64,
     scale: f64,
     pub width: f64,
@@ -28,14 +31,14 @@ pub struct XMap<'a> {
 }
 
 /// The first index in `from..` where `x >= v`, fast when it is close to `guess`.
-fn seek(x: &[f64], from: usize, guess: usize, v: f64) -> usize {
+fn seek(x: &Numbers, from: usize, guess: usize, v: f64) -> usize {
     let guess = guess.clamp(from, x.len());
     // All before `lo` is less than `v`, and nothing from `hi` on is.
     let (mut lo, mut hi, mut jump) = (from, x.len(), 1);
-    if x.get(guess).is_some_and(|a| *a < v) {
+    if x.get(guess).is_some_and(|a| a < v) {
         lo = guess + 1;
         while lo + jump < hi {
-            if x[lo + jump] < v {
+            if x.at(lo + jump) < v {
                 lo += jump + 1;
                 jump *= 2;
             } else {
@@ -45,7 +48,7 @@ fn seek(x: &[f64], from: usize, guess: usize, v: f64) -> usize {
     } else {
         hi = guess;
         while lo + jump < hi {
-            if x[hi - jump] < v {
+            if x.at(hi - jump) < v {
                 lo = hi - jump + 1;
             } else {
                 hi -= jump;
@@ -53,18 +56,18 @@ fn seek(x: &[f64], from: usize, guess: usize, v: f64) -> usize {
             }
         }
     }
-    lo + x[lo..hi].partition_point(|a| *a < v)
+    x.partition_point(lo..hi, |a| a < v)
 }
 
 /// The rows within a part of an x axis that never decreases, plus one on each side.
-pub fn rows_in(x: &[f64], view: (f64, f64)) -> (usize, usize) {
-    let from = x.partition_point(|v| *v < view.0);
-    let to = x.partition_point(|v| *v <= view.1);
+pub fn rows_in(x: &Numbers, view: (f64, f64)) -> (usize, usize) {
+    let from = x.partition_point(0..x.len(), |v| v < view.0);
+    let to = x.partition_point(from..x.len(), |v| v <= view.1);
     (from.saturating_sub(1), (to + 1).min(x.len()))
 }
 
 impl<'a> XMap<'a> {
-    pub fn new(x: &'a [f64], view: (f64, f64), width: u32, curve: Option<&'a Series>) -> Self {
+    pub fn new(x: &'a Numbers, view: (f64, f64), width: u32, curve: Option<&'a Series>) -> Self {
         let width = width.max(1) as f64;
         let (lo, scale) = (view.0, width / (view.1 - view.0));
         let (first, last) = if curve.is_some() { (0, x.len()) } else { rows_in(x, view) };
@@ -92,11 +95,11 @@ impl<'a> XMap<'a> {
     pub fn nearest(&self, px: f64) -> Option<usize> {
         let v = self.lo + px / self.scale;
         if self.curve.is_some() {
-            let d = |i: &usize| (self.x[*i] - v).abs();
-            return (0..self.x.len()).filter(|i| !self.x[*i].is_nan()).min_by(|a, b| d(a).total_cmp(&d(b)));
+            let all = self.x.iter().enumerate().filter(|(_, x)| !x.is_nan());
+            return all.map(|(i, x)| (i, (x - v).abs())).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
         }
-        let i = self.x.partition_point(|a| *a < v);
-        let before = i.checked_sub(1).filter(|b| i >= self.x.len() || v - self.x[*b] < self.x[i] - v);
+        let i = self.x.partition_point(0..self.x.len(), |a| a < v);
+        let before = i.checked_sub(1).filter(|b| i >= self.x.len() || v - self.x.at(*b) < self.x.at(i) - v);
         before.or((i < self.x.len()).then_some(i))
     }
 
@@ -191,14 +194,14 @@ pub fn line(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f
     let scale = height / (y.1 - y.0);
     let py = |v: f64| (y.1 - v) * scale;
     let mut pen = Pen { out, size: (m.width, height), step, last: None, joined: false, lonely: false };
-    let v = &s.values[..];
+    let v = &*s.values;
     if let Some(curve) = m.curve {
-        let filled = |i: usize| v[i].is_finite() && !m.x[i].is_nan();
+        let filled = |i: usize| v.at(i).is_finite() && !m.x.at(i).is_nan();
         let mut put = |i: usize| {
             if !filled(i) {
                 return pen.lift();
             }
-            let (a, b) = (m.px(m.x[i]), py(v[i]));
+            let (a, b) = (m.px(m.x.at(i)), py(v.at(i)));
             if pen.last.is_none_or(|(la, lb)| (la - a).abs() + (lb - b).abs() > 0.5) {
                 pen.segment(a, b);
             }
@@ -220,8 +223,9 @@ pub fn line(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f
         let before = || s.last_finite(0..(m.first + 1).min(v.len())).unwrap_or(0);
         let first = if s.sparse { before() } else { m.first };
         for i in first..m.last {
-            if v[i].is_finite() {
-                pen.to(m.px(m.x[i]), py(v[i]));
+            let y = v.at(i);
+            if y.is_finite() {
+                pen.to(m.px(m.x.at(i)), py(y));
             } else if !s.sparse {
                 pen.lift();
             }
@@ -229,7 +233,7 @@ pub fn line(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f
         if s.sparse
             && let Some(i) = s.first_finite(m.last..v.len())
         {
-            pen.to(m.px(m.x[i]), py(v[i]));
+            pen.to(m.px(m.x.at(i)), py(v.at(i)));
         }
     } else {
         for (c, w) in m.bins.windows(2).enumerate() {
@@ -245,15 +249,16 @@ pub fn line(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f
                 continue;
             }
             let (first, last) = (s.first_finite(a..b).unwrap_or(a), s.last_finite(a..b).unwrap_or(a));
-            pen.to(m.px(m.x[first]), py(v[first]));
-            if lo < v[first].min(v[last]) || hi > v[first].max(v[last]) {
-                let mid = (c as f64 + 0.5).max(m.px(m.x[first]));
-                let (near, far) = if v[first] - lo < hi - v[first] { (lo, hi) } else { (hi, lo) };
+            let (from, to, left) = (v.at(first), v.at(last), m.px(m.x.at(first)));
+            pen.to(left, py(from));
+            if lo < from.min(to) || hi > from.max(to) {
+                let mid = (c as f64 + 0.5).max(left);
+                let (near, far) = if from - lo < hi - from { (lo, hi) } else { (hi, lo) };
                 pen.to(mid, py(near));
                 pen.to(mid, py(far));
             }
             if last != first {
-                pen.to(m.px(m.x[last]), py(v[last]));
+                pen.to(m.px(m.x.at(last)), py(to));
             }
         }
     }
@@ -303,7 +308,7 @@ pub fn fade(points: &mut [Point], width: f64, thickness: f32, ppp: f32) -> f32 {
 pub fn dots(out: &mut Vec<Point>, m: &XMap, s: &Series, y: (f64, f64), height: f64) {
     let scale = height / (y.1 - y.0);
     for i in m.first..m.last {
-        let p = (m.px(m.x[i]), (y.1 - s.values[i]) * scale);
+        let p = (m.px(m.x.at(i)), (y.1 - s.values.at(i)) * scale);
         if p.1.is_finite() && clip(p, p, (m.width, height)).is_some() {
             let p = [p.0 as f32, p.1 as f32, 1.0];
             out.extend([BREAK, p, p]);
@@ -322,8 +327,8 @@ pub struct Span {
 pub fn spans(m: &XMap, runs: &Runs) -> Vec<Span> {
     let mut out = Vec::new();
     let (start, n) = (&runs.start, runs.start.len());
-    let end = m.x.last().map_or(0.0, |x| m.px(*x));
-    let px = |k: usize| start.get(k).map_or(end, |r| m.px(m.x[*r as usize]));
+    let end = m.x.last().map_or(0.0, |x| m.px(x));
+    let px = |k: usize| start.get(k).map_or(end, |r| m.px(m.x.at(*r as usize)));
     let mut k = start.partition_point(|r| (*r as usize) <= m.first).saturating_sub(1);
     while k < n && px(k) <= m.width {
         let (from, to) = (px(k), px(k + 1));
@@ -354,7 +359,7 @@ pub fn events(m: &XMap, runs: &Runs) -> Vec<(f64, usize)> {
     let from = runs.start.partition_point(|r| (*r as usize) < m.first);
     let mut out: Vec<(f64, usize)> = Vec::new();
     for k in from..runs.start.len() {
-        let p = m.px(m.x[runs.start[k] as usize]);
+        let p = m.px(m.x.at(runs.start[k] as usize));
         if p > m.width {
             break;
         }
@@ -377,7 +382,8 @@ mod tests {
     }
 
     fn run(x: &[f64], s: &Series, view: (f64, f64), step: bool) -> Vec<Point> {
-        let m = XMap::new(x, view, 1000, None);
+        let x = x.to_vec().into();
+        let m = XMap::new(&x, view, 1000, None);
         let mut out = Vec::new();
         line(&mut out, &m, s, (-60.0, 60.0), 400.0, step);
         out
@@ -396,7 +402,8 @@ mod tests {
     #[test]
     fn decimated_columns_match_all_rows() {
         let (x, _) = wave(50_000);
-        let m = XMap::new(&x, (100.0, 40_000.0), 1000, None);
+        let all = x.clone().into();
+        let m = XMap::new(&all, (100.0, 40_000.0), 1000, None);
         for c in [0usize, 1, 500, 999] {
             let (a, b) = (m.bins[c], m.bins[c + 1]);
             for (i, x) in x.iter().enumerate().take(b).skip(a) {
@@ -413,11 +420,12 @@ mod tests {
         // Even at first, then with repeated values and gaps.
         let x: Vec<f64> = (0..300).map(|i| if i < 100 { i as f64 } else { (i / 7 * i / 9) as f64 }).collect();
         assert!(x.is_sorted());
+        let all = Numbers::from(x.clone());
         for from in [0, 5, 99, 299, 300] {
             for guess in (0..=310).step_by(3) {
                 for v in x.iter().flat_map(|v| [*v, v + 0.5]).chain([-1.0]).step_by(5) {
                     let want = from + x[from..].partition_point(|a| *a < v);
-                    assert_eq!(seek(&x, from, guess, v), want, "{v} from {from}, guess {guess}");
+                    assert_eq!(seek(&all, from, guess, v), want, "{v} from {from}, guess {guess}");
                 }
             }
         }
@@ -427,7 +435,7 @@ mod tests {
     fn gaps_steps_and_dots() {
         let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
         let n = f64::NAN;
-        let s = Series::new(Arc::new(vec![0.0, 0.0, 10.0, n, 5.0, n]));
+        let s = Series::new(Arc::new(vec![0.0, 0.0, 10.0, n, 5.0, n].into()));
         let out = run(&x, &s, (0.0, 5.0), true);
         // Horizontal, up, break, then a lone dot.
         let breaks = out.iter().filter(|p| **p == BREAK).count();
@@ -458,14 +466,14 @@ mod tests {
     #[test]
     fn curves_skip_only_what_is_not_seen() {
         let angle = |i: usize| i as f64 * 0.0007;
-        let x: Vec<f64> = (0..60_000).map(|i| angle(i).cos() * (1.0 + i as f64 * 1e-4)).collect();
+        let x: Numbers = (0..60_000).map(|i| angle(i).cos() * (1.0 + i as f64 * 1e-4)).collect();
         let gap = |i: usize| (20_000..20_100).contains(&i) || i % 1000 == 7;
         let y = |i: usize| if gap(i) { f64::NAN } else { angle(i).sin() * (1.0 + i as f64 * 1e-4) };
         let s = Series::new(Arc::new((0..60_000).map(y).collect()));
         let curve = Series::new(Arc::new(x.clone()));
         // Blocks that look as if they were large and in view are never skipped.
-        let all = |values: &[f64]| {
-            let mut s = Series::new(Arc::new(values.to_vec()));
+        let all = |values: &Numbers| {
+            let mut s = Series::new(Arc::new(values.clone()));
             s.forget_blocks();
             s
         };
@@ -486,6 +494,7 @@ mod tests {
     #[test]
     fn deep_zoom_stays_in_f32_range() {
         let (x, s) = wave(1000);
+        let x = x.into();
         let m = XMap::new(&x, (500.4, 500.4 + 1e-6), 1000, None);
         let mut out = Vec::new();
         line(&mut out, &m, &s, (0.0, 1e-9), 400.0, false);
@@ -495,8 +504,8 @@ mod tests {
 
     #[test]
     fn lanes_merge_narrow_runs() {
-        let x: Vec<f64> = (0..100_000).map(|i| i as f64).collect();
-        let v: Vec<f64> = (0..100_000).map(|i| if i < 50_000 { 1.0 } else { (i % 2) as f64 }).collect();
+        let x: Numbers = (0..100_000).map(|i| i as f64).collect();
+        let v: Numbers = (0..100_000).map(|i| if i < 50_000 { 1.0 } else { (i % 2) as f64 }).collect();
         let m = XMap::new(&x, (0.0, 99_999.0), 1000, None);
         let s = spans(&m, &Runs::new(&v, false, |_, v| v));
         assert_eq!(s[0].value, Some(1.0));

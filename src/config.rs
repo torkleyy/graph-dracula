@@ -645,9 +645,9 @@ pub fn available(file: Option<&Path>) -> (Vec<Config>, Vec<String>) {
 }
 
 /// The most specific matching config; the first one wins ties.
-pub fn choose<'a>(configs: &'a [Config], file: &str, columns: &[String]) -> Option<&'a Config> {
-    let scored = configs.iter().filter_map(|c| Some((c.score(file, columns)?, c)));
-    scored.rev().max_by_key(|(s, _)| *s).map(|(_, c)| c)
+pub fn choose(configs: &[Config], file: &str, columns: &[String]) -> Option<usize> {
+    let scored = configs.iter().enumerate().filter_map(|(i, c)| Some((c.score(file, columns)?, i)));
+    scored.rev().max_by_key(|(s, _)| *s).map(|(_, i)| i)
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -780,8 +780,8 @@ mod tests {
         let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let generic = Config { rule: Match { file: Some("*.csv".into()), columns: vec![] }, ..Default::default() };
         let all = [generic.clone(), c.clone()];
-        assert_eq!(choose(&all, "x.csv", &cols(&["time", "cell_1"])).unwrap().name, "Battery");
-        assert_eq!(choose(&all, "x.csv", &cols(&["time"])).unwrap(), &generic);
+        assert_eq!(all[choose(&all, "x.csv", &cols(&["time", "cell_1"])).unwrap()].name, "Battery");
+        assert_eq!(all[choose(&all, "x.csv", &cols(&["time"])).unwrap()], generic);
         assert!(choose(&all, "x.txt", &cols(&["time"])).is_none());
     }
 

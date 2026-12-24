@@ -215,7 +215,7 @@ pub fn drag_cursor(st: &mut PlotState, ui: &Ui, map: &XMap, left: f32, pill: Rec
     let Some(pos) = r.interact_pointer_pos().filter(|_| !st.touch.pinched) else { return };
     if r.drag_started() {
         st.touch.grab =
-            st.touch.pin.map_or(0.0, |pin| left + map.px(map.x[pin]) as f32 / ui.pixels_per_point() - pos.x);
+            st.touch.pin.map_or(0.0, |pin| left + map.px(map.x.at(pin)) as f32 / ui.pixels_per_point() - pos.x);
     }
     if r.dragged() {
         let px = ((pos.x + st.touch.grab - left) * ui.pixels_per_point()) as f64;

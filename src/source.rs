@@ -5,7 +5,8 @@
 
 use crate::{
     config::{self, Choices, Config, SourceConfig},
-    doc::{Doc, Failure, Input, Open, Range},
+    doc::{Doc, Input, Open, Range},
+    load::Failure,
     par,
     stream::Address,
     time::{self, DAY, SEC},
@@ -470,9 +471,10 @@ impl Feed {
     fn latest(&self, url: &String) -> Result<Option<i64>, String> {
         let answers = ask_all(&self.source, std::slice::from_ref(url), None, &self.values, &self.secrets, (0, now()))?;
         let Some(answer) = answers.into_iter().find(|a| has_rows(a)) else { return Ok(None) };
-        let docs = Doc::read(&self.path.clone().into(), answer, &Open::Matching, Instant::now()).map_err(|f| f.text)?;
+        let files = vec![(self.path.clone().into(), Ok(Box::new(answer) as Box<_>))];
+        let docs = Doc::read(files, false, &Open::Matching, Instant::now()).map_err(|f| f.text)?;
         let Some(doc) = docs.first() else { return Ok(None) };
-        let last = doc.x.as_ref().and_then(|x| x.values.iter().copied().reduce(f64::max));
+        let last = doc.x.as_ref().and_then(|x| x.values.iter().reduce(f64::max));
         Ok(last.and_then(|x| doc.moments((x, x))).map(|t| t.1 + 1))
     }
 
@@ -520,11 +522,9 @@ impl Feed {
     pub fn read(mut self, how: &Open) -> Result<Doc, Failure> {
         let start = Instant::now();
         let input = Input::from(self.path.clone());
-        let mut doc = match self.answers.as_slice() {
-            [one] => Doc::read(&input, one.to_vec(), how, start)?.swap_remove(0),
-            all => Doc::join(all.iter().map(|a| (input.clone(), Ok(a.to_vec()))).collect(), how, start)?,
-        };
-        let last = doc.x.as_ref().and_then(|x| x.values.iter().copied().reduce(f64::max));
+        let files = self.answers.iter().map(|a| (input.clone(), Ok(Box::new(a.clone()) as Box<_>))).collect();
+        let mut doc = Doc::read(files, self.answers.len() > 1, how, start)?.swap_remove(0);
+        let last = doc.x.as_ref().and_then(|x| x.values.iter().reduce(f64::max));
         if let (Some(part), Some((_, last))) = (self.fresh, last.and_then(|x| doc.moments((x, x)))) {
             // Rows that arrive late are still to come, so the next part begins right after the last one.
             self.loaded.1 = last.saturating_add(1).clamp(part.0, part.1);

@@ -3,7 +3,9 @@
 
 use crate::doc::{Input, with_folders};
 use eframe::egui;
+use engine::source::Source;
 use std::{
+    borrow::Cow,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -24,13 +26,16 @@ pub struct End {
     tail: Vec<u8>,
 }
 
+engine::pack!(End { size, head, tail });
+
 impl End {
     /// None if the last line may still be incomplete.
-    pub fn of(content: &[u8]) -> Option<Self> {
-        let tail = content[content.len().saturating_sub(COMPARED)..].to_vec();
-        let head = content[..content.len().min(COMPARED)].to_vec();
+    pub fn of(content: &dyn Source) -> Option<Self> {
+        let size = content.size();
+        let read = |at| content.read(at, COMPARED).ok().map(Cow::into_owned);
+        let (head, tail) = (read(0)?, read(size.saturating_sub(COMPARED as u64))?);
         // With two bytes for each character, a line break has a zero.
-        (tail.last() == Some(&b'\n') && !head.contains(&0)).then_some(Self { size: content.len() as u64, head, tail })
+        (tail.last() == Some(&b'\n') && !head.contains(&0)).then_some(Self { size, head, tail })
     }
 
     /// The whole lines that were added since, and the new end. None if something else has changed.

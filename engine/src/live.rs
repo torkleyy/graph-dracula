@@ -666,7 +666,7 @@ mod tests {
 
     fn numbers(t: &Table, c: usize) -> Vec<Option<f64>> {
         match &t.columns[c].data {
-            Data::Number(v) | Data::Text { codes: v, .. } => v.iter().map(|v| (!v.is_nan()).then_some(*v)).collect(),
+            Data::Number(v) | Data::Text { codes: v, .. } => v.iter().map(|v| (!v.is_nan()).then_some(v)).collect(),
             _ => Vec::new(),
         }
     }
@@ -845,7 +845,9 @@ mod tests {
         for (c, n) in t.columns.iter().zip(&new.columns) {
             assert_eq!((&c.name, c.decimals, c.bad, &c.exact), (&n.name, n.decimals.max(c.decimals), n.bad, &n.exact));
             match (&c.data, &n.data) {
-                (Data::Number(a), Data::Number(b)) => assert!(a.iter().zip(&**b).all(|(a, b)| a == b || a.is_nan())),
+                (Data::Number(a), Data::Number(b)) => {
+                    assert!(a.iter().zip(b.iter()).all(|(a, b)| a == b || a.is_nan()))
+                }
                 (Data::Time { ns: a, .. }, Data::Time { ns: b, .. }) => assert_eq!(a, b),
                 (Data::Text { codes: a, labels: x }, Data::Text { codes: b, labels: y }) => {
                     assert_eq!((x, a.len()), (y, b.len()));

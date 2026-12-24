@@ -224,7 +224,8 @@ fn rising(t: &Table, a: &Axis, first: &Axis) -> Option<(f64, f64, f64)> {
     let (Axis::Rising(name), Axis::Rising(wanted)) = (a, first) else { return None };
     let column = t.columns.iter().find(|c| c.name == *name && name == wanted)?;
     let Data::Number(v) = &column.data else { return None };
-    let (from, to) = (*v.iter().find(|v| v.is_finite())?, *v.iter().rev().find(|v| v.is_finite())?);
+    let last = (0..v.len()).rev().map(|i| v.at(i)).find(|v| v.is_finite());
+    let (from, to) = (v.iter().find(|v| v.is_finite())?, last?);
     Some((from, to, timeline::median_step(v)))
 }
 
@@ -276,7 +277,7 @@ fn stack(parts: &[Option<&Column>], places: &[Place], rows: usize, shifted: bool
                 out[*row as usize] = v + shift;
             }
         }
-        Data::Number(Arc::new(out))
+        Data::Number(Arc::new(out.into()))
     } else {
         Data::Empty
     };
@@ -296,8 +297,8 @@ fn stack_exact<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: u
     let mut out = vec![0; rows];
     for (c, p) in parts {
         let Data::Number(v) = &c.data else { continue };
-        for (i, row) in p.rows.iter().enumerate().filter(|(i, _)| !v[*i].is_nan()) {
-            out[*row as usize] = c.exact.as_ref().map_or_else(|| series::register(v[i]), |e| e[i]);
+        for (i, (row, v)) in p.rows.iter().zip(v.iter()).enumerate().filter(|(_, (_, v))| !v.is_nan()) {
+            out[*row as usize] = c.exact.as_ref().map_or_else(|| series::register(v), |e| e[i]);
         }
     }
     out
@@ -342,14 +343,14 @@ fn stack_texts<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: u
             Data::Text { codes, labels } => {
                 let new: Vec<f64> = labels.iter().map(|l| code(l) as f64).collect();
                 for (v, row) in codes.iter().zip(&p.rows).filter(|(v, _)| !v.is_nan()) {
-                    out[*row as usize] = new[*v as usize];
+                    out[*row as usize] = new[v as usize];
                 }
             }
             Data::Number(v) => {
                 let mut last = (f64::NAN, 0.0);
                 for (v, row) in v.iter().zip(&p.rows).filter(|(v, _)| !v.is_nan()) {
-                    if *v != last.0 {
-                        last = (*v, code(&v.to_string()) as f64);
+                    if v != last.0 {
+                        last = (v, code(&v.to_string()) as f64);
                     }
                     out[*row as usize] = last.1;
                 }
@@ -360,7 +361,7 @@ fn stack_texts<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: u
     if labels.len() > MAX_LABELS {
         return Data::Prose;
     }
-    Data::Text { codes: Arc::new(out), labels: Arc::new(labels) }
+    Data::Text { codes: Arc::new(out.into()), labels: Arc::new(labels) }
 }
 
 #[cfg(test)]
@@ -376,7 +377,7 @@ mod tests {
     fn numbers(j: &Joined, name: &str) -> Vec<Option<f64>> {
         let c = j.table.columns.iter().find(|c| c.name == name).unwrap();
         let (Data::Number(v) | Data::Text { codes: v, .. }) = &c.data else { panic!("{name}") };
-        v.iter().map(|v| Some(*v).filter(|v| !v.is_nan())).collect()
+        v.iter().map(|v| Some(v).filter(|v| !v.is_nan())).collect()
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! Parquet files.
 
 use super::{
-    cut::Cut,
-    typed::{self, Cells, Meaning, Values},
+    typed::{self, Cells, Groups, Meaning, Texts, Values},
     unpack,
 };
-use crate::{csv::Table, par};
+use crate::{csv::Table, cut::Cut, source::Bytes};
+use std::sync::Arc;
 
 const DAMAGED: &str = "The Parquet file is damaged or incomplete.";
 
@@ -193,7 +193,7 @@ fn leaves(
 enum Raw {
     Whole(Vec<i64>),
     Real(Vec<f64>),
-    Text(Vec<(u32, u32, u32)>),
+    Text(Vec<(u32, u32, u64)>),
 }
 
 impl Raw {
@@ -362,7 +362,7 @@ impl Decoder<'_> {
     fn texts(&mut self, data: Vec<u8>, places: &[(usize, usize)], out: &mut Raw) -> Option<()> {
         let id = self.buffers.len() as u32;
         match out {
-            Raw::Text(v) => v.extend(places.iter().map(|(at, n)| (id, *at as u32, *n as u32))),
+            Raw::Text(v) => v.extend(places.iter().map(|(at, n)| (id, *n as u32, *at as u64))),
             Raw::Real(v) => {
                 for (at, n) in places {
                     v.push(self.bytes(data.get(*at..at + n)?));
@@ -526,17 +526,9 @@ fn unpacked(codec: i64, data: &[u8], size: usize) -> Result<Vec<u8>, String> {
     out.ok_or(DAMAGED.into())
 }
 
-/// The part of a column that is in one group of rows.
-struct Chunk {
-    values: Raw,
-    valid: Option<Vec<bool>>,
-    buffers: Vec<Vec<u8>>,
-}
-
-fn chunk(file: &[u8], leaf: &Leaf, meta: &Thrift, rows: usize) -> Result<Chunk, String> {
-    let codec = meta.number(4).unwrap_or(0);
-    let start = [meta.size(9), meta.size(11).filter(|n| *n > 0)].into_iter().flatten().min().ok_or(DAMAGED)?;
-    let mut c = Cut::at(file, start).ok_or(DAMAGED)?;
+/// The part of a column that is in one group of rows. `data` starts with it.
+fn chunk(data: &[u8], leaf: &Leaf, codec: i64, rows: usize) -> Result<Cells, String> {
+    let mut c = Cut(data);
     let mut d = Decoder { leaf, buffers: Vec::new() };
     let (mut words, mut out) = (None, Raw::new(leaf));
     let mut valid: Option<Vec<bool>> = None;
@@ -603,89 +595,85 @@ fn chunk(file: &[u8], leaf: &Leaf, meta: &Thrift, rows: usize) -> Result<Chunk, 
             v.resize(before + n, true);
         }
     }
-    Ok(Chunk { values: out, valid, buffers: d.buffers })
+    let values = match out {
+        Raw::Whole(v) => Values::Whole(v),
+        Raw::Real(v) => Values::Real(v),
+        Raw::Text(places) => Values::Text(Texts { buffers: d.buffers.into_iter().map(Arc::new).collect(), places }),
+    };
+    Ok(Cells { values, valid })
 }
 
-pub fn load(file: &[u8]) -> Result<Table, String> {
-    let footer = || {
-        let end = file.len().checked_sub(8)?;
-        let size = Cut::at(file, end)?.size()?;
-        Thrift::read(&mut Cut(file.get(end.checked_sub(size)?..end)?), 12, 0)
-    };
-    match file.last_chunk::<4>() {
+/// A column in one group of rows, as the directory of the file has it.
+struct Place {
+    codec: i64,
+    at: u64,
+    size: u64,
+}
+
+struct File<'a> {
+    bytes: &'a Bytes<'a>,
+    leaves: Vec<Leaf>,
+    rows: Vec<usize>,
+    /// For each group and column.
+    places: Vec<Vec<Option<Place>>>,
+}
+
+impl Groups for File<'_> {
+    fn sizes(&self) -> &[usize] {
+        &self.rows
+    }
+
+    fn cells(&self, group: usize, column: usize) -> Result<Cells, String> {
+        let p = self.places[group].get(column).and_then(Option::as_ref).ok_or(DAMAGED)?;
+        let rest = self.bytes.size().saturating_sub(p.at);
+        // Some programs leave out the heads of the pages, or tell nothing at all.
+        let mut size = p.size.saturating_add(1 << 12).min(rest);
+        loop {
+            let data = self.bytes.read(p.at, usize::try_from(size).map_err(|_| DAMAGED)?)?;
+            match chunk(&data, &self.leaves[column], p.codec, self.rows[group]) {
+                Err(e) if e == DAMAGED && size < rest && size < p.size.saturating_mul(3).max(1 << 24) => {
+                    size = (size * 2).min(rest);
+                }
+                found => return found,
+            }
+        }
+    }
+}
+
+pub fn load(bytes: &Bytes) -> Result<Table, String> {
+    let end = bytes.size().checked_sub(8).ok_or(DAMAGED)?;
+    let tail = bytes.exact(end, 8)?.ok_or(DAMAGED)?;
+    match tail.last_chunk::<4>() {
         Some(b"PAR1") => {}
         Some(b"PARE") => return Err("The Parquet file is encrypted.".into()),
         _ => return Err(DAMAGED.into()),
     }
-    let meta = footer().ok_or(DAMAGED)?;
+    let size = Cut(&tail).size().ok_or(DAMAGED)?;
+    let footer = bytes.read(end.checked_sub(size as u64).ok_or(DAMAGED)?, size)?;
+    let meta = Thrift::read(&mut Cut(&footer), 12, 0).ok_or(DAMAGED)?;
     let schema = meta.list(2);
-    let (mut all, mut at) = (Vec::new(), 1);
+    let (mut leaves, mut at) = (Vec::new(), 1);
     for _ in 0..schema.first().and_then(|root| root.size(5)).unwrap_or(0) {
-        at = leaves(schema, at, "", (0, 0), 0, &mut all).ok_or(DAMAGED)?;
+        at = self::leaves(schema, at, "", (0, 0), 0, &mut leaves).ok_or(DAMAGED)?;
     }
     let groups = meta.list(4);
-    let sizes: Vec<usize> = groups.iter().map(|g| g.size(3)).collect::<Option<_>>().ok_or(DAMAGED)?;
-    let rows = sizes.iter().try_fold(0usize, |a, b| a.checked_add(*b)).filter(|n| *n <= u32::MAX as usize);
-    let rows = rows.ok_or(DAMAGED)?;
-
-    // Large columns are read in parts, so that a table with few of them uses all cores, too.
-    let wanted: Vec<usize> = (0..all.len()).filter(|i| all[*i].meaning != Meaning::Other).collect();
-    let mut chunks = par::map(wanted.len() * groups.len(), |i| {
-        let (column, group) = (wanted[i / groups.len()], i % groups.len());
-        let c = groups[group].list(1).get(column).and_then(|c| c.get(3)).ok_or(DAMAGED)?;
-        chunk(file, &all[column], c, sizes[group])
-    })
-    .into_iter();
-    let mut parts: Vec<Vec<Chunk>> = all.iter().map(|_| Vec::new()).collect();
-    for i in &wanted {
-        parts[*i] = chunks.by_ref().take(groups.len()).collect::<Result<_, String>>()?;
-    }
-
-    let columns = all.iter().map(|l| {
+    let rows: Vec<usize> = groups.iter().map(|g| g.size(3)).collect::<Option<_>>().ok_or(DAMAGED)?;
+    let all = rows.iter().try_fold(0usize, |a, b| a.checked_add(*b)).filter(|n| *n <= u32::MAX as usize);
+    all.ok_or(DAMAGED)?;
+    let place = |c: &Thrift| {
+        let meta = c.get(3)?;
+        let positive = |id| meta.number(id).and_then(|n| u64::try_from(n).ok());
+        let at = [positive(9), positive(11).filter(|n| *n > 0)].into_iter().flatten().min()?;
+        Some(Place { codec: meta.number(4).unwrap_or(0), at, size: positive(7).unwrap_or(0) })
+    };
+    let places = groups.iter().map(|g| g.list(1).iter().map(place).collect()).collect();
+    let column = |l: &Leaf| {
         // Pandas names the index like this if it has no name.
         let name = if l.name.starts_with("__index_level_") { "index".to_owned() } else { l.name.clone() };
         (name, l.meaning)
-    });
-    typed::table("Parquet", columns.collect(), rows, |i| {
-        let parts = &parts[i];
-        let valid = parts.iter().any(|p| p.valid.is_some()).then(|| {
-            let one = |p: &Chunk| p.valid.clone().unwrap_or_else(|| vec![true; p.values.len()]);
-            parts.iter().flat_map(one).collect()
-        });
-        let values = match Raw::new(&all[i]) {
-            Raw::Whole(mut v) => {
-                v.reserve(rows.min(1 << 28));
-                parts.iter().for_each(|p| {
-                    if let Raw::Whole(p) = &p.values {
-                        v.extend_from_slice(p)
-                    }
-                });
-                Values::Whole(v)
-            }
-            Raw::Real(mut v) => {
-                v.reserve(rows.min(1 << 28));
-                parts.iter().for_each(|p| {
-                    if let Raw::Real(p) = &p.values {
-                        v.extend_from_slice(p)
-                    }
-                });
-                Values::Real(v)
-            }
-            Raw::Text(_) => {
-                let mut v: Vec<&[u8]> = Vec::with_capacity(rows.min(1 << 28));
-                for p in parts {
-                    let Raw::Text(places) = &p.values else { continue };
-                    let get = |(b, at, n): &(u32, u32, u32)| {
-                        let (at, n) = (*at as usize, *n as usize);
-                        p.buffers.get(*b as usize).and_then(|b| b.get(at..at + n)).unwrap_or_default()
-                    };
-                    v.extend(places.iter().map(get));
-                }
-                Values::Text(v)
-            }
-        };
-        Ok(Cells { values, valid })
-    })
+    };
+    let columns = leaves.iter().map(column).collect();
+    typed::table("Parquet", columns, &File { bytes, leaves, rows, places })
 }
 
 #[cfg(test)]

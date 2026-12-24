@@ -43,6 +43,7 @@ cargo install --locked --git https://github.com/torkleyy/graph-dracula
 
 [graph.torkleyy.com](https://graph.torkleyy.com) needs no installation, only a browser with WebGL 2. Your files
 stay on your device. It cannot follow changes to a file or save configs, and it loads large files more slowly.
+Files of 1 GB work in every format, but a table with some hundred million rows may need the desktop version.
 
 ## Use
 

@@ -1,12 +1,16 @@
 //! Excel workbooks (.xlsx, .xlsm), and what the older .xls has in common with them.
 
 use super::{
-    grid::Grid,
+    grid::{Grid, Sheet, Strings},
     is_wanted,
-    unpack::Zip,
-    xml::{Token, Xml, find},
+    unpack::{self, Zip},
+    xml::{self, Pieces, Token, Xml},
 };
-use crate::{csv, par, time};
+use crate::{
+    csv, par,
+    source::{Bytes, CUT_OFF},
+    time,
+};
 use std::collections::HashMap;
 
 /// How a cell shows its number.
@@ -135,8 +139,10 @@ fn plain(text: Vec<u8>) -> Vec<u8> {
     out
 }
 
-struct Book {
-    strings: Vec<Vec<u8>>,
+/// What all sheets of a workbook have in common.
+#[derive(Default)]
+pub struct Book {
+    strings: Strings,
     looks: Vec<Look>,
     from_1904: bool,
 }
@@ -166,32 +172,52 @@ fn looks(styles: &[u8]) -> Vec<Look> {
     out
 }
 
-fn strings(xml: &[u8]) -> Vec<Vec<u8>> {
-    let (mut x, mut out) = (Xml::new(xml), Vec::new());
-    while let Some(t) = x.next() {
-        if let Token::Open(t) = t
-            && t.name == b"si"
-        {
-            out.push(if t.empty { Vec::new() } else { plain(x.text(&[b"rPh"])) });
+fn strings(bytes: &Bytes, name: &str) -> Result<Strings, String> {
+    let one = |xml: &[u8]| {
+        let (mut x, mut out) = (Xml::new(xml), Strings::default());
+        while let Some(t) = x.next() {
+            if let Token::Open(t) = t
+                && t.name == b"si"
+            {
+                out.push(&if t.empty { Vec::new() } else { plain(x.text(&[b"rPh"])) });
+            }
         }
+        out
+    };
+    let (mut all, mut pieces) = (Strings::default(), Pieces::new(bytes, b"si")?);
+    while let Some(xml) = pieces.next()? {
+        let parts = xml::split(&xml, b"si");
+        par::map(parts.len(), |i| one(parts[i])).into_iter().for_each(|s| all.append(s));
     }
-    out
+    // Cells would be empty that are not.
+    if pieces.is_cut_off() { Err(unpack::unusual(name)) } else { Ok(all) }
 }
 
-/// Reads the parts of a large sheet on all cores.
-fn sheet(xml: &[u8], book: &Book) -> Grid {
-    let size = xml.len().div_ceil((xml.len() >> 19).clamp(1, par::cores()));
-    let (mut parts, mut from) = (Vec::new(), 0);
-    while from < xml.len() {
-        // Each one ends with a row.
-        let next = xml.get(from + size..).and_then(|rest| Some(from + size + find(rest, b"</row>")? + 6));
-        parts.push(&xml[from..next.unwrap_or(xml.len())]);
-        from = next.unwrap_or(xml.len());
+/// The rows of a sheet, of which each core reads some.
+pub struct Cells<'a> {
+    xml: Pieces<'a>,
+    book: &'a Book,
+    ended: bool,
+}
+
+impl<'a> Cells<'a> {
+    pub fn new(xml: &Bytes<'a>, book: &'a Book) -> Result<Self, String> {
+        Ok(Self { xml: Pieces::new(xml, b"row")?, book, ended: false })
     }
-    let mut grids = par::map(parts.len(), |i| rows(parts[i], book)).into_iter();
-    let mut all = grids.next().unwrap_or_default();
-    grids.for_each(|g| all.append(g));
-    all
+}
+
+impl Sheet for Cells<'_> {
+    fn next(&mut self) -> Result<Option<Grid>, String> {
+        if let Some(xml) = self.xml.next()? {
+            let parts = xml::split(&xml, b"row");
+            let mut grids = par::map(parts.len(), |i| rows(parts[i], self.book)).into_iter();
+            let mut all = grids.next().unwrap_or_default();
+            grids.for_each(|g| all.append(g));
+            return Ok(Some(all));
+        }
+        let cut_off = self.xml.is_cut_off() && !std::mem::replace(&mut self.ended, true);
+        Ok(cut_off.then(|| Grid::note(CUT_OFF)))
+    }
 }
 
 fn rows(xml: &[u8], book: &Book) -> Grid {
@@ -246,7 +272,7 @@ fn rows(xml: &[u8], book: &Book) -> Grid {
             },
             b"s" => {
                 let string = text.parse().ok().and_then(|i: usize| book.strings.get(i));
-                grid.cell(at - 1, string.map_or(b"", Vec::as_slice));
+                grid.cell(at - 1, string.unwrap_or_default());
             }
             b"b" => grid.cell(at - 1, if text == "1" { b"true" } else { b"false" }),
             // An error such as #N/A.
@@ -291,10 +317,10 @@ pub fn main_part(zip: &Zip) -> Option<String> {
     links(zip, "").into_iter().find(|l| l.kind.ends_with("/officeDocument")).map(|l| l.path)
 }
 
-/// The names of the visible sheets and their cells. `wanted` limits it to some of them.
-pub fn sheets(zip: &Zip, main: &str, wanted: &[String]) -> Result<Vec<(String, Grid)>, String> {
+/// The workbook with the names of its visible sheets and where their cells are. `wanted` limits it to some of them.
+pub fn sheets<'a>(zip: &Zip<'a>, main: &str, wanted: &[String]) -> Result<(Book, Vec<(String, Bytes<'a>)>), String> {
     let xml = |name: &str| zip.read(name).map(|b| csv::decode(&b).0.into_owned());
-    let mut book = Book { strings: Vec::new(), looks: Vec::new(), from_1904: false };
+    let mut book = Book::default();
     let links = links(zip, main);
     let mut list = Vec::new();
     for t in Xml::new(&xml(main)?) {
@@ -318,10 +344,10 @@ pub fn sheets(zip: &Zip, main: &str, wanted: &[String]) -> Result<Vec<(String, G
         book.looks = looks(&xml(&l.path)?);
     }
     if let Some(l) = other("/sharedStrings") {
-        book.strings = strings(&xml(&l.path)?);
+        book.strings = strings(&zip.bytes(&l.path)?, &l.path)?;
     }
-    let grids = par::map(list.len(), |i| xml(&list[i].1).map(|x| sheet(&x, &book)));
-    list.into_iter().zip(grids).map(|((name, _), g)| Ok((name, g?))).collect()
+    let list = list.into_iter().map(|(name, path)| Ok((name, zip.bytes(&path)?)));
+    Ok((book, list.collect::<Result<_, String>>()?))
 }
 
 #[cfg(test)]
@@ -368,11 +394,15 @@ mod tests {
             format!("<row r=\"{0}\"><c r=\"A{0}\"><v>{i}</v></c><c r=\"C{0}\"><v>{i}.5</v></c></row>", i + 1)
         };
         let xml = format!("<sheetData>{}</sheetData>", (0..60_000).map(row).collect::<String>());
-        let book = Book { strings: Vec::new(), looks: Vec::new(), from_1904: false };
-        let t = sheet(xml.as_bytes(), &book).table("Test", &Default::default()).unwrap();
-        let csv::Data::Number(v) = &t.columns[1].data else { panic!() };
-        assert_eq!((t.rows, t.columns.len()), (60_000, 2));
-        assert!(v.iter().enumerate().all(|(i, v)| *v == i as f64 + 0.5));
+        let (book, file) = (Book::default(), xml.as_bytes());
+        for size in [1 << 25, 100_000] {
+            let open = || Ok(Box::new(Cells::new(&Bytes::new(&file), &book)?) as Box<dyn Sheet>);
+            let load = || super::super::grid::table(&open, false, "Test", &Default::default()).unwrap();
+            let t = crate::source::tests::with_blocks(size, load);
+            let csv::Data::Number(v) = &t.columns[1].data else { panic!() };
+            assert_eq!((t.rows, t.columns.len()), (60_000, 2));
+            assert!(v.iter().enumerate().all(|(i, v)| v == i as f64 + 0.5));
+        }
     }
 
     #[test]

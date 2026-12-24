@@ -52,15 +52,15 @@ fn collect(doc: &Doc) -> Vec<Event> {
         for lane in &cache.lanes {
             let runs = &lane.runs;
             let end = |n: usize| match runs.start.get(n + 1) {
-                Some(next) => x.values[*next as usize],
-                None => x.values.last().copied().unwrap_or(0.0),
+                Some(next) => x.values.at(*next as usize),
+                None => x.values.last().unwrap_or(0.0),
             };
             for (n, (row, value)) in runs.start.iter().zip(&runs.value).enumerate() {
                 let resting = c.style != Style::Events && doc.is_resting(c, cache.is_switch(lane), *value);
                 if value.is_nan() || resting {
                     continue;
                 }
-                let from = x.values[*row as usize];
+                let from = x.values.at(*row as usize);
                 let to = if c.style == Style::Events { from } else { end(n) };
                 list.push(Event { channel: Some(channel), bit: lane.bit, value: *value, span: (from, to) });
             }
@@ -206,7 +206,7 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme) -> bo
 
 fn paint(doc: &Doc, cursor: Option<usize>, e: &Event, ui: &Ui, theme: &Theme, row: Rect, hovered: bool) {
     let Some(x) = &doc.x else { return };
-    let now = cursor.and_then(|row| x.values.get(row)).is_some_and(|at| (e.span.0..=e.span.1).contains(at));
+    let now = cursor.and_then(|row| x.values.get(row)).is_some_and(|at| (e.span.0..=e.span.1).contains(&at));
     if hovered || now {
         let strength = if hovered { 0.9 } else { 0.5 };
         ui.painter().rect_filled(row, 5.0, theme.edge().gamma_multiply(strength));

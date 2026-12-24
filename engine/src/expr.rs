@@ -1,6 +1,6 @@
 //! Formulas for computed channels, evaluated on whole columns at a time.
 
-use crate::series::register;
+use crate::{numbers::Numbers, series::register};
 use std::{ops::Range, sync::Arc};
 
 pub const HELP: &str = "\
@@ -84,8 +84,8 @@ pub struct Expr(Node);
 
 /// Where formulas get their inputs from.
 pub trait Scope {
-    fn x(&self) -> Arc<Vec<f64>>;
-    fn channel(&mut self, name: &str) -> Result<Arc<Vec<f64>>, String>;
+    fn x(&self) -> Arc<Numbers>;
+    fn channel(&mut self, name: &str) -> Result<Arc<Numbers>, String>;
     /// Every bit of a channel's values, if they are too large for `channel`.
     fn exact(&mut self, name: &str) -> Option<Arc<Vec<u64>>>;
 }
@@ -245,7 +245,7 @@ impl Parser<'_> {
 enum Value {
     Scalar(f64),
     Owned(Vec<f64>),
-    Shared(Arc<Vec<f64>>),
+    Shared(Arc<Numbers>),
 }
 
 impl Value {
@@ -254,7 +254,7 @@ impl Value {
         match self {
             Value::Scalar(v) => *v,
             Value::Owned(v) => v[i],
-            Value::Shared(v) => v[i],
+            Value::Shared(v) => v.at(i),
         }
     }
 
@@ -265,7 +265,7 @@ impl Value {
                 v.iter_mut().for_each(|v| *v = f(*v));
                 Value::Owned(v)
             }
-            Value::Shared(v) => Value::Owned(v.iter().map(|v| f(*v)).collect()),
+            Value::Shared(v) => Value::Owned(v.iter().map(f).collect()),
         }
     }
 
@@ -277,15 +277,10 @@ impl Value {
                 a.iter_mut().enumerate().for_each(|(i, a)| *a = f(*a, b.get(i)));
                 Value::Owned(a)
             }
-            (Value::Shared(a), b) => Value::Owned(a.iter().enumerate().map(|(i, a)| f(*a, b.get(i))).collect()),
-        }
-    }
-
-    fn column(self, rows: usize) -> Arc<Vec<f64>> {
-        match self {
-            Value::Scalar(v) => Arc::new(vec![v; rows]),
-            Value::Owned(v) => Arc::new(v),
-            Value::Shared(v) => v,
+            (Value::Shared(a), Value::Shared(b)) => {
+                Value::Owned(a.iter().zip(b.iter()).map(|(a, b)| f(a, b)).collect())
+            }
+            (Value::Shared(a), b) => Value::Owned(a.iter().enumerate().map(|(i, a)| f(a, b.get(i))).collect()),
         }
     }
 }
@@ -324,9 +319,13 @@ impl Expr {
         }
     }
 
-    pub fn eval(&self, scope: &mut impl Scope) -> Result<Arc<Vec<f64>>, String> {
+    pub fn eval(&self, scope: &mut impl Scope) -> Result<Arc<Numbers>, String> {
         let rows = scope.x().len();
-        Ok(eval(&self.0, scope)?.column(rows))
+        Ok(match eval(&self.0, scope)? {
+            Value::Scalar(v) => Arc::new(std::iter::repeat_n(v, rows).collect()),
+            Value::Owned(v) => Arc::new(v.into()),
+            Value::Shared(v) => v,
+        })
     }
 }
 
@@ -390,40 +389,39 @@ fn call(f: Func, args: &[Node], s: &mut impl Scope) -> Result<Value, String> {
             }
         }
         Func::Delta | Func::Deriv => {
-            let v = next().column(rows);
-            let mut out = Vec::with_capacity(rows);
-            let mut last: Option<usize> = None;
-            for i in 0..rows {
-                if v[i].is_nan() {
-                    out.push(f64::NAN);
-                    continue;
+            let v = next();
+            // The last value that was not empty, and where.
+            let mut last: Option<(f64, f64)> = None;
+            let step = |(i, x): (usize, f64)| {
+                let v = v.get(i);
+                if v.is_nan() {
+                    return v;
                 }
-                out.push(last.map_or(f64::NAN, |j| match (f, x[i] - x[j]) {
-                    (Func::Delta, _) => v[i] - v[j],
+                last.replace((x, v)).map_or(f64::NAN, |(before, was)| match (f, x - before) {
+                    (Func::Delta, _) => v - was,
                     (_, 0.0) => f64::NAN,
-                    (_, dx) => (v[i] - v[j]) / dx,
-                }));
-                last = Some(i);
-            }
-            Value::Owned(out)
+                    (_, dx) => (v - was) / dx,
+                })
+            };
+            Value::Owned(x.iter().enumerate().map(step).collect())
         }
         Func::Integral => {
-            let v = next().column(rows);
-            let (mut sum, mut last) = (0.0, None::<usize>);
-            let step = |i: usize| {
-                if v[i].is_nan() {
-                    return f64::NAN;
+            let v = next();
+            let (mut sum, mut last) = (0.0, None::<(f64, f64)>);
+            let step = |(i, x): (usize, f64)| {
+                let v = v.get(i);
+                if v.is_nan() {
+                    return v;
                 }
-                if let Some(j) = last {
-                    sum += (v[i] + v[j]) / 2.0 * (x[i] - x[j]);
+                if let Some((before, was)) = last.replace((x, v)) {
+                    sum += (v + was) / 2.0 * (x - before);
                 }
-                last = Some(i);
                 sum
             };
-            Value::Owned((0..rows).map(step).collect())
+            Value::Owned(x.iter().enumerate().map(step).collect())
         }
         Func::Mean => {
-            let (v, width) = (next().column(rows), next());
+            let (v, width) = (next(), next());
             let Value::Scalar(width) = width else { return Err("mean() needs a constant width".into()) };
             // A centred window. Neumaier summation keeps the running sum from drifting.
             let (mut lo, mut hi, mut n) = (0, 0, 0usize);
@@ -438,24 +436,26 @@ fn call(f: Func, args: &[Node], s: &mut impl Scope) -> Result<Value, String> {
             };
             let mut out = Vec::with_capacity(rows);
             let mut total = 0.0;
-            for i in 0..rows {
-                while hi < rows && x[hi] <= x[i] + width / 2.0 {
-                    if v[hi].is_finite() {
-                        total = add(v[hi]);
+            for (i, at) in x.iter().enumerate() {
+                while hi < rows && x.at(hi) <= at + width / 2.0 {
+                    let v = v.get(hi);
+                    if v.is_finite() {
+                        total = add(v);
                         n += 1;
                     }
-                    infinite += v[hi].is_infinite() as usize;
+                    infinite += v.is_infinite() as usize;
                     hi += 1;
                 }
-                while lo < hi && x[lo] < x[i] - width / 2.0 {
-                    if v[lo].is_finite() {
-                        total = add(-v[lo]);
+                while lo < hi && x.at(lo) < at - width / 2.0 {
+                    let v = v.get(lo);
+                    if v.is_finite() {
+                        total = add(-v);
                         n -= 1;
                     }
-                    infinite -= v[lo].is_infinite() as usize;
+                    infinite -= v.is_infinite() as usize;
                     lo += 1;
                 }
-                out.push(if n == 0 || infinite > 0 || v[i].is_nan() { f64::NAN } else { total / n as f64 });
+                out.push(if n == 0 || infinite > 0 || v.get(i).is_nan() { f64::NAN } else { total / n as f64 });
             }
             Value::Owned(out)
         }
@@ -468,14 +468,14 @@ mod tests {
 
     struct Fixture;
     impl Scope for Fixture {
-        fn x(&self) -> Arc<Vec<f64>> {
-            Arc::new(vec![0.0, 1.0, 2.0, 4.0])
+        fn x(&self) -> Arc<Numbers> {
+            Arc::new(vec![0.0, 1.0, 2.0, 4.0].into())
         }
-        fn channel(&mut self, name: &str) -> Result<Arc<Vec<f64>>, String> {
+        fn channel(&mut self, name: &str) -> Result<Arc<Numbers>, String> {
             match name {
-                "a" => Ok(Arc::new(vec![1.0, 2.0, 3.0, 5.0])),
-                "gap" => Ok(Arc::new(vec![1.0, f64::NAN, 3.0, 3.0])),
-                "Outlet temp" => Ok(Arc::new(vec![5.0; 4])),
+                "a" => Ok(Arc::new(vec![1.0, 2.0, 3.0, 5.0].into())),
+                "gap" => Ok(Arc::new(vec![1.0, f64::NAN, 3.0, 3.0].into())),
+                "Outlet temp" => Ok(Arc::new(vec![5.0; 4].into())),
                 _ => Err(format!("No channel “{name}”")),
             }
         }
