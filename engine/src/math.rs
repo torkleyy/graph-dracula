@@ -383,15 +383,16 @@ mod tests {
     #[test]
     fn like_those_of_the_system() {
         type Case = (&'static str, fn(&mut [f64]), fn(f64) -> f64, u64);
+        // Some systems are less exact: log10 of Linux and sin of macOS on Intel processors are off by about 2.
+        let old_mac = cfg!(all(target_os = "macos", target_arch = "x86_64"));
         let functions: [Case; 6] = [
             ("exp", exp, f64::exp, 1),
             ("ln", ln, f64::ln, 1),
-            // The one of Linux is off by up to 2. Compared with exact values, ours is off by 0.72 at most.
             ("log10", log10, f64::log10, if cfg!(target_os = "linux") { 3 } else { 1 }),
-            ("sin", sin, f64::sin, 1),
-            ("cos", cos, f64::cos, 1),
-            // The one of macOS is off by up to 3.
-            ("tan", tan, f64::tan, 4),
+            ("sin", sin, f64::sin, if old_mac { 3 } else { 1 }),
+            ("cos", cos, f64::cos, if old_mac { 3 } else { 1 }),
+            // Both are off by up to 3.
+            ("tan", tan, f64::tan, if old_mac { 6 } else { 4 }),
         ];
         let mut next = random();
         for (name, f, exact, most) in functions {

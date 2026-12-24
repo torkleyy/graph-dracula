@@ -528,20 +528,50 @@ fn digits(near: &[u8; 16], n: usize, decimal: u8) -> (u64, usize, bool) {
     }
 }
 
-/// The same for all others.
+/// What keeps the characters before the separator, and those after it, for each number of the latter.
 #[cfg(any(test, not(target_arch = "aarch64")))]
+const AROUND: [[u128; 2]; TABLE] = {
+    let (mut out, mut places) = ([[0, u128::MAX]; TABLE], 0);
+    while places < 16 {
+        let before = (1 << ((15 - places) * 8)) - 1;
+        out[places] = [before, !(before << 8 | 0xff)];
+        places += 1;
+    }
+    out
+};
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn digits(near: &[u8; 16], n: usize, decimal: u8) -> (u64, usize, bool) {
+    use std::arch::x86_64::*;
+    // Every such processor can do this.
+    unsafe {
+        let load = |bytes: *const u8| _mm_loadu_si128(bytes.cast());
+        let v = load(near.as_ptr());
+        let separators = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(decimal as i8))) as u16;
+        let behind = separators.leading_zeros() as usize;
+        let (places, n) = if behind < n { (behind, n - 1) } else { (16, n) };
+        let v = _mm_xor_si128(v, _mm_set1_epi8(b'0' as i8));
+        let [before, after] = &AROUND[places % TABLE];
+        let before = _mm_slli_si128::<1>(_mm_and_si128(v, load(std::ptr::from_ref(before).cast())));
+        let moved = _mm_or_si128(before, _mm_and_si128(v, load(std::ptr::from_ref(after).cast())));
+        let digits = _mm_and_si128(moved, load(LAST[n % TABLE].as_ptr()));
+        let wrong = _mm_subs_epu8(digits, _mm_set1_epi8(9));
+        let good = n > 0 && _mm_movemask_epi8(_mm_cmpeq_epi8(wrong, _mm_setzero_si128())) == 0xffff;
+        // Two of them become a number each time.
+        let tens = _mm_mullo_epi16(_mm_and_si128(digits, _mm_set1_epi16(0xff)), _mm_set1_epi16(10));
+        let v = _mm_add_epi16(tens, _mm_srli_epi16::<8>(digits));
+        let v = _mm_madd_epi16(v, _mm_set1_epi32(1 << 16 | 100));
+        let v = _mm_madd_epi16(_mm_packs_epi32(v, v), _mm_set1_epi32(1 << 16 | 10_000));
+        let both = _mm_cvtsi128_si64(v) as u64;
+        ((both & u32::MAX as u64) * 100_000_000 + (both >> 32), places, good)
+    }
+}
+
+/// The same for all others.
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 #[inline]
 fn digits_in_words(near: &[u8; 16], n: usize, decimal: u8) -> (u64, usize, bool) {
-    /// What keeps the characters before the separator, and those after it.
-    const AROUND: [[u128; 2]; TABLE] = {
-        let (mut out, mut places) = ([[0, u128::MAX]; TABLE], 0);
-        while places < 16 {
-            let before = (1 << ((15 - places) * 8)) - 1;
-            out[places] = [before, !(before << 8 | 0xff)];
-            places += 1;
-        }
-        out
-    };
     const LOW: u128 = u128::from_ne_bytes([0x7f; 16]);
     const TOP: u128 = !LOW;
     let v = u128::from_le_bytes(*near);
@@ -558,7 +588,7 @@ fn digits_in_words(near: &[u8; 16], n: usize, decimal: u8) -> (u64, usize, bool)
     (whole, places, n > 0 && wrong == 0)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 use digits_in_words as digits;
 
 /// Parses a number with separated thousands, such as `1.234,5`, `1,234.5` or `1'234.5`.
