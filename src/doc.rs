@@ -6,14 +6,16 @@ use crate::{
         self, AxisConfig, BitDetails, ChannelConfig, Config, Entry, Match, Names, PlotConfig, Side, Style, Text,
         TimeConfig,
     },
-    csv::{Data, Table},
+    csv::{Data, Table, find_columns},
     expr::{self, Expr, Scope},
     formats,
     join::{self, Share},
     par,
     series::{self, Runs, Series},
     theme::Ink,
-    time::{self, Backwards, SEC, Stamp, Zone},
+    time::{self, Backwards, SEC},
+    timeline::{Stats, Times, XSource, detect_x, go_on, median_step, plain_values, statistics, times},
+    zone::Zone,
 };
 use std::{
     cmp::Reverse,
@@ -25,14 +27,6 @@ use std::{
 use web_time::Instant;
 
 pub type Range = (f64, f64);
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum XSource {
-    Row,
-    Column(usize),
-    /// A date column and a time-of-day column.
-    DateClock(usize, usize),
-}
 
 pub struct XAxis {
     pub source: XSource,
@@ -91,6 +85,7 @@ impl Cache {
     }
 
     /// The bits of the value at a row.
+    #[inline(always)]
     fn register(&self, row: usize) -> u64 {
         self.exact.as_ref().map_or_else(|| series::register(self.series.values[row]), |e| e[row])
     }
@@ -259,255 +254,7 @@ pub struct Doc {
     pub revision: u64,
 }
 
-// ---------------------------------------------------------------- column statistics
-
-#[derive(Clone, Copy, Debug)]
-struct Stats {
-    min: f64,
-    max: f64,
-    /// Finite values.
-    filled: usize,
-    integer: bool,
-    increasing: bool,
-    /// Counts 0, 1, 2, … like a row index.
-    counter: bool,
-    changes: usize,
-    /// Distinct values, counted up to 33.
-    distinct: usize,
-}
-
-impl Stats {
-    fn new(values: &[f64]) -> Self {
-        let mut s = Self {
-            min: f64::INFINITY,
-            max: f64::NEG_INFINITY,
-            filled: 0,
-            integer: true,
-            increasing: true,
-            counter: true,
-            changes: 0,
-            distinct: 0,
-        };
-        let mut seen = [0.0; 33];
-        let mut last = f64::NAN;
-        for &v in values.iter().filter(|v| !v.is_nan()) {
-            if v.is_infinite() {
-                (s.integer, s.counter) = (false, false);
-                continue;
-            }
-            s.filled += 1;
-            if v == last {
-                s.counter = false;
-                continue;
-            }
-            if s.filled > 1 {
-                s.changes += 1;
-                s.increasing &= v > last;
-                s.counter &= v == last + 1.0;
-            }
-            last = v;
-            s.min = s.min.min(v);
-            s.max = s.max.max(v);
-            s.integer &= v.fract() == 0.0;
-            if s.distinct < seen.len() && !seen[..s.distinct].contains(&v) {
-                seen[s.distinct] = v;
-                s.distinct += 1;
-            }
-        }
-        s
-    }
-
-    fn two_state(&self) -> bool {
-        self.integer && self.min == 0.0 && self.max == 1.0
-    }
-}
-
-fn plain_values(d: &Data) -> Option<&Arc<Vec<f64>>> {
-    match d {
-        Data::Number(v) | Data::Text { codes: v, .. } => Some(v),
-        _ => None,
-    }
-}
-
 // ---------------------------------------------------------------- x axis
-
-fn tokens(name: &str) -> Vec<String> {
-    let split = name.to_lowercase();
-    split.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_owned).collect()
-}
-
-pub fn names_time(name: &str) -> bool {
-    const WORDS: [&str; 12] = [
-        "time",
-        "timestamp",
-        "datetime",
-        "date",
-        "zeit",
-        "zeitstempel",
-        "elapsed",
-        "uptime",
-        "epoch",
-        "unix",
-        "t",
-        "ts",
-    ];
-    tokens(name).iter().any(|t| WORDS.contains(&t.as_str()) || t.starts_with("time") || t.ends_with("time"))
-}
-
-/// Nanoseconds per count if the values look like a Unix time.
-fn epoch_scale(name: &str, s: &Stats) -> Option<f64> {
-    let plausible = |k: f64| s.min * k >= 6e8 && s.max * k <= 4.2e9;
-    let found = [1.0, 1e-3, 1e-6, 1e-9].into_iter().find(|k| plausible(*k))?;
-    names_time(name).then_some(found * SEC as f64)
-}
-
-/// Whether the values rise in mostly even steps, as an x axis does. Counters and totals pause or vary.
-fn rises_evenly(v: &[f64]) -> bool {
-    let step = median_step(v);
-    let even = v.windows(2).filter(|w| ((w[1] - w[0]) / step - 1.0).abs() <= 0.25).count();
-    v.len() >= 4 && even * 5 >= (v.len() - 1) * 4
-}
-
-/// The column (or pair) that holds time, or else one that looks like an x axis.
-fn detect_x(t: &Table, stats: &[Stats]) -> Option<XSource> {
-    let (mut best, mut date, mut clock) = (None, None, None);
-    for (i, c) in t.columns.iter().enumerate() {
-        let Data::Time { ns, stamp, .. } = &c.data else { continue };
-        let filled = ns.iter().filter(|v| **v != i64::MIN).count();
-        let backwards = ns.windows(2).filter(|w| w[1] < w[0]).count();
-        let score = (filled * 2 > t.rows, backwards * 10 < t.rows.max(1), names_time(&c.name), usize::MAX - i);
-        match stamp {
-            Stamp::DateTime(_) if best.is_none_or(|(s, _)| score > s) => best = Some((score, i)),
-            Stamp::Date(_) if date.is_none() => date = Some(i),
-            Stamp::Clock if clock.is_none() => clock = Some(i),
-            _ => {}
-        }
-    }
-    if let Some((_, i)) = best {
-        return Some(XSource::Column(i));
-    }
-    match (date, clock) {
-        (Some(d), Some(c)) => return Some(XSource::DateClock(d, c)),
-        (_, Some(c)) => return Some(XSource::Column(c)),
-        _ => {}
-    }
-    const UNITS: [&str; 10] = ["s", "sec", "secs", "second", "seconds", "ms", "millis", "milliseconds", "us", "min"];
-    let numeric = |i: &usize| {
-        let (c, s) = (&t.columns[*i], &stats[*i]);
-        let runs = matches!(c.data, Data::Number(_)) && s.increasing && s.changes > 0 && s.filled * 2 > t.rows;
-        let named = names_time(&c.name) || tokens(&c.name).first().is_some_and(|n| UNITS.contains(&n.as_str()));
-        runs && named
-    };
-    if let Some(i) = (0..t.columns.len()).find(numeric).or(date) {
-        return Some(XSource::Column(i));
-    }
-    let even = |i: &usize| match &t.columns[*i].data {
-        Data::Number(v) => stats[*i].increasing && stats[*i].filled == t.rows && rises_evenly(v),
-        _ => false,
-    };
-    // The number of the row says less than any other column.
-    let index = |i: &usize| stats[*i].counter && stats[*i].min <= 1.0;
-    let found: Vec<usize> = (0..t.columns.len()).filter(even).collect();
-    found.iter().find(|i| !index(i)).or(found.first()).map(|i| XSource::Column(*i))
-}
-
-pub fn median_step(x: &[f64]) -> f64 {
-    let stride = (x.len() / 1000).max(1);
-    let mut d: Vec<f64> = x.windows(2).step_by(stride).map(|w| w[1] - w[0]).filter(|d| *d > 0.0).collect();
-    d.sort_by(f64::total_cmp);
-    d.get(d.len() / 2).copied().unwrap_or(1.0)
-}
-
-/// The times of all rows in nanoseconds; `i64::MIN` where empty.
-struct Times {
-    ns: Vec<i64>,
-    /// As spelled out in the file, in minutes.
-    offset: Option<i32>,
-    dated: bool,
-}
-
-/// None if the x axis is no time.
-fn times(t: &Table, stats: &[Stats], source: XSource) -> Result<Option<Times>, String> {
-    let (ns, offset, dated) = match source {
-        XSource::Row => return Ok(None),
-        XSource::DateClock(d, c) => {
-            let (Data::Time { ns: a, .. }, Data::Time { ns: b, .. }) = (&t.columns[d].data, &t.columns[c].data) else {
-                return Err("Date and time columns expected".into());
-            };
-            let add = |(a, b): (&i64, &i64)| {
-                let valid = *a != i64::MIN && *b != i64::MIN;
-                a.checked_add(*b).filter(|_| valid).unwrap_or(i64::MIN)
-            };
-            (a.iter().zip(b.iter()).map(add).collect(), None, true)
-        }
-        XSource::Column(i) => match &t.columns[i].data {
-            Data::Time { ns, stamp: Stamp::Clock, .. } => {
-                // Clock times that jump back by hours passed midnight.
-                let (mut days, mut last) = (0, i64::MIN);
-                let unwrap = |v: &i64| {
-                    if *v == i64::MIN {
-                        return *v;
-                    }
-                    if last != i64::MIN && last - v > 12 * 3600 * SEC {
-                        days += 1;
-                    }
-                    last = *v;
-                    v + days * time::DAY
-                };
-                (ns.iter().map(unwrap).collect(), None, false)
-            }
-            Data::Time { ns, offset, .. } => (ns.to_vec(), *offset, true),
-            Data::Number(v) => {
-                let Some(scale) = epoch_scale(&t.columns[i].name, &stats[i]) else { return Ok(None) };
-                let to_ns = |v: &f64| if !v.is_finite() { i64::MIN } else { (v * scale).round() as i64 };
-                (v.iter().map(to_ns).collect(), None, true)
-            }
-            _ => return Err(format!("“{}” cannot be an x axis", t.columns[i].name)),
-        },
-    };
-    Ok(Some(Times { ns, offset, dated }))
-}
-
-/// What the rows of a table are ordered by, to join it with others. `x` is the column that a config wants.
-pub fn axis_of(t: &Table, x: Option<&str>) -> join::Axis {
-    let stats = statistics(t);
-    let names: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
-    let wanted = x.and_then(|x| config::find_columns(x, &names).first().copied());
-    let Some(source) = wanted.map(XSource::Column).or_else(|| detect_x(t, &stats)) else { return join::Axis::Other };
-    match (times(t, &stats, source), source) {
-        (Ok(Some(Times { ns, offset, dated: true })), _) => {
-            let from = match source {
-                XSource::Row => (Vec::new(), None),
-                XSource::DateClock(d, c) => (vec![d, c], None),
-                XSource::Column(i) if matches!(t.columns[i].data, Data::Number(_)) => {
-                    (vec![i], epoch_scale(&names[i], &stats[i]))
-                }
-                XSource::Column(i) => (vec![i], None),
-            };
-            join::Axis::Times(join::Times { ns, offset, from })
-        }
-        (Ok(None), XSource::Column(i)) if stats[i].increasing => join::Axis::Rising(names[i].clone()),
-        _ => join::Axis::Other,
-    }
-}
-
-fn statistics(t: &Table) -> Vec<Stats> {
-    par::map(t.columns.len(), |i| Stats::new(plain_values(&t.columns[i].data).map_or(&[], |v| v)))
-}
-
-/// Lets the time go on wherever a clock was set back, and tells so.
-pub fn go_on(ns: &mut [i64]) -> (Vec<time::Jump>, Option<String>) {
-    let seconds: Vec<f64> = ns.iter().map(|v| v.abs_diff(ns[0]) as f64 / SEC as f64).collect();
-    let jumps = time::go_on(ns, (median_step(&seconds) * SEC as f64) as i64);
-    let note = jumps.first().map(|first| {
-        let by = axis::duration((first.by as f64 / SEC as f64).round());
-        match jumps.len() {
-            1 => format!("The clock was set back by {by}; time goes on there"),
-            n => format!("The clock was set back {n} times, first by {by}; time goes on there"),
-        }
-    });
-    (jumps, note)
-}
 
 fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Result<XAxis, String> {
     let mut x = XAxis {
@@ -961,7 +708,7 @@ impl Doc {
                 }
             ));
         }
-        let wanted = config.x.as_deref().and_then(|x| config::find_columns(x, &self.columns).first().copied());
+        let wanted = config.x.as_deref().and_then(|x| find_columns(x, &self.columns).first().copied());
         if let (Some(x), None) = (&config.x, wanted) {
             self.messages.push(format!("The config wants “{x}” as x axis, but the file has no such column"));
         }
@@ -1219,7 +966,7 @@ impl Doc {
                         Names::One(n) => std::slice::from_ref(n),
                         Names::Any(v) => v,
                     };
-                    let hit = any.iter().map(|p| config::find_columns(p, &self.columns)).find(|h| !h.is_empty());
+                    let hit = any.iter().map(|p| find_columns(p, &self.columns)).find(|h| !h.is_empty());
                     if hit.is_none() {
                         let list = if c.inherited { &mut inherited } else { &mut missing };
                         list.push(any.first().cloned().unwrap_or_default());
@@ -1292,7 +1039,7 @@ impl Doc {
     /// Which channels of the config cannot be there: none of their columns is, or a formula needs one of those.
     fn absent(&self) -> Vec<bool> {
         let channels = &self.config.channels;
-        let has = |name: &str| !config::find_columns(name, &self.columns).is_empty();
+        let has = |name: &str| !find_columns(name, &self.columns).is_empty();
         let mut absent: Vec<bool> = channels
             .iter()
             .map(|c| match &c.column {
@@ -1810,7 +1557,7 @@ impl Doc {
             let note = match &c.data {
                 Data::Time { .. } => "time".into(),
                 Data::Number(_) => {
-                    let show = |v: f64| crate::axis::value(v, None, c.decimals, s.max - s.min);
+                    let show = |v: f64| axis::value(v, None, c.decimals, s.max - s.min);
                     let unit = c.unit.as_deref().unwrap_or("");
                     let rising = if s.increasing && s.changes > 0 { ", increasing" } else { "" };
                     format!("{} … {} {unit}{rising}", show(s.min), show(s.max)).trim_end().to_owned()

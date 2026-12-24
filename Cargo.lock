@@ -620,6 +620,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "ruzstd",
+ "serde",
+]
+
+[[package]]
 name = "epaint"
 version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -991,12 +1000,11 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "eframe",
- "flate2",
+ "engine",
  "js-sys",
  "rfd",
  "rustls",
  "rustls-native-certs",
- "ruzstd",
  "serde",
  "sys-locale",
  "toml",

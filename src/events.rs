@@ -8,6 +8,7 @@ use crate::{
     names::cut,
     plots::{self, PlotState},
     theme::Theme,
+    time::duration,
 };
 use eframe::egui::{self, Align, CursorIcon, FontId, Layout as Flow, Rect, RichText, Sense, TextEdit, Ui, pos2, vec2};
 use std::collections::HashMap;
@@ -106,7 +107,7 @@ fn channel<'a>(doc: &'a Doc, e: &Event) -> Option<&'a Channel> {
 
 fn text(doc: &Doc, e: &Event) -> String {
     let Some(c) = channel(doc, e) else {
-        return format!("Clock set back by {}", axis::duration(e.value));
+        return format!("Clock set back by {}", duration(e.value));
     };
     match e.bit {
         Some(bit) => {
@@ -224,7 +225,7 @@ fn paint(doc: &Doc, cursor: Option<usize>, e: &Event, ui: &Ui, theme: &Theme, ro
     put(axis::x_value(x.kind, e.span.0, x.step, x.decimals), medium(12.5), theme.text, 84.0);
     let length = match (e.span.1 - e.span.0, x.kind) {
         (0.0, _) => String::new(),
-        (d, XKind::Time { .. }) => axis::duration(d),
+        (d, XKind::Time { .. }) => duration(d),
         (d, XKind::Number) => format!("{} {}", axis::value(d, None, x.decimals, d), x.unit).trim_end().to_owned(),
     };
     put(length, small(), theme.subtext, 86.0);

@@ -1,6 +1,9 @@
 //! Tick positions and value formatting.
 
-use crate::time::{self, DAY, SEC, Zone};
+use crate::{
+    time::{self, DAY, SEC},
+    zone::{self, Zone},
+};
 
 pub struct Tick {
     pub at: f64,
@@ -283,7 +286,7 @@ pub fn read_x(kind: XKind, text: &str, near: f64) -> Option<f64> {
         XKind::Number => read_number(text),
         XKind::Time { base_ns, zone, dated } => {
             let near = zone.local(after(base_ns, near));
-            let ns = time::read(text, near, dated, zone)?;
+            let ns = zone::read(text, near, dated, zone)?;
             Some((ns as i128 - base_ns as i128) as f64 / SEC as f64)
         }
     }
@@ -292,28 +295,6 @@ pub fn read_x(kind: XKind, text: &str, near: f64) -> Option<f64> {
 pub fn read_number(text: &str) -> Option<f64> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     text.replace(',', ".").replace('−', "-").parse().ok().filter(|v: &f64| v.is_finite())
-}
-
-/// A length of time in its two largest units, such as `2 h 13 min`.
-pub fn duration(seconds: f64) -> String {
-    if seconds < 1.0 {
-        let ms = seconds * 1000.0;
-        return format!("{} ms", grouped(ms, if ms < 10.0 { 1 } else { 0 }));
-    }
-    if seconds < 60.0 {
-        return format!("{} s", grouped((seconds * 10.0).round() / 10.0, (seconds.fract() > 0.05) as usize));
-    }
-    const UNITS: [(&str, u64); 4] = [("d", 86_400), ("h", 3600), ("min", 60), ("s", 1)];
-    let mut rest = seconds.round() as u64;
-    let largest = UNITS.iter().position(|(_, n)| rest >= *n).unwrap_or(3);
-    let mut parts = Vec::new();
-    for (unit, n) in UNITS.iter().skip(largest).take(2) {
-        if rest >= *n {
-            parts.push(format!("{} {unit}", rest / n));
-        }
-        rest %= n;
-    }
-    parts.join(" ")
 }
 
 #[cfg(test)]
@@ -385,12 +366,6 @@ mod tests {
         assert_eq!(read_x(elapsed, "25:01:01", 0.0), Some(90_061.0));
         assert_eq!(write_x(XKind::Number, 12_345.0, 1.0, 0), "12345");
         assert_eq!((read_x(XKind::Number, "1 234,5", 0.0), read_x(XKind::Number, "x", 0.0)), (Some(1234.5), None));
-    }
-
-    #[test]
-    fn durations() {
-        let of = [0.25, 4.0, 12.5, 60.0, 185.0, 7980.0, 90_000.0, 86_460.0].map(duration);
-        assert_eq!(of, ["250 ms", "4 s", "12.5 s", "1 min", "3 min 5 s", "2 h 13 min", "1 d 1 h", "1 d"]);
     }
 
     #[test]

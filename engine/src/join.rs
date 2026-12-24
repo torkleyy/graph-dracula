@@ -2,9 +2,9 @@
 
 use crate::{
     csv::{Column, Data, Table},
-    doc::{self, Range},
     par, series,
     time::{self, Backwards, Order, Stamp},
+    timeline,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -53,7 +53,7 @@ struct Place {
 
 /// `x` is the column for the x axis, if a config names one. There has to be at least one table.
 pub fn join(mut named: Vec<(String, Table)>, x: Option<&str>, backwards: Option<Backwards>) -> Joined {
-    let mut axes = par::map(named.len(), |i| doc::axis_of(&named[i].1, x));
+    let mut axes = par::map(named.len(), |i| timeline::axis_of(&named[i].1, x));
     let (mut notes, mut without) = (Vec::new(), 0);
     if axes.iter().any(|a| matches!(a, Axis::Times(_))) {
         for i in (0..named.len()).rev().filter(|i| !matches!(axes[*i], Axis::Times(_))).collect::<Vec<_>>() {
@@ -152,7 +152,7 @@ fn correct_clocks(named: &[(String, Table)], axes: &mut [Axis], notes: &mut Vec<
         let Axis::Times(t) = a else { continue };
         let keep: Vec<usize> = (0..t.ns.len()).filter(|i| t.ns[*i] != i64::MIN).collect();
         let mut kept: Vec<i64> = keep.iter().map(|i| t.ns[*i]).collect();
-        let (_, note) = doc::go_on(&mut kept);
+        let (_, note) = timeline::go_on(&mut kept);
         keep.iter().zip(kept).for_each(|(i, ns)| t.ns[*i] = ns);
         notes.extend(note.map(|note| format!("{name}: {note}")));
         corrected = true;
@@ -171,7 +171,7 @@ fn unify(named: &mut [(String, Table)], axes: &mut [Axis], x: Option<&str>, corr
         return;
     }
     let mut names: Vec<String> = sources.iter().map(|s| s.0.join(" ")).collect();
-    names.sort_by_key(|n| (Some(n.as_str()) != x, !doc::names_time(n)));
+    names.sort_by_key(|n| (Some(n.as_str()) != x, !timeline::names_time(n)));
     names.extend((1..).map(|n| format!("time {n}")).take(named.len() + 1));
     // Something else may go by that name in another file.
     let taken = |name: &String| {
@@ -224,8 +224,8 @@ fn rising(t: &Table, a: &Axis, first: &Axis) -> Option<(f64, f64, f64)> {
     let (Axis::Rising(name), Axis::Rising(wanted)) = (a, first) else { return None };
     let column = t.columns.iter().find(|c| c.name == *name && name == wanted)?;
     let Data::Number(v) = &column.data else { return None };
-    let (from, to): Range = (*v.iter().find(|v| v.is_finite())?, *v.iter().rev().find(|v| v.is_finite())?);
-    Some((from, to, doc::median_step(v)))
+    let (from, to) = (*v.iter().find(|v| v.is_finite())?, *v.iter().rev().find(|v| v.is_finite())?);
+    Some((from, to, timeline::median_step(v)))
 }
 
 fn merge(axes: &[Axis], ranges: Vec<Option<(i64, i64)>>) -> (Vec<Place>, usize) {

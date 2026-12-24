@@ -1,0 +1,16 @@
+# The part of Graph Dracula that goes through all the rows. It is a crate of its own to be optimised for speed, while the
+# rest is optimised for size: see the release profile in ../Cargo.toml.
+[package]
+name = "engine"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+# The image library of the app needs it, too.
+flate2 = "1.1"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

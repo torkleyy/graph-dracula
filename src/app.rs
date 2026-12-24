@@ -11,8 +11,8 @@ use crate::{
     plots::{self, Env, PlotState},
     source::{self, Feed, Request},
     theme::{self, Choice, Theme},
-    time::Zone,
     watch::{Stamp, Watch},
+    zone::Zone,
 };
 use eframe::{
     egui::{self, Align, Align2, Button, Color32, FontId, Key, Layout, Modifiers, RichText, Sense, Ui, pos2, vec2},

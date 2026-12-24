@@ -15,9 +15,7 @@ script = []
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "system_fonts", "clipboard", "wayland", "x11"] }
 # Only for the rules of the local time zone.
 chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
-# The image library needs it, too.
-flate2 = "1.1"
-ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+engine = { path = "engine" }
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 # The clock of the standard library, or the one of the browser.
@@ -40,7 +38,15 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = ["Document", "File", "FileList", "HtmlCanvasElement", "HtmlInputElement", "Navigator", "Window"] }
 
-[lints.clippy]
+[workspace]
+members = ["engine"]
+# Commands such as `cargo test` cover both.
+default-members = [".", "engine"]
+
+[lints]
+workspace = true
+
+[workspace.lints.clippy]
 # Rows and columns are parallel arrays, which read best by index.
 needless_range_loop = "allow"
 
@@ -51,7 +57,7 @@ opt-level = 1
 opt-level = 2
 
 [profile.release]
-# Most of the code is the interface. This saves 0.8 MB over 3, for 10 to 20 % more work while loading and zooming.
+# For the interface. The engine, which goes through all the rows, is built for speed below.
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
@@ -61,7 +67,9 @@ strip = true
 # The dependencies only draw the interface; this saves another 0.5 MB over "s" and costs up to 0.1 ms per frame.
 [profile.release.package."*"]
 opt-level = "z"
-# Except for these, which unpack files.
+[profile.release.package.engine]
+opt-level = 3
+# These unpack files.
 [profile.release.package.miniz_oxide]
 opt-level = 3
 [profile.release.package.ruzstd]

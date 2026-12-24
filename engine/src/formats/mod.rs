@@ -267,7 +267,7 @@ mod tests {
     };
 
     fn read(file: &str) -> Vec<u8> {
-        std::fs::read(format!("{}/tests/files/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+        std::fs::read(format!("{}/../tests/files/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
     }
 
     fn open(file: &str, bytes: &[u8]) -> Vec<(Option<String>, Table)> {
