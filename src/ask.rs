@@ -196,7 +196,11 @@ impl Ask {
                 let id = Id::unique(("secret", &name));
                 let now = self.secrets.get(&name).cloned().unwrap_or_default();
                 let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or(now);
-                let field = TextEdit::singleline(&mut text).id(id).password(true).margin(vec2(8.0, 4.0));
+                let field = TextEdit::singleline(&mut text)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .id(id)
+                    .password(true)
+                    .margin(vec2(8.0, 4.0));
                 let r = ui.add(field.desired_width(FIELD)).on_hover_text("Kept on this computer, for this server only");
                 if !std::mem::replace(&mut self.begun, true) {
                     r.request_focus();
@@ -221,7 +225,10 @@ impl Ask {
                 format!("Until ({})", zone_name(self.zone))
             });
             let wrong = self.until().is_err();
-            let field = TextEdit::singleline(&mut self.until).margin(vec2(8.0, 4.0)).desired_width(FIELD);
+            let field = TextEdit::singleline(&mut self.until)
+                .align(egui::Align2::LEFT_CENTER)
+                .margin(vec2(8.0, 4.0))
+                .desired_width(FIELD);
             let hint = if self.source.latest.is_some() { "the latest data" } else { "now" };
             ui.add(field.hint_text(hint).text_color_opt(wrong.then_some(theme.error())))
                 .on_hover_text("Such as 2025-03-14 or 2025-03-14 18:00. Earlier data loads when you move there.");

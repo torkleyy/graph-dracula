@@ -409,8 +409,10 @@ impl Gpu {
             layer.last_used = now;
 
             gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
-            let v = info.viewport_in_pixels();
-            gl.viewport(v.left_px, v.from_bottom_px, v.width_px, v.height_px);
+            // Not cut to the screen, which would squeeze a plot that is partly scrolled out of it.
+            let px = |v: f32| (v * info.pixels_per_point).round() as i32;
+            let bottom = px(info.viewport.top()) + h;
+            gl.viewport(px(info.viewport.left()), info.screen_size_px[1] as i32 - bottom, w, h);
             let c = info.clip_rect_in_pixels();
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(c.left_px, c.from_bottom_px, c.width_px, c.height_px);

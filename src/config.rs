@@ -662,6 +662,9 @@ pub struct Settings {
     pub names_width: Option<f32>,
     /// The names stand above the plots instead of in a column.
     pub names_folded: bool,
+    /// The same on a narrow screen, where they do so from the start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub names_folded_narrow: Option<bool>,
     /// Width and height of the window when it was closed.
     pub window: Option<[f32; 2]>,
     pub recent: Vec<PathBuf>,
@@ -699,6 +702,19 @@ impl Settings {
         self.streams.push(address.to_owned());
     }
 
+    /// Whether the names stand above the plots.
+    pub fn folds_names(&self, narrow: bool) -> bool {
+        if narrow { self.names_folded_narrow.unwrap_or(true) } else { self.names_folded }
+    }
+
+    pub fn toggle_names(&mut self, narrow: bool) {
+        if narrow {
+            self.names_folded_narrow = Some(!self.folds_names(true));
+        } else {
+            self.names_folded ^= true;
+        }
+    }
+
     pub fn remember(&mut self, path: &Path) {
         // A page may not open a file again by itself.
         if cfg!(target_arch = "wasm32") {
@@ -718,6 +734,17 @@ mod tests {
     fn settings_of_older_versions_load() {
         let s: Settings = toml::from_str("theme = \"mocha\"\nlayout = \"instrument\"").unwrap();
         assert!(s.theme == crate::theme::Choice::Mocha && !s.names_folded);
+    }
+
+    #[test]
+    fn names_fold_on_narrow_screens_until_they_are_opened() {
+        let mut s: Settings = toml::from_str("names_folded = false").unwrap();
+        assert!(s.folds_names(true) && !s.folds_names(false));
+        s.toggle_names(true);
+        assert!(!s.folds_names(true) && !s.folds_names(false));
+        let mut s: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        s.toggle_names(false);
+        assert!(!s.folds_names(true) && s.folds_names(false));
     }
 
     #[test]

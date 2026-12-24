@@ -19,6 +19,7 @@ A small, fast viewer for time series in CSV, Excel, Parquet and other files. Run
 - **Configs** for recurring files, chosen automatically by file name and columns.
 - **Names and values next to the lines**: in a column beside the plots or, to make these wider, in a row above each.
 - **Live streams** from a serial port, TCP, UDP or another program. See [Live streams](#live-streams).
+- **Works on phones**, upright and sideways, in the browser.
 - **Loads from servers, too**, if a config names an address that answers with CSV.
 - **Follows the file.** When it changes, the plots update and keep your zoom and arrangement. If a text file only got
   longer, just the new lines are read.
@@ -41,7 +42,7 @@ cargo install --locked --git https://github.com/torkleyy/graph-dracula
 ### In the browser
 
 [graph.torkleyy.com](https://graph.torkleyy.com) needs no installation, only a browser with WebGL 2. Your files
-stay on your computer. It cannot follow changes to a file or save configs, and it loads large files more slowly.
+stay on your device. It cannot follow changes to a file or save configs, and it loads large files more slowly.
 
 ## Use
 
@@ -80,6 +81,22 @@ go by name. Rows with the same time become one, so it also works for devices tha
 Over time, scrolling and dragging move x only, so that the lines stay in view; zoom y on its axis or with a
 box. On curves, such as force over displacement, they move both. There, right drag and Shift +
 left drag zoom to a box as well; a flat or narrow one selects a range.
+
+With a finger, on a phone or a tablet:
+
+| Touch | Action |
+| --- | --- |
+| Tap | Show the values there; a tap on the line removes it |
+| Drag the time below the plots | Move the line |
+| Swipe sideways | Pan |
+| Swipe up or down | Scroll the plots; on curves, pan |
+| Pinch | Zoom x |
+| Pinch upright or on a y axis | Zoom y |
+| Double-tap | Reset the plot or axis |
+| Hold | What a right-click does |
+
+On narrow screens, the names stand above the plots until you change that in the top bar. **Config** and
+**Controls** are under **View** there.
 
 **View** has the themes. Hidden channels and new formulas are under **+ more** below the names or, if these stand
 above the plots, under **Channels** in the top bar.

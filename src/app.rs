@@ -31,6 +31,8 @@ use web_time::Instant;
 const WEB: bool = cfg!(target_arch = "wasm32");
 /// The size of the logo on the start page, in points.
 const LOGO: usize = 88;
+/// A window below this width is narrow, such as on a phone that is held upright.
+const NARROW: f32 = 560.0;
 
 const MOUSE: [(&str, &str); 11] = [
     ("Scroll, pinch", "Zoom at the pointer"),
@@ -47,6 +49,18 @@ const MOUSE: [(&str, &str); 11] = [
 ];
 /// Rows that arrived over a longer time than this do not go away without a question.
 const PRECIOUS: i64 = 60 * SEC;
+const TOUCH: [(&str, &str); 10] = [
+    ("Tap", "Show the values there"),
+    ("Drag the time label", "Move the cursor"),
+    ("Swipe sideways", "Pan"),
+    ("Swipe up or down", "Scroll the plots"),
+    ("Pinch", "Zoom"),
+    ("Pinch upright", "Zoom y"),
+    ("Double-tap", "Reset"),
+    ("Hold an axis", "Exact limits, time zone"),
+    ("Hold a plot", "Hide it"),
+    ("Tap a name", "Edit the channel"),
+];
 const KEYS: [(&str, &str); 12] = [
     ("O", "Open files"),
     ("⇧O", "Join files into one timeline"),
@@ -250,7 +264,11 @@ pub struct App {
     next_id: u64,
     settings: Settings,
     saved: Settings,
-    applied: Option<*const Theme>,
+    applied: Option<(*const Theme, bool)>,
+    /// The last input came from a finger.
+    touch: bool,
+    /// There is little room from left to right, see `NARROW`.
+    narrow: bool,
     gpu: Arc<Mutex<Gpu>>,
     save_as: Option<String>,
     show_controls: bool,
@@ -298,6 +316,8 @@ impl App {
             saved: settings.clone(),
             settings,
             applied: None,
+            touch: starts_with_touch(),
+            narrow: false,
             gpu: Arc::default(),
             save_as: None,
             show_controls: false,
@@ -594,8 +614,9 @@ impl App {
         let (mut join, mut close) = (false, false);
         let area = egui::Area::new(egui::Id::unique("offer")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -56.0));
         area.show(ctx, |ui| {
+            ui.set_max_width(ctx.content_rect().width() - 32.0);
             egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(theme.text, format!("{} have the same columns.", self.count(&same)));
                     join = ui.link("Join them into one timeline").clicked();
                     close = ui.button(RichText::new("×").color(theme.overlay)).clicked();
@@ -910,7 +931,7 @@ impl App {
             if press(Key::Num0) {
                 plots::reset(doc, plots);
             } else if press(Key::B) {
-                self.settings.names_folded ^= true;
+                self.settings.toggle_names(self.narrow);
             } else if !WEB && events::possible(doc) && press(Key::E) {
                 self.settings.events ^= true;
             } else if !WEB && press(Key::S) {
@@ -1017,17 +1038,17 @@ impl App {
             if let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
                 && doc.x.is_some()
             {
-                let folded = &mut self.settings.names_folded;
-                let what = if *folded { "Names beside the plots" } else { "Names above the plots" };
+                let folded = self.settings.folds_names(self.narrow);
+                let what = if folded { "Names beside the plots" } else { "Names above the plots" };
                 let hint = format!("{what} ({})", shortcut("B"));
-                if fold_button(ui, theme, *folded).on_hover_text(hint).clicked() {
-                    *folded ^= true;
+                if fold_button(ui, theme, folded).on_hover_text(hint).clicked() {
+                    self.settings.toggle_names(self.narrow);
                 }
-                if *folded {
+                if folded {
                     names::menu(doc, plots, ui, theme, "Channels", true);
                 }
             }
-            if !self.tabs.is_empty() {
+            if !self.tabs.is_empty() && !self.narrow {
                 let (line, _) = ui.allocate_exact_size(vec2(13.0, 16.0), egui::Sense::hover());
                 ui.painter().vline(line.center().x, line.y_range(), egui::Stroke::new(1.0, theme.surface1));
             }
@@ -1036,9 +1057,15 @@ impl App {
                 self.menus(ui, theme);
                 self.live_menu(ui, theme);
                 if let Some(Tab { body: Body::Ready(doc), source, next, .. }) = self.tabs.get(self.active) {
-                    status(doc, source.is_some() && next.is_some(), ui, theme);
+                    if self.narrow {
+                        remarks(doc, ui, theme);
+                    } else {
+                        status(doc, source.is_some() && next.is_some(), ui, theme);
+                    }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    // The button to close the tab has to stay in sight.
+                    let room = if self.narrow { ui.available_width() - 48.0 } else { f32::INFINITY };
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
@@ -1048,12 +1075,8 @@ impl App {
                                 let beside = i > 0 && self.tabs[i - 1].is_from(&tab.path) && tab.joined.is_empty();
                                 let sheet = tab.sheet().filter(|_| beside).map(str::to_owned);
                                 let name = sheet.unwrap_or_else(|| tab.title());
-                                let name = RichText::new(name).font(medium(13.0)).color(if on {
-                                    theme.text
-                                } else {
-                                    theme.subtext
-                                });
-                                let r = ui.button(name);
+                                let color = if on { theme.text } else { theme.subtext };
+                                let r = ui.button(names::cut(ui, name, medium(13.0), color, room));
                                 egui::Popup::context_menu(&r).show(|ui| act = act.take().or(self.tab_menu(ui, i)));
                                 let mut paths: Vec<_> = tab.files().iter().map(|f| f.display().to_string()).collect();
                                 if paths.len() > 20 {
@@ -1151,62 +1174,89 @@ impl App {
         act
     }
 
-    /// Laid out from the right.
+    /// A line of a menu. Whoever uses fingers has no keys for it.
+    fn keyed(&self, text: impl Into<String>, key: &str) -> Button<'static> {
+        let button = Button::new(text.into());
+        if self.touch { button } else { button.shortcut_text(shortcut(key)) }
+    }
+
+    /// Laid out from the right. On a narrow screen, one menu has it all.
     fn menus(&mut self, ui: &mut Ui, theme: &Theme) {
-        if ui.button("?").on_hover_text("Controls").clicked() {
+        if !self.narrow && ui.button("?").on_hover_text("Controls").clicked() {
             self.show_controls = true;
         }
         ui.menu_button("View", |ui| {
             ui.set_width(228.0);
-            if let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
-                && doc.x.is_some()
-            {
-                let listable = events::possible(doc);
-                let reset = ui.add(Button::new("Reset zoom").shortcut_text(shortcut("0"))).clicked();
-                if reset {
-                    plots::reset(doc, plots);
+            scrolled(ui, 64.0, |ui| {
+                if let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
+                    && doc.x.is_some()
+                {
+                    let listable = events::possible(doc);
+                    let reset = Button::new("Reset zoom");
+                    let reset = if self.touch { reset } else { reset.shortcut_text(shortcut("0")) };
+                    if ui.add(reset).clicked() {
+                        plots::reset(doc, plots);
+                    }
+                    let mark = if self.settings.fit_y { "✓ " } else { "" };
+                    let fit = self.keyed(format!("{mark}Fit y to visible range"), "Y");
+                    let what = "The y axes follow the part of the data that is in view";
+                    if ui.add(fit).on_hover_text(what).clicked() {
+                        self.toggle_fit();
+                    }
+                    let mark = if self.settings.folds_names(self.narrow) { "" } else { "✓ " };
+                    let names = self.keyed(format!("{mark}Names beside the plots"), "B");
+                    let what = "Otherwise they stand above the plots, which get wider";
+                    if ui.add(names).on_hover_text(what).clicked() {
+                        self.settings.toggle_names(self.narrow);
+                    }
+                    if listable {
+                        let mark = if self.settings.events { "✓ " } else { "" };
+                        let text = format!("{mark}List of events");
+                        let list = if WEB { Button::new(text) } else { self.keyed(text, "E") };
+                        let what = "When states, bits and events began and how long they lasted";
+                        if ui.add(list).on_hover_text(what).clicked() {
+                            self.settings.events ^= true;
+                        }
+                    }
+                    if let Body::Ready(doc) = &mut self.tabs[self.active].body
+                        && doc.plots.iter().any(|p| p.hidden)
+                    {
+                        limits::show_plots(doc, ui);
+                    }
+                    if ui.add(self.keyed("Copy as image", "C")).clicked() {
+                        self.copying = Copying::Soon;
+                    }
+                    ui.separator();
                 }
-                let mark = if self.settings.fit_y { "✓ " } else { "" };
-                let fit = Button::new(format!("{mark}Fit y to visible range")).shortcut_text(shortcut("Y"));
-                let what = "The y axes follow the part of the data that is in view";
-                if ui.add(fit).on_hover_text(what).clicked() {
-                    self.toggle_fit();
-                }
-                let mark = if self.settings.names_folded { "" } else { "✓ " };
-                let names = Button::new(format!("{mark}Names beside the plots")).shortcut_text(shortcut("B"));
-                let what = "Otherwise they stand above the plots, which get wider";
-                if ui.add(names).on_hover_text(what).clicked() {
-                    self.settings.names_folded ^= true;
-                }
-                if listable {
-                    let mark = if self.settings.events { "✓ " } else { "" };
-                    let list = Button::new(format!("{mark}List of events"));
-                    let list = if WEB { list } else { list.shortcut_text(shortcut("E")) };
-                    let what = "When states, bits and events began and how long they lasted";
-                    if ui.add(list).on_hover_text(what).clicked() {
-                        self.settings.events ^= true;
+                heading(ui, theme, "Theme");
+                for (c, name) in Choice::ALL {
+                    let r = choice(ui, self.settings.theme == c, name);
+                    let dark = ui.input(|i| i.raw.system_theme) != Some(egui::Theme::Light);
+                    sample(ui, c.theme(dark), r.rect);
+                    if r.clicked() {
+                        self.settings.theme = c;
                     }
                 }
-                if let Body::Ready(doc) = &mut self.tabs[self.active].body
-                    && doc.plots.iter().any(|p| p.hidden)
-                {
-                    limits::show_plots(doc, ui);
+                if self.narrow {
+                    ui.separator();
+                    self.config_menu(ui);
+                    if ui.button("Controls").clicked() {
+                        self.show_controls = true;
+                    }
+                    if let Some(doc) = self.tabs.get(self.active).and_then(Tab::doc) {
+                        ui.separator();
+                        let facts = RichText::new(facts(doc).join(", ")).size(12.0).color(theme.overlay);
+                        ui.add(egui::Label::new(facts).wrap());
+                    }
                 }
-                if ui.add(Button::new("Copy as image").shortcut_text(shortcut("C"))).clicked() {
-                    self.copying = Copying::Soon;
-                }
-                ui.separator();
-            }
-            heading(ui, theme, "Theme");
-            for (c, name) in Choice::ALL {
-                let r = choice(ui, self.settings.theme == c, name);
-                let dark = ui.input(|i| i.raw.system_theme) != Some(egui::Theme::Light);
-                sample(ui, c.theme(dark), r.rect);
-                if r.clicked() {
-                    self.settings.theme = c;
-                }
-            }
+            });
         });
+        if !self.narrow {
+            self.config_menu(ui);
+        }
+    }
+
+    fn config_menu(&mut self, ui: &mut Ui) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let Body::Ready(doc) = &mut tab.body else { return };
         let mut apply = None;
@@ -1286,7 +1336,10 @@ impl App {
             ui.add_space(2.0);
             ui.label("Used automatically for files that have the same columns.");
             ui.add_space(10.0);
-            let field = egui::TextEdit::singleline(name).margin(vec2(10.0, 6.0)).hint_text("Name");
+            let field = egui::TextEdit::singleline(name)
+                .align(egui::Align2::LEFT_CENTER)
+                .margin(vec2(10.0, 6.0))
+                .hint_text("Name");
             let edit = ui.add(field.desired_width(f32::INFINITY));
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 save = true;
@@ -1379,25 +1432,32 @@ impl App {
         self.leaving_dialog(ctx, theme);
         if self.show_controls {
             let modal = dialog(ctx, "controls").show(ctx, |ui| {
-                ui.set_width(430.0);
+                ui.set_width((ctx.content_rect().width() - 64.0).min(430.0));
                 let keys = KEYS.iter().filter(|(k, _)| !WEB || "OCY0".contains(k)).map(|(k, what)| {
                     let key = if *k == "⇥" { "Ctrl + Tab".to_owned() } else { shortcut(k) };
                     (key, *what)
                 });
                 let keys: Vec<_> = keys.collect();
                 let mouse = MOUSE.map(|(k, what)| (if is_mac() { k.to_owned() } else { k.replace('⌘', "Ctrl") }, what));
-                for (n, (name, rows)) in [("Mouse", &mouse[..]), ("Keyboard", &keys[..])].into_iter().enumerate() {
-                    ui.add_space(if n > 0 { 14.0 } else { 0.0 });
-                    ui.label(RichText::new(name).font(semibold(15.0)).color(theme.text));
-                    ui.add_space(4.0);
-                    egui::Grid::new(name).num_columns(2).min_col_width(190.0).spacing(vec2(18.0, 5.0)).show(ui, |ui| {
-                        for (keys, what) in rows {
-                            ui.colored_label(theme.text, keys);
-                            ui.label(*what);
-                            ui.end_row();
-                        }
-                    });
-                }
+                let touch = TOUCH.map(|(k, what)| (k.to_owned(), what));
+                let both = [("Mouse", &mouse[..]), ("Keyboard", &keys[..])];
+                let shown = if self.touch { &[("Touch", &touch[..])][..] } else { &both[..] };
+                let wide = ui.available_width() > 400.0;
+                scrolled(ui, 88.0, |ui| {
+                    for (n, (name, rows)) in shown.iter().enumerate() {
+                        ui.add_space(if n > 0 { 14.0 } else { 0.0 });
+                        ui.label(RichText::new(*name).font(semibold(15.0)).color(theme.text));
+                        ui.add_space(4.0);
+                        let grid = egui::Grid::new(name).num_columns(2).min_col_width(if wide { 190.0 } else { 130.0 });
+                        grid.spacing(vec2(18.0, if self.touch { 9.0 } else { 5.0 })).show(ui, |ui| {
+                            for (keys, what) in *rows {
+                                ui.colored_label(theme.text, keys);
+                                ui.label(*what);
+                                ui.end_row();
+                            }
+                        });
+                    }
+                });
             });
             self.show_controls = !modal.should_close();
         }
@@ -1413,6 +1473,7 @@ impl App {
                     ctx,
                     |ui| {
                         let frame = egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(14, 8));
+                        ui.set_max_width(ctx.content_rect().width() - 32.0);
                         frame.show(ui, |ui| ui.colored_label(theme.text, text));
                     },
                 );
@@ -1449,7 +1510,7 @@ impl App {
     }
 
     fn welcome(&mut self, ui: &mut Ui, theme: &Theme) {
-        const ROW: f32 = 30.0;
+        let row = if self.touch { 44.0 } else { 30.0 };
         let mut pick = None;
         let mut ask = None;
         #[cfg(target_arch = "wasm32")]
@@ -1458,21 +1519,32 @@ impl App {
         let (heading, files) = ("Recent", self.settings.recent.clone());
         let rows = files.len() as f32;
         let sources = self.sources.len() as f32;
-        let height = if sources > 0.0 { 44.0 + sources * ROW } else { 0.0 };
+        let height = if sources > 0.0 { 44.0 + sources * row } else { 0.0 };
         let height = height
-            + 260.0
-            + if WEB { 0.0 } else { 22.0 }
-            + if rows > 0.0 { 44.0 + rows * ROW } else { 0.0 }
+            + if WEB { 260.0 } else { 282.0 }
+            + if rows > 0.0 { 44.0 + rows * row } else { 0.0 }
             + if WEB { 54.0 } else { 0.0 };
-        ui.vertical_centered(|ui| {
+        let mut all = egui::ScrollArea::vertical().auto_shrink(false);
+        if self.touch {
+            // By default, the first swipe of all would do nothing.
+            let drag = egui::scroll_area::DragScroll::Always;
+            all = all.scroll_source(egui::scroll_area::ScrollSource { drag, ..Default::default() });
+        }
+        let add = |ui: &mut Ui| {
+            // A phone on its side is not high.
+            let logo = if ui.available_height() < 380.0 { 48.0 } else { LOGO as f32 };
             ui.add_space(((ui.available_height() - height) * 0.42).max(8.0));
-            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::Vec2::splat(LOGO as f32)));
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::Vec2::splat(logo)));
             ui.add_space(4.0);
             ui.label(RichText::new("Graph Dracula").font(semibold(28.0)).color(theme.text));
             ui.add_space(2.0);
-            ui.label("Drop CSV, Excel, Parquet and other files here to plot them");
+            ui.label(if self.touch {
+                "Plots CSV, Excel, Parquet and other files"
+            } else {
+                "Drop CSV, Excel, Parquet and other files here to plot them"
+            });
             if WEB {
-                ui.label("They stay on your computer");
+                ui.label("They stay on your device");
             }
             ui.add_space(14.0);
             if ui.add(primary(theme, "Open files …")).on_hover_text(shortcut("O")).clicked() {
@@ -1500,7 +1572,7 @@ impl App {
                 for c in &self.sources {
                     let url = c.source.as_ref().and_then(|s| s.url.first()).map_or("", String::as_str);
                     let server = source::origin(url).and_then(|o| o.split_once("://")).map_or(url, |s| s.1);
-                    if entry(ui, theme, ROW, &c.name, server) {
+                    if entry(ui, theme, row, &c.name, server) {
                         ask = Some(c.clone());
                     }
                 }
@@ -1510,20 +1582,20 @@ impl App {
                 ui.label(RichText::new(heading).font(medium(12.0)).color(theme.overlay));
                 ui.add_space(2.0);
             }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for p in &files {
-                    let folder = p.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
-                    if entry(ui, theme, ROW, &title(p), &folder) {
-                        pick = Some(p.clone());
-                    }
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for p in &files {
+                let folder = p.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+                if entry(ui, theme, row, &title(p), &folder) {
+                    pick = Some(p.clone());
                 }
-                if WEB {
-                    ui.add_space(18.0);
-                    links(ui);
-                }
-            });
-        });
+            }
+            if WEB {
+                ui.add_space(18.0);
+                links(ui);
+            }
+            ui.add_space(12.0);
+        };
+        all.show(ui, |ui| ui.vertical_centered(add));
         if let Some(p) = pick {
             self.open(&ui.ctx().clone(), p, None);
         } else if let Some(c) = ask {
@@ -1534,11 +1606,11 @@ impl App {
 
 /// A line of the start page: a name, and where it is. Returns whether it was clicked.
 fn entry(ui: &mut Ui, theme: &Theme, height: f32, name: &str, place: &str) -> bool {
-    let (row, r) = ui.allocate_exact_size(vec2(440.0, height), Sense::click());
+    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width().min(456.0) - 16.0, height), Sense::click());
     if ui.rect_contains_pointer(row) {
         ui.painter().rect_filled(row, 6.0, theme.surface0);
     }
-    let name = names::cut(ui, name.to_owned(), medium(13.0), theme.text, 260.0);
+    let name = names::cut(ui, name.to_owned(), medium(13.0), theme.text, row.width() * 0.6);
     let at = |x: f32, g: &egui::Galley| pos2(x, row.center().y - g.size().y / 2.0);
     let room = row.width() - name.size().x - 44.0;
     ui.painter().galley(at(row.left() + 12.0, &name), name, theme.text);
@@ -1598,6 +1670,14 @@ fn primary(theme: &Theme, text: &str) -> Button<'static> {
 fn dialog(ctx: &egui::Context, id: &str) -> egui::Modal {
     let frame = egui::Frame::window(&ctx.global_style()).inner_margin(20.0);
     egui::Modal::new(egui::Id::unique(id)).frame(frame).backdrop_color(Color32::from_black_alpha(110))
+}
+
+/// For what may be higher than the screen of a phone. Of this, `other` is needed for something else.
+fn scrolled(ui: &mut Ui, other: f32, add: impl FnOnce(&mut Ui)) {
+    let room = ui.ctx().content_rect().height() - other;
+    // Otherwise, 400 points are the most that a menu gets.
+    ui.set_max_height(room);
+    egui::ScrollArea::vertical().max_height(room).show(ui, add);
 }
 
 fn heading(ui: &mut Ui, theme: &Theme, text: &str) {
@@ -1703,6 +1783,14 @@ fn read_tail(ctx: &egui::Context, path: PathBuf, end: End) -> Tail {
     rx
 }
 
+/// Whether this is a phone or a tablet, before there was any input.
+fn starts_with_touch() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return crate::web::has_touch();
+    #[cfg(not(target_arch = "wasm32"))]
+    return false;
+}
+
 fn is_mac() -> bool {
     #[cfg(target_arch = "wasm32")]
     return crate::web::is_mac();
@@ -1712,7 +1800,8 @@ fn is_mac() -> bool {
 
 /// A window with a column, which is filled while the names stand there.
 fn fold_button(ui: &mut Ui, theme: &Theme, folded: bool) -> egui::Response {
-    let (r, response) = ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+    let size = egui::vec2(28.0, ui.spacing().interact_size.y);
+    let (r, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(r, 6.0, theme.surface1);
     }
@@ -1742,8 +1831,8 @@ fn reveal(dir: &Path) {
     let _ = std::process::Command::new(tool).arg(dir).spawn();
 }
 
-/// What is known about the file, laid out from the right.
-fn status(doc: &Doc, loading: bool, ui: &mut Ui, theme: &Theme) {
+/// What is known about the file.
+fn facts(doc: &Doc) -> Vec<String> {
     let mut parts = vec![
         format!("{} rows", crate::axis::grouped(doc.table.rows as f64, 0)),
         format!("{} columns", doc.columns.len()),
@@ -1782,12 +1871,35 @@ fn status(doc: &Doc, loading: bool, ui: &mut Ui, theme: &Theme) {
         parts.push(format!("loaded in {} ms", doc.load_time.as_millis()));
     }
     parts.extend(doc.remarks.iter().cloned());
+    parts
+}
+
+/// What the user should know about how the file was read.
+fn notes(doc: &Doc) -> Vec<&str> {
+    let mut notes: Vec<&str> = doc.messages.iter().map(String::as_str).collect();
+    notes.extend(doc.x.as_ref().and_then(|x| x.note.as_deref()));
+    notes
+}
+
+/// A button for the notes about the file, if there are any. There is no room to write them out.
+fn remarks(doc: &Doc, ui: &mut Ui, theme: &Theme) {
+    let notes = notes(doc);
+    if !notes.is_empty() {
+        ui.menu_button(RichText::new("!").font(semibold(14.0)).color(theme.warning()), |ui| {
+            ui.set_max_width(260.0);
+            notes.iter().for_each(|n| _ = ui.add(egui::Label::new(*n).wrap()));
+        });
+    }
+}
+
+/// The facts and notes, laid out from the right.
+fn status(doc: &Doc, loading: bool, ui: &mut Ui, theme: &Theme) {
+    let parts = facts(doc);
     let faint = |t: String| egui::Label::new(RichText::new(t).size(12.0).color(theme.overlay));
     ui.add_space(8.0);
     let first = if loading { "Loading …".to_owned() } else { parts[0].clone() };
     ui.add(faint(first)).on_hover_text(parts.join("\n"));
-    let mut notes: Vec<&str> = doc.messages.iter().map(String::as_str).collect();
-    notes.extend(doc.x.as_ref().and_then(|x| x.note.as_deref()));
+    let notes = notes(doc);
     if let Some(first) = notes.first() {
         let more = if notes.len() > 1 { format!("  (+{})", notes.len() - 1) } else { String::new() };
         let line = first.lines().next().unwrap_or_default();
@@ -1806,9 +1918,18 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let system_dark = ctx.input(|i| i.raw.system_theme) != Some(egui::Theme::Light);
         let theme = self.settings.theme.theme(system_dark);
-        if self.applied != Some(std::ptr::from_ref(theme)) {
-            theme.apply(&ctx);
-            self.applied = Some(theme);
+        self.narrow = ctx.content_rect().width() < NARROW;
+        self.touch = ctx.input(|i| {
+            let finger = i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+            let mouse = i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)));
+            // Fingers move the pointer as well.
+            finger || (self.touch && (i.any_touches() || !mouse))
+        });
+        if self.applied != Some((std::ptr::from_ref(theme), self.touch)) {
+            theme.apply(&ctx, self.touch);
+            self.applied = Some((theme, self.touch));
+            #[cfg(target_arch = "wasm32")]
+            crate::web::set_background(theme.window());
         }
         self.poll(&ctx);
         #[cfg(target_arch = "wasm32")]
@@ -1840,11 +1961,14 @@ impl eframe::App for App {
             egui::CentralPanel::default().frame(frame).show(ui, |ui| self.welcome(ui, theme));
         } else {
             self.event_list(ui, theme);
+            let folded = self.settings.folds_names(self.narrow);
             let env = Env {
                 theme,
                 gpu: &self.gpu,
                 fit_y: self.settings.fit_y,
-                folded: self.settings.names_folded,
+                folded,
+                touch: self.touch,
+                compact: folded && self.narrow && self.touch,
                 clean: self.copying.is_clean(),
                 doc_id: self.tabs[self.active].id,
             };
