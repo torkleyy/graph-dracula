@@ -112,6 +112,7 @@ impl Grid {
         self.numbers.extend(other.numbers);
         self.text.extend(other.text);
         self.points |= other.points;
+        note(&mut self.notes, other.notes);
     }
 
     /// Marks a gap in the sheet.
@@ -171,6 +172,15 @@ impl Grid {
     }
 }
 
+/// Every part of a sheet may say the same.
+fn note(all: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+    for n in more {
+        if !all.contains(&n) {
+            all.push(n);
+        }
+    }
+}
+
 /// What a pass through all cells tells about the columns, in the order in which they come up.
 #[derive(Default)]
 struct Totals {
@@ -200,9 +210,17 @@ struct Writer<'t, 's> {
 
 impl Blocks for Writer<'_, '_> {
     fn next(&mut self) -> Result<Option<Block>, String> {
-        let Some(grid) = self.sheet.next()? else { return Ok(None) };
-        let t = &mut *self.totals.borrow_mut();
+        let Some(mut grid) = self.sheet.next()? else { return Ok(None) };
         let first = !std::mem::replace(&mut self.begun, true);
+        // It takes some rows to tell a title from the table.
+        while first
+            && grid.names.is_none()
+            && grid.rows.len() < HEAD * 3
+            && let Some(more) = self.sheet.next()?
+        {
+            grid.append(more);
+        }
+        let t = &mut *self.totals.borrow_mut();
         if first {
             *t = Totals::default();
         }
@@ -231,7 +249,7 @@ impl Blocks for Writer<'_, '_> {
         }
         t.mixed |= t.numeric.iter().zip(&t.balance).any(|(n, b)| *n != (*b > 0));
         t.points |= grid.points;
-        t.notes.extend(grid.notes.iter().cloned());
+        note(&mut t.notes, grid.notes.iter().cloned());
 
         let mut out = Vec::with_capacity(grid.text.len() + grid.columns.len() * 2);
         let name = |c: &usize| grid.names.as_ref().and_then(|n| n.get(*c)).cloned().unwrap_or_default();
@@ -427,6 +445,14 @@ mod tests {
     }
 
     /// Columns that begin late or turn out to be something else than at the start.
+    #[test]
+    fn parts_keep_their_notes() {
+        let mut all = Grid::note("a");
+        all.append(Grid::note("a"));
+        all.append(Grid::note("b"));
+        assert_eq!(all.notes, ["a", "b"]);
+    }
+
     #[test]
     fn long_sheets_come_in_parts() {
         struct Parts(usize);

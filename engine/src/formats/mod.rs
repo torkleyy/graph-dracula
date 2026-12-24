@@ -315,6 +315,7 @@ fn foreign(bytes: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::tests::with_blocks;
     use crate::{
         csv::{Column, Data},
         time::{SEC, days_from_civil},
@@ -395,7 +396,7 @@ mod tests {
             check(file, &open("unknown", &read(file))[0].1);
             // Neither does how much of the file is in the memory.
             for size in [600, 2000] {
-                let found = crate::source::tests::with_blocks(size, || open(file, &read(file)));
+                let found = with_blocks(size, || open(file, &read(file)));
                 check(&format!("{file} in blocks of {size}"), &found[0].1);
             }
         }
@@ -407,7 +408,7 @@ mod tests {
         for file in ["ride.csv.gz", "snappy.parquet", "several.xlsx", "stream.arrow"] {
             let bytes = read(file);
             let (part, before) = tables(file, &bytes, &[], MOST).unwrap().list.remove(0);
-            let after = part.load(&how).unwrap();
+            let after = with_blocks(700, || part.load(&how).unwrap());
             let values = |t: &Table| {
                 let c = t.columns.iter().find(|c| c.name.starts_with("speed")).unwrap_or_else(|| panic!("{file}"));
                 let Data::Number(v) = &c.data else { panic!("{file}") };
@@ -440,6 +441,8 @@ mod tests {
         let gz = gz.finish().unwrap();
         let t = &open("log.csv.gz", &gz[..gz.len() / 2])[0].1;
         assert!(t.rows > 10_000 && t.rows < 40_000 && t.notes.len() == 1, "{} {:?}", t.rows, t.notes);
+        let parts = with_blocks(5000, || open("log.csv.gz", &gz[..gz.len() / 2]).remove(0).1);
+        assert_eq!((parts.rows, &parts.notes), (t.rows, &t.notes));
         let stream = read("stream.arrow");
         let t = &open("a", &stream[..stream.len() - 500])[0].1;
         assert_eq!((t.rows, t.notes.len()), (100, 1));
@@ -487,6 +490,7 @@ mod tests {
                     bad.truncate(random(good.len()));
                 }
                 let _ = tables(file, &bad, &[], MOST);
+                let _ = with_blocks(300, || tables(file, &bad, &[], MOST).map(|t| t.list.len()));
             }
         }
     }
