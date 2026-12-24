@@ -1,11 +1,17 @@
 //! OpenDocument spreadsheets, from LibreOffice and others.
 
 use super::{
-    grid::Grid,
+    grid::{self, Grid, MOST_CELLS, Sheet},
     is_wanted,
     unpack::Zip,
-    xml::{Tag, Token, Xml},
+    xml::{self, Pieces, Tag, Token, Xml},
 };
+use crate::{
+    csv::{Overrides, Table},
+    par,
+    source::{Bytes, CUT_OFF},
+};
+use std::{cell::RefCell, collections::VecDeque, sync::atomic::AtomicIsize};
 
 /// Sheets are not longer than this.
 const ROWS: usize = 1 << 20;
@@ -88,16 +94,27 @@ fn cell(grid: &mut Grid, column: usize, tag: &Tag, text: &[u8]) {
     }
 }
 
-fn sheet(x: &mut Xml) -> Grid {
-    let mut grid = Grid::default();
+/// What comes one after the other in the file.
+enum Part {
+    /// A sheet with this name begins.
+    Open(String),
+    Rows(Grid),
+    Close,
+}
+
+/// `left` is how many cells may be there only because they are repeated.
+fn parts(xml: &[u8], left: &AtomicIsize) -> Vec<Part> {
+    let (mut out, mut grid) = (Vec::new(), Grid::default());
     let (mut at, mut filled, mut times) = (0usize, false, 1);
+    let mut x = Xml::new(xml);
     while let Some(token) = x.next() {
         match token {
             Token::Open(t) => match t.name {
+                b"table" if !t.empty => out.push(Part::Open(t.text(b"name").unwrap_or_default())),
                 b"table-row" => (at, filled, times) = (0, false, t.number(b"number-rows-repeated").unwrap_or(1)),
                 b"table-cell" | b"covered-table-cell" => {
                     let count = t.number(b"number-columns-repeated").unwrap_or(1);
-                    let text = if t.empty { Vec::new() } else { text(x) };
+                    let text = if t.empty { Vec::new() } else { text(&mut x) };
                     if t.get(b"value-type").is_some() || !text.is_empty() {
                         filled = true;
                         (at..at.saturating_add(count).min(1 << 14)).for_each(|c| cell(&mut grid, c, &t, &text));
@@ -109,34 +126,139 @@ fn sheet(x: &mut Xml) -> Grid {
             },
             Token::Close(b"table-row") if filled => {
                 grid.end_row();
-                grid.repeat_row(times.clamp(1, ROWS) - 1);
+                grid.repeat_row(times.clamp(1, ROWS) - 1, left);
             }
             Token::Close(b"table-row") => grid.blank_row(),
-            Token::Close(b"table") => break,
+            Token::Close(b"table") => {
+                out.push(Part::Rows(std::mem::take(&mut grid)));
+                out.push(Part::Close);
+            }
             _ => {}
         }
     }
-    grid
+    out.push(Part::Rows(grid));
+    out
 }
 
-pub fn sheets(zip: &Zip, wanted: &[String]) -> Result<Vec<(String, Grid)>, String> {
-    if zip.read("META-INF/manifest.xml").is_ok_and(|m| m.windows(15).any(|w| w == b"encryption-data")) {
-        return Err("The file is protected with a password.".into());
+/// Goes through all sheets of a file.
+struct Reader<'a> {
+    xml: Pieces<'a>,
+    next: VecDeque<Part>,
+    ended: bool,
+}
+
+impl<'a> Reader<'a> {
+    fn new(content: &Bytes<'a>) -> Result<Self, String> {
+        Ok(Self { xml: Pieces::new(content, b"table-row")?, next: VecDeque::new(), ended: false })
     }
-    let xml = zip.read("content.xml")?;
-    let (mut x, mut out) = (Xml::new(&xml), Vec::new());
-    while let Some(t) = x.next() {
-        if let Token::Open(t) = t
-            && t.name == b"table"
-            && !t.empty
-        {
-            let (name, grid) = (t.text(b"name").unwrap_or_default(), sheet(&mut x));
-            if is_wanted(wanted, &name) {
-                out.push((name, grid));
+
+    fn part(&mut self) -> Result<Option<Part>, String> {
+        while self.next.is_empty() {
+            let Some(xml) = self.xml.next()? else {
+                let cut_off = self.xml.is_cut_off() && !std::mem::replace(&mut self.ended, true);
+                return Ok(cut_off.then(|| Part::Rows(Grid::note(CUT_OFF))));
+            };
+            let (pieces, left) = (xml::split(&xml, b"table-row"), AtomicIsize::new(MOST_CELLS));
+            for part in par::map(pieces.len(), |i| parts(pieces[i], &left)).into_iter().flatten() {
+                match (self.next.back_mut(), part) {
+                    (_, Part::Rows(g)) if g.is_empty() => {}
+                    (Some(Part::Rows(all)), Part::Rows(g)) => all.append(g),
+                    (_, part) => self.next.push_back(part),
+                }
+            }
+        }
+        Ok(self.next.pop_front())
+    }
+
+    /// Goes to the next sheet, and returns its name.
+    fn open(&mut self) -> Result<Option<String>, String> {
+        loop {
+            match self.part()? {
+                Some(Part::Open(name)) => return Ok(Some(name)),
+                Some(_) => {}
+                None => return Ok(None),
             }
         }
     }
-    Ok(out)
+}
+
+/// The sheet that a reader has reached.
+struct Current<'r, 'a> {
+    reader: &'r RefCell<Reader<'a>>,
+    ended: &'r RefCell<bool>,
+}
+
+impl Sheet for Current<'_, '_> {
+    fn next(&mut self) -> Result<Option<Grid>, String> {
+        let ended = &mut *self.ended.borrow_mut();
+        if !*ended && let Some(Part::Rows(g)) = self.reader.borrow_mut().part()? {
+            return Ok(Some(g));
+        }
+        *ended = true;
+        Ok(None)
+    }
+}
+
+/// One of the sheets, going by its number.
+struct Single<'a>(Reader<'a>, bool);
+
+impl<'a> Single<'a> {
+    fn new(content: &Bytes<'a>, number: usize) -> Result<Self, String> {
+        let mut reader = Reader::new(content)?;
+        for _ in 0..=number {
+            reader.open()?;
+        }
+        Ok(Self(reader, false))
+    }
+}
+
+impl Sheet for Single<'_> {
+    fn next(&mut self) -> Result<Option<Grid>, String> {
+        if !self.1
+            && let Some(Part::Rows(g)) = self.0.part()?
+        {
+            return Ok(Some(g));
+        }
+        self.1 = true;
+        Ok(None)
+    }
+}
+
+const SOURCE: &str = "OpenDocument sheet";
+
+/// One of the sheets, going by its number.
+pub fn table(content: &Bytes, number: usize, overrides: &Overrides) -> Result<Table, String> {
+    grid::table(&|| Ok(Box::new(Single::new(content, number)?)), false, SOURCE, overrides)
+}
+
+/// A sheet with its name, its number, and its table unless it was passed over.
+pub struct Found {
+    pub name: String,
+    pub number: usize,
+    pub table: Option<Result<Table, String>>,
+}
+
+/// The sheets in a file. All are in the same part of it, so the first `most` are loaded on the way.
+pub fn sheets<'a>(zip: &Zip<'a>, wanted: &[String], most: usize) -> Result<(Bytes<'a>, Vec<Found>), String> {
+    if zip.read("META-INF/manifest.xml").is_ok_and(|m| m.windows(15).any(|w| w == b"encryption-data")) {
+        return Err("The file is protected with a password.".into());
+    }
+    let content = zip.bytes("content.xml")?;
+    let (reader, mut out) = (RefCell::new(Reader::new(&content)?), Vec::new());
+    for number in 0.. {
+        let Some(name) = reader.borrow_mut().open()? else { break };
+        if !is_wanted(wanted, &name) {
+            continue;
+        }
+        let ended = RefCell::new(false);
+        let table = (out.len() < most).then(|| {
+            let again = || Ok(Box::new(Single::new(&content, number)?) as Box<dyn Sheet>);
+            let current = Box::new(Current { reader: &reader, ended: &ended });
+            grid::table_from(current, &again, false, SOURCE, &Overrides::default())
+        });
+        out.push(Found { name, number, table });
+    }
+    Ok((content, out))
 }
 
 #[cfg(test)]

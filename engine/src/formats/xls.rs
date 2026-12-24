@@ -3,11 +3,14 @@
 use super::{
     cut::Cut,
     excel::{self, Look},
-    grid::Grid,
+    grid::{Grid, Sheet, Strings},
     is_wanted,
 };
-use crate::csv;
-use std::collections::HashMap;
+use crate::{
+    csv,
+    source::{Bytes, Source, Stream},
+};
+use std::{borrow::Cow, collections::HashMap, io};
 
 const DAMAGED: &str = "The workbook is damaged or incomplete.";
 
@@ -17,28 +20,74 @@ const DAMAGED: &str = "The workbook is damaged or incomplete.";
 const LAST: u32 = 0xffff_fffa;
 
 struct Storage<'a> {
-    data: &'a [u8],
+    data: Bytes<'a>,
     /// Bytes in a sector.
     size: usize,
     /// The next sector for each one.
     next: Vec<u32>,
 }
 
-impl<'a> Storage<'a> {
-    fn sector(&self, i: u32) -> Option<&'a [u8]> {
-        let at = (i as usize).checked_add(1)?.checked_mul(self.size)?;
-        // The last one may be cut off.
-        self.data.get(at..at.checked_add(self.size)?.min(self.data.len()))
+/// The sectors of a stream, one after the other.
+struct Chain<'a> {
+    data: Bytes<'a>,
+    /// Where each part begins in the stream, and where it is in the file.
+    parts: Vec<(u64, u64)>,
+    size: u64,
+}
+
+impl Source for Chain<'_> {
+    fn size(&self) -> u64 {
+        self.size
     }
 
-    fn chain(&self, first: u32) -> Vec<u8> {
-        let (mut out, mut i) = (Vec::new(), first);
+    fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>> {
+        let mut out = Vec::with_capacity(n);
+        let first = self.parts.partition_point(|p| p.0 <= at).saturating_sub(1);
+        for (i, (start, place)) in self.parts.iter().enumerate().skip(first) {
+            let end = self.parts.get(i + 1).map_or(self.size, |p| p.0).min(self.size);
+            let from = at + out.len() as u64;
+            if out.len() == n || from < *start || from >= end {
+                break;
+            }
+            let size = (end - from).min((n - out.len()) as u64) as usize;
+            let read = self.data.read(place + from - start, size).map_err(io::Error::other)?;
+            out.extend_from_slice(&read);
+            if read.len() < size {
+                break;
+            }
+        }
+        Ok(Cow::Owned(out))
+    }
+}
+
+impl<'a> Storage<'a> {
+    /// Where a sector is, and how much there is of it: the last one may be cut off.
+    fn place(&self, i: u32) -> Option<(u64, u64)> {
+        let at = (i as u64 + 1) * self.size as u64;
+        Some((at, self.data.size().checked_sub(at)?.min(self.size as u64)))
+    }
+
+    fn sector(&self, i: u32) -> Option<Vec<u8>> {
+        let (at, n) = self.place(i)?;
+        self.data.read(at, n as usize).ok().map(Cow::into_owned)
+    }
+
+    fn chain(&self, first: u32) -> Chain<'a> {
+        let (mut parts, mut size, mut i): (Vec<(u64, u64)>, _, _) = (Vec::new(), 0, first);
         for _ in 0..=self.next.len() {
-            let Some(s) = Some(i).filter(|i| *i < LAST).and_then(|i| self.sector(i)) else { break };
-            out.extend_from_slice(s);
+            let Some((at, n)) = Some(i).filter(|i| *i < LAST).and_then(|i| self.place(i)) else { break };
+            // Mostly the next one follows in the file, too.
+            if parts.last().is_none_or(|(start, place)| place + (size - start) != at) {
+                parts.push((size, at));
+            }
+            size += n;
             i = self.next.get(i as usize).copied().unwrap_or(LAST);
         }
-        out
+        Chain { data: self.data.clone(), parts, size }
+    }
+
+    fn whole(&self, first: u32) -> Option<Vec<u8>> {
+        Bytes::own(self.chain(first)).whole(None, &mut Vec::new()).ok()
     }
 }
 
@@ -47,22 +96,24 @@ fn numbers(b: &[u8]) -> impl Iterator<Item = u32> + '_ {
 }
 
 /// The content of the first stream with one of these names.
-fn stream(data: &[u8], names: &[&str]) -> Option<Vec<u8>> {
-    let field = |at: usize| Cut::at(data, at)?.u32();
-    let size = 1usize << Cut::at(data, 30)?.u16().filter(|s| (7..=16).contains(s))?;
-    let mut fs = Storage { data, size, next: Vec::new() };
+fn stream<'a>(data: &Bytes<'a>, names: &[&str]) -> Option<Bytes<'a>> {
+    let head = data.exact(0, 512).ok()??;
+    let field = |at: usize| Cut::at(&head, at)?.u32();
+    let size = 1usize << Cut::at(&head, 30)?.u16().filter(|s| (7..=16).contains(s))?;
+    let mut fs = Storage { data: data.clone(), size, next: Vec::new() };
+    let most = (data.size() / size as u64) as usize;
     // The first sectors of the table are listed in the header, and others in a chain.
-    let mut table: Vec<u32> = numbers(data.get(76..512)?).collect();
+    let mut table: Vec<u32> = numbers(&head[76..512]).collect();
     let mut more = field(68)?;
-    for _ in 0..data.len() / size {
+    for _ in 0..most {
         let Some(s) = Some(more).filter(|i| *i < LAST).and_then(|i| fs.sector(i)) else { break };
-        table.extend(numbers(s));
+        table.extend(numbers(&s));
         more = table.pop()?;
     }
     let sectors = table.into_iter().filter(|i| *i < LAST).filter_map(|i| fs.sector(i));
-    fs.next = sectors.take(data.len() / size + 1).flat_map(numbers).collect();
+    fs.next = sectors.take(most + 1).flat_map(|s| numbers(&s).collect::<Vec<_>>()).collect();
 
-    let folder = fs.chain(field(48)?);
+    let folder = fs.whole(field(48)?)?;
     let mut small = None;
     let mut found = None;
     for e in folder.as_chunks::<128>().0 {
@@ -81,19 +132,18 @@ fn stream(data: &[u8], names: &[&str]) -> Option<Vec<u8>> {
         }
     }
     let (first, len) = found?;
-    let mut out = if len < field(56)? as usize {
+    let chain = if len < field(56)? as usize {
         // Small streams share the sectors of another one.
-        let size = 1usize << Cut::at(data, 32)?.u16().filter(|s| (4..=16).contains(s))?;
+        let size = 1usize << Cut::at(&head, 32)?.u16().filter(|s| (4..=16).contains(s))?;
         // Its first sector has no header before it.
         let mut content = vec![0; size];
-        content.extend(fs.chain(small?));
-        let next = numbers(&fs.chain(field(60)?)).collect();
-        Storage { data: &content, size, next }.chain(first)
+        content.extend(fs.whole(small?)?);
+        let next = numbers(&fs.whole(field(60)?)?).collect();
+        Storage { data: Bytes::own(content), size, next }.chain(first)
     } else {
         fs.chain(first)
     };
-    out.truncate(len);
-    Some(out)
+    Some(Bytes::own(chain).part(0, len as u64))
 }
 
 // ---------------------------------------------------------------- records
@@ -103,14 +153,35 @@ struct Record<'a> {
     data: &'a [u8],
 }
 
-fn records(data: &[u8]) -> impl Iterator<Item = Record<'_>> {
-    let mut c = Cut(data);
-    std::iter::from_fn(move || {
-        let (id, n) = (c.u16()?, c.u16()?);
+struct Records<'a> {
+    stream: Stream<'a>,
+    data: Vec<u8>,
+    at: usize,
+}
+
+impl<'a> Records<'a> {
+    fn new(data: &Bytes<'a>, at: u64) -> Result<Self, String> {
+        Ok(Self { stream: data.stream_at(at)?, data: Vec::new(), at: 0 })
+    }
+
+    /// The next `n` bytes, or fewer at the end.
+    fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        if self.data.len() - self.at < n {
+            self.data.drain(..self.at);
+            self.at = 0;
+            self.stream.fill(&mut self.data, 1 << 20)?;
+        }
+        let from = self.at;
+        self.at = (from + n).min(self.data.len());
+        Ok(&self.data[from..self.at])
+    }
+
+    fn next(&mut self) -> Result<Option<Record<'_>>, String> {
+        let mut head = Cut(self.take(4)?);
+        let (Some(id), Some(n)) = (head.u16(), head.u16()) else { return Ok(None) };
         // The last record may be cut off.
-        let n = (n as usize).min(c.0.len());
-        Some(Record { id, data: c.take(n)? })
-    })
+        Ok(Some(Record { id, data: self.take(n as usize)? }))
+    }
 }
 
 /// Text that may go on in the following records.
@@ -182,22 +253,49 @@ fn packed(v: u32) -> f64 {
     if v & 1 > 0 { n / 100.0 } else { n }
 }
 
-#[derive(Default)]
-struct Book {
-    strings: Vec<Vec<u8>>,
+/// What all sheets of a workbook have in common.
+pub struct Book<'a> {
+    data: Bytes<'a>,
+    letters: Letters,
+    strings: Strings,
     formats: Vec<u32>,
     codes: HashMap<u32, String>,
     from_1904: bool,
 }
 
+#[derive(Clone, Copy)]
 enum Value {
     Number(f64, Look),
-    Text(Vec<u8>),
+    /// The number of a text that all sheets share.
+    Shared(u32),
+    /// The same for texts of its own.
+    Text(u32),
 }
 
-/// The cells of the sheet at the start of `data`.
-fn sheet(data: &[u8], book: &Book, letters: Letters) -> Grid {
+/// The cells of a sheet, with their rows and columns.
+pub struct Cells<'b> {
+    book: &'b Book<'b>,
+    cells: Vec<((u16, u16), Value)>,
+    texts: Strings,
+    at: usize,
+}
+
+impl<'b> Cells<'b> {
+    /// Those of the sheet that starts at `at`.
+    pub fn new(book: &'b Book<'b>, at: u64) -> Result<Self, String> {
+        let (cells, texts) = sheet(book, at)?;
+        Ok(Self { book, cells, texts, at: 0 })
+    }
+}
+
+fn sheet(book: &Book, at: u64) -> Result<(Vec<((u16, u16), Value)>, Strings), String> {
+    let letters = book.letters;
     let mut cells: Vec<((u16, u16), Value)> = Vec::new();
+    let mut texts = Strings::default();
+    let mut text = |t: &[u8]| {
+        texts.push(t);
+        Value::Text(texts.len() as u32 - 1)
+    };
     // The cell with a formula whose text comes next.
     let mut waiting = None;
     let mut depth = 0;
@@ -205,7 +303,8 @@ fn sheet(data: &[u8], book: &Book, letters: Letters) -> Grid {
         let id = book.formats.get(xf as usize).copied().unwrap_or(0);
         Look::new(id, book.codes.get(&id).map(String::as_str))
     };
-    for r in records(data) {
+    let mut records = Records::new(&book.data, at)?;
+    while let Some(r) = records.next()? {
         // A chart in the sheet has its own beginning and end.
         match r.id {
             0x809 => depth += 1,
@@ -220,7 +319,7 @@ fn sheet(data: &[u8], book: &Book, letters: Letters) -> Grid {
         let mut c = Cut(r.data);
         let mut read = || {
             if r.id == 0x207 {
-                cells.push((waiting.take()?, Value::Text(letters.read(&mut c, false)?)));
+                cells.push((waiting.take()?, text(&letters.read(&mut c, false)?)));
                 return Some(());
             }
             if !matches!(r.id, 0x06 | 0x203 | 0x27e | 0xbd | 0xfd | 0x204 | 0xd6 | 0x205) {
@@ -238,12 +337,12 @@ fn sheet(data: &[u8], book: &Book, letters: Letters) -> Grid {
                 return Some(());
             }
             let xf = c.u16()?;
-            let flag = |v: u8| Value::Text(if v == 0 { b"false".to_vec() } else { b"true".to_vec() });
+            let mut flag = |v: u8| text(if v == 0 { b"false" } else { b"true" });
             let value = match r.id {
                 0x203 => Value::Number(c.f64()?, look(xf)),
                 0x27e => Value::Number(packed(c.u32()?), look(xf)),
-                0xfd => Value::Text(book.strings.get(c.size()?)?.clone()),
-                0x204 | 0xd6 => Value::Text(letters.read(&mut c, false)?),
+                0xfd => Value::Shared(c.u32()?),
+                0x204 | 0xd6 => text(&letters.read(&mut c, false)?),
                 0x205 => {
                     let (v, is_error) = (c.u8()?, c.u8()?);
                     if is_error > 0 {
@@ -266,77 +365,90 @@ fn sheet(data: &[u8], book: &Book, letters: Letters) -> Grid {
         };
         read();
     }
-    cells.sort_by_key(|c| c.0);
-    let (mut grid, mut last) = (Grid::default(), None);
-    for ((row, column), value) in &cells {
-        if let Some(last) = last.filter(|l| l != row) {
-            grid.end_row();
-            if *row > last + 1 {
-                grid.blank_row();
+    if !cells.is_sorted_by_key(|c| c.0) {
+        cells.sort_by_key(|c| c.0);
+    }
+    Ok((cells, texts))
+}
+
+impl Sheet for Cells<'_> {
+    fn next(&mut self) -> Result<Option<Grid>, String> {
+        let (mut grid, book) = (Grid::default(), self.book);
+        while let Some(((row, column), value)) = self.cells.get(self.at) {
+            let column = *column as usize;
+            match value {
+                Value::Number(v, look) => excel::number(&mut grid, column, *v, None, *look, book.from_1904),
+                Value::Shared(i) => grid.cell(column, book.strings.get(*i as usize).unwrap_or_default()),
+                Value::Text(i) => grid.cell(column, self.texts.get(*i as usize).unwrap_or_default()),
             }
-        }
-        last = Some(*row);
-        match value {
-            Value::Number(v, look) => excel::number(&mut grid, *column as usize, *v, None, *look, book.from_1904),
-            Value::Text(t) => grid.cell(*column as usize, t),
-        }
-    }
-    grid.end_row();
-    grid
-}
-
-pub fn sheets(data: &[u8], wanted: &[String]) -> Result<Vec<(String, Grid)>, String> {
-    if stream(data, &["EncryptedPackage"]).is_some() {
-        return Err("The workbook is protected with a password.".into());
-    }
-    let book = stream(data, &["Workbook", "Book"]).ok_or("This is not a workbook, or it is damaged.")?;
-    read(&book, wanted)
-}
-
-fn read(data: &[u8], wanted: &[String]) -> Result<Vec<(String, Grid)>, String> {
-    let version = records(data).next().filter(|r| r.id == 0x809).and_then(|r| Cut(r.data).u16()).ok_or(DAMAGED)?;
-    let letters = Letters { wide: version == 0x600 };
-    let (mut book, mut list) = (Book::default(), Vec::new());
-    let mut all = records(data).peekable();
-    while let Some(r) = all.next() {
-        let mut c = Cut(r.data);
-        match r.id {
-            0x0a => break,
-            0x2f => return Err("The workbook is protected with a password.".into()),
-            0x22 => book.from_1904 = c.u16() == Some(1),
-            0x41e => {
-                if let (Some(id), Some(code)) = (c.u16(), letters.read(&mut c, !letters.wide)) {
-                    book.codes.insert(id as u32, String::from_utf8_lossy(&code).into_owned());
+            self.at += 1;
+            let next = self.cells.get(self.at).map(|c| c.0.0);
+            if next != Some(*row) {
+                grid.end_row();
+                if next.is_some_and(|n| n > *row + 1) {
+                    grid.blank_row();
+                }
+                if grid.is_full() {
+                    break;
                 }
             }
-            0xe0 => book.formats.extend(c.u16().and_then(|_| c.u16()).map(u32::from)),
+        }
+        Ok((!grid.is_empty()).then_some(grid))
+    }
+}
+
+/// The workbook with the names of its visible sheets and where they start. `wanted` limits it to some of them.
+pub fn sheets<'a>(data: &Bytes<'a>, wanted: &[String]) -> Result<(Book<'a>, Vec<(String, u64)>), String> {
+    const PROTECTED: &str = "The workbook is protected with a password.";
+    if stream(data, &["EncryptedPackage"]).is_some() {
+        return Err(PROTECTED.into());
+    }
+    let data = stream(data, &["Workbook", "Book"]).ok_or("This is not a workbook, or it is damaged.")?;
+    let version = Records::new(&data, 0)?.next()?.filter(|r| r.id == 0x809).and_then(|r| Cut(r.data).u16());
+    let letters = Letters { wide: version.ok_or(DAMAGED)? == 0x600 };
+    let (mut formats, mut codes, mut from_1904) = (Vec::new(), HashMap::new(), false);
+    // The texts, which go on in the records after them.
+    let (mut shared, mut goes_on): (Vec<Vec<u8>>, bool) = (Vec::new(), false);
+    let (mut list, mut all) = (Vec::new(), Records::new(&data, 0)?);
+    while let Some(r) = all.next()? {
+        let mut c = Cut(r.data);
+        goes_on &= r.id == 0x3c;
+        match r.id {
+            0x0a => break,
+            0x2f => return Err(PROTECTED.into()),
+            0x22 => from_1904 = c.u16() == Some(1),
+            0x41e => {
+                if let (Some(id), Some(code)) = (c.u16(), letters.read(&mut c, !letters.wide)) {
+                    codes.insert(id as u32, String::from_utf8_lossy(&code).into_owned());
+                }
+            }
+            0xe0 => formats.extend(c.u16().and_then(|_| c.u16()).map(u32::from)),
             0x85 => {
-                let (at, hidden, kind) = (c.size(), c.u8(), c.u8());
+                let (at, hidden, kind) = (c.u32(), c.u8(), c.u8());
                 let name = letters.read(&mut c, true).unwrap_or_default();
                 if let (Some(at), Some(0), Some(0)) = (at, hidden.map(|h| h & 3), kind) {
-                    list.push((String::from_utf8_lossy(&name).into_owned(), at));
+                    list.push((String::from_utf8_lossy(&name).into_owned(), at as u64));
                 }
             }
             0xfc => {
-                let mut next = Vec::new();
-                while let Some(r) = all.next_if(|r| r.id == 0x3c) {
-                    next.push(r.data);
-                }
                 c.take(8);
-                let mut parts = Parts { now: c, next: next.into_iter() };
-                let mut one = || {
-                    parts.fill()?;
-                    let n = parts.now.u16()?;
-                    parts.string(n as usize)
-                };
-                book.strings.extend(std::iter::from_fn(&mut one));
+                (shared, goes_on) = (vec![c.0.to_vec()], true);
             }
+            0x3c if goes_on => shared.push(r.data.to_vec()),
             _ => {}
         }
     }
+    let next: Vec<&[u8]> = shared.iter().map(Vec::as_slice).collect();
+    let mut parts = Parts { now: Cut(&[]), next: next.into_iter() };
+    let mut one = || {
+        parts.fill()?;
+        let n = parts.now.u16()?;
+        parts.string(n as usize)
+    };
+    let mut strings = Strings::default();
+    std::iter::from_fn(&mut one).for_each(|s| strings.push(&s));
     list.retain(|(name, _)| is_wanted(wanted, name));
-    let grid = |(name, at): (String, usize)| (name, sheet(data.get(at..).unwrap_or_default(), &book, letters));
-    Ok(list.into_iter().map(grid).collect())
+    Ok((Book { data, letters, strings, formats, codes, from_1904 }, list))
 }
 
 #[cfg(test)]

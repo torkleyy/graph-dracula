@@ -8,13 +8,16 @@ mod json;
 mod ods;
 mod parquet;
 mod typed;
-mod unpack;
+pub(crate) mod unpack;
 mod xls;
 mod xml;
 
-use crate::csv::{self, Overrides, Table};
-use grid::Grid;
-use std::borrow::Cow;
+use crate::{
+    csv::{self, Overrides, Table},
+    source::{Bytes, Packing, Source},
+};
+use grid::Sheet;
+use std::sync::{Arc, Mutex};
 use unpack::Zip;
 
 pub(crate) use {json::fields, typed::decimals};
@@ -29,11 +32,16 @@ pub const ENDINGS: [&str; 20] = [
 pub const MOST: usize = 30;
 
 enum Content<'a> {
-    Text(Cow<'a, [u8]>),
-    /// Cells, and what kind of file they are from.
-    Cells(Grid, &'static str),
-    Parquet(Cow<'a, [u8]>),
-    Arrow(Cow<'a, [u8]>),
+    Text(Bytes<'a>),
+    Json(Bytes<'a>, json::Shape),
+    /// The cells of a sheet, and what it shares with others.
+    Excel(Arc<excel::Book>, Bytes<'a>),
+    /// The same with the place where it starts.
+    OldExcel(Arc<xls::Book<'a>>, u64),
+    /// All sheets, and the number of the one.
+    OpenDocument(Bytes<'a>, usize),
+    Parquet(Bytes<'a>),
+    Arrow(Bytes<'a>),
 }
 
 /// One of the tables in a file.
@@ -43,19 +51,37 @@ pub struct Part<'a> {
     /// The name of the file it was in before it was packed.
     pub file: String,
     content: Content<'a>,
+    /// The table with the default settings, if it was loaded on the way.
+    ready: Mutex<Option<Result<Table, String>>>,
     notes: Vec<String>,
 }
 
-impl Part<'_> {
+impl<'a> Part<'a> {
+    fn new(name: Option<String>, file: &str, content: Content<'a>) -> Self {
+        Self { name, file: file.to_owned(), content, ready: Mutex::default(), notes: Vec::new() }
+    }
+
     /// Whether the file itself is the text of the table.
     pub fn is_plain(&self) -> bool {
-        matches!(&self.content, Content::Text(Cow::Borrowed(_)))
+        matches!(&self.content, Content::Text(b) if b.is_file())
     }
 
     pub fn load(&self, overrides: &Overrides) -> Result<Table, String> {
+        const EXCEL: &str = "Excel workbook";
+        let ready = self.ready.lock().unwrap().take().filter(|_| overrides.is_empty());
         let mut table = match &self.content {
-            Content::Text(b) => csv::load(b, overrides),
-            Content::Cells(g, source) => g.table(source, overrides),
+            _ if ready.is_some() => ready.unwrap_or(Err(String::new())),
+            Content::Text(b) => csv::load_file(b, overrides),
+            Content::Json(b, shape) => json::table(b, shape, overrides),
+            Content::Excel(book, xml) => {
+                let open = || Ok(Box::new(excel::Cells::new(xml, book)?) as Box<dyn Sheet>);
+                grid::table(&open, false, EXCEL, overrides)
+            }
+            Content::OldExcel(book, at) => {
+                let open = || Ok(Box::new(xls::Cells::new(book, *at)?) as Box<dyn Sheet>);
+                grid::table(&open, false, EXCEL, overrides)
+            }
+            Content::OpenDocument(b, number) => ods::table(b, *number, overrides),
             Content::Parquet(b) => parquet::load(b).map(|t| scaled(t, overrides)),
             Content::Arrow(b) => arrow::load(b).map(|t| scaled(t, overrides)),
         }?;
@@ -77,69 +103,57 @@ fn is_wanted(wanted: &[String], name: &str) -> bool {
 /// Finds the tables in a file, or only the `wanted` ones. An archive is read until there are more than `most`.
 fn open<'a>(
     file: &str,
-    bytes: Cow<'a, [u8]>,
+    bytes: Bytes<'a>,
     wanted: &[String],
     most: usize,
     depth: usize,
 ) -> Result<Vec<Part<'a>>, String> {
-    let one = |content| Ok(vec![Part { name: None, file: file.to_owned(), content, notes: Vec::new() }]);
-    let sheets = |sheets: Vec<(String, Grid)>, source| {
-        let part = |(name, grid)| {
-            let content = Content::Cells(grid, source);
-            Part { name: Some(name), file: file.to_owned(), content, notes: Vec::new() }
-        };
-        Ok(sheets.into_iter().map(part).collect())
-    };
-    let packed =
-        matches!(&*bytes, [0x1f, 0x8b, ..] | [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..]);
-    if packed && depth < 4 {
+    let one = |content| Ok(vec![Part::new(None, file, content)]);
+    // Some kinds can only be read if every part of them is within reach.
+    let anywhere = |bytes: Bytes<'a>, content: &dyn Fn(Bytes<'a>) -> Result<Vec<Part<'a>>, String>| {
         let mut notes = Vec::new();
-        let content =
-            if bytes[0] == 0x1f { unpack::gzip(&bytes, &mut notes) } else { unpack::zstd(&bytes, &mut notes) }?;
+        let mut parts = content(bytes.anywhere(&mut notes)?)?;
+        parts.iter_mut().for_each(|p| p.notes.extend(notes.iter().cloned()));
+        Ok(parts)
+    };
+    let head = bytes.head(4096)?;
+    let packing = match head[..] {
+        [0x1f, 0x8b, ..] => Some(Packing::Gzip),
+        [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => Some(Packing::Zstd),
+        _ => None,
+    };
+    if let Some(packing) = packing.filter(|_| depth < 4) {
         let inner = [".gz", ".gzip", ".zst", ".zstd"].iter().find_map(|e| {
             let start = file.len().checked_sub(e.len())?;
             file.get(start..)?.eq_ignore_ascii_case(e).then(|| &file[..start])
         });
-        let mut parts = open(inner.unwrap_or(file), Cow::Owned(content), wanted, most, depth + 1)?;
-        parts.iter_mut().for_each(|p| p.notes.extend(notes.iter().cloned()));
-        return Ok(parts);
+        return open(inner.unwrap_or(file), bytes.unpacked(packing), wanted, most, depth + 1);
     }
-    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
-        let zip = Zip::open(&bytes)?;
-        if let Some(main) = excel::main_part(&zip) {
-            return if main.ends_with(".bin") {
-                Err("This is a binary Excel workbook. Save it as .xlsx to open it here.".into())
-            } else if main.starts_with("word/") || main.starts_with("ppt/") {
-                Err("This is an office document without tables of data.".into())
-            } else {
-                sheets(excel::sheets(&zip, &main, wanted)?, "Excel workbook")
-            };
-        }
-        if zip.has("content.xml") && zip.has("mimetype") {
-            return sheets(ods::sheets(&zip, wanted)?, "OpenDocument sheet");
-        }
-        if zip.has("Index/Document.iwa") || zip.has("Index.zip") {
-            return Err("This is an Apple Numbers document. Export it as Excel or CSV to open it here.".into());
-        }
-        return archive(&zip, wanted, most, depth);
+    if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
+        return anywhere(bytes, &|bytes| zipped(file, &Zip::open(bytes)?, wanted, most, depth));
     }
-    if bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
-        return sheets(xls::sheets(&bytes, wanted)?, "Excel workbook");
+    if head.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
+        return anywhere(bytes, &|bytes| {
+            let (book, sheets) = xls::sheets(&bytes, wanted)?;
+            let book = Arc::new(book);
+            let part = |(name, at)| Part::new(Some(name), file, Content::OldExcel(book.clone(), at));
+            Ok(sheets.into_iter().map(part).collect())
+        });
     }
-    if bytes.starts_with(b"PAR1") || bytes.starts_with(b"PARE") {
-        return one(Content::Parquet(bytes));
+    if head.starts_with(b"PAR1") || head.starts_with(b"PARE") {
+        return anywhere(bytes, &|bytes| one(Content::Parquet(bytes)));
     }
-    if bytes.starts_with(b"ARROW1") || is_stream(&bytes) {
-        return one(Content::Arrow(bytes));
+    if head.starts_with(b"ARROW1") || is_stream(&head) {
+        return anywhere(bytes, &|bytes| one(Content::Arrow(bytes)));
     }
-    if let Some(what) = foreign(&bytes) {
+    if let Some(what) = foreign(&head) {
         return Err(format!("This is {what}, which Graph Dracula cannot read."));
     }
-    let head = &bytes[..bytes.len().min(1000)];
-    let first = csv::decode(head).0.iter().copied().find(|c| !c.is_ascii_whitespace() && *c != 0x1e);
+    let start = &head[..head.len().min(1000)];
+    let first = csv::decode(start).0.iter().copied().find(|c| !c.is_ascii_whitespace() && *c != 0x1e);
     if matches!(first, Some(b'{' | b'[')) {
-        match json::load(&csv::decode(&bytes).0) {
-            Some(grid) => return one(Content::Cells(grid, "JSON")),
+        match json::open(&bytes)? {
+            Some(shape) => return one(Content::Json(bytes, shape)),
             None if file.to_lowercase().contains("json") => return Err("The JSON in this file is damaged.".into()),
             None => {}
         }
@@ -147,8 +161,41 @@ fn open<'a>(
     one(Content::Text(bytes))
 }
 
+/// The tables in an office file or an archive.
+fn zipped<'a>(
+    file: &str,
+    zip: &Zip<'a>,
+    wanted: &[String],
+    most: usize,
+    depth: usize,
+) -> Result<Vec<Part<'a>>, String> {
+    if let Some(main) = excel::main_part(zip) {
+        if main.ends_with(".bin") {
+            return Err("This is a binary Excel workbook. Save it as .xlsx to open it here.".into());
+        } else if main.starts_with("word/") || main.starts_with("ppt/") {
+            return Err("This is an office document without tables of data.".into());
+        }
+        let (book, sheets) = excel::sheets(zip, &main, wanted)?;
+        let book = Arc::new(book);
+        let part = |(name, xml)| Part::new(Some(name), file, Content::Excel(book.clone(), xml));
+        return Ok(sheets.into_iter().map(part).collect());
+    }
+    if zip.has("content.xml") && zip.has("mimetype") {
+        let (content, sheets) = ods::sheets(zip, wanted, most)?;
+        let part = |s: ods::Found| Part {
+            ready: Mutex::new(s.table),
+            ..Part::new(Some(s.name), file, Content::OpenDocument(content.clone(), s.number))
+        };
+        return Ok(sheets.into_iter().map(part).collect());
+    }
+    if zip.has("Index/Document.iwa") || zip.has("Index.zip") {
+        return Err("This is an Apple Numbers document. Export it as Excel or CSV to open it here.".into());
+    }
+    archive(zip, wanted, most, depth)
+}
+
 /// The files in an archive that have a table.
-fn archive<'a>(zip: &Zip, wanted: &[String], most: usize, depth: usize) -> Result<Vec<Part<'a>>, String> {
+fn archive<'a>(zip: &Zip<'a>, wanted: &[String], most: usize, depth: usize) -> Result<Vec<Part<'a>>, String> {
     if depth >= 4 {
         return Err("There are too many archives in each other.".into());
     }
@@ -160,7 +207,7 @@ fn archive<'a>(zip: &Zip, wanted: &[String], most: usize, depth: usize) -> Resul
     let (mut out, mut error) = (Vec::new(), None);
     for name in names {
         let file = name.rsplit('/').next().unwrap_or(name);
-        match zip.read(name).and_then(|b| open(file, Cow::Owned(b), &within(name), most, depth + 1)) {
+        match zip.bytes(name).and_then(|b| open(file, b, &within(name), most, depth + 1)) {
             Ok(parts) => out.extend(parts.into_iter().map(|p| {
                 let name = p.name.as_ref().map_or(name.to_owned(), |sheet| format!("{name}/{sheet}"));
                 Part { name: Some(name), ..p }
@@ -186,13 +233,14 @@ pub struct Tables<'a> {
 }
 
 /// Loads all tables of a file up to `most`, or only the `wanted` ones.
-pub fn tables<'a>(file: &str, bytes: &'a [u8], wanted: &[String], most: usize) -> Result<Tables<'a>, String> {
+pub fn tables<'a>(file: &str, source: &'a dyn Source, wanted: &[String], most: usize) -> Result<Tables<'a>, String> {
+    let bytes = Bytes::new(source);
     let (mut list, mut poor, mut error) = (Vec::new(), Vec::new(), None);
-    let mut found = open(file, Cow::Borrowed(bytes), wanted, most, 0)?;
+    let mut found = open(file, bytes.clone(), wanted, most, 0)?;
     let mut notes = Vec::new();
     if found.is_empty() && !wanted.is_empty() {
         // A single sheet may have another name now.
-        found = open(file, Cow::Borrowed(bytes), &[], most, 0)?;
+        found = open(file, bytes, &[], most, 0)?;
         if found.len() != 1 {
             return Err(format!("The file no longer has “{}”.", wanted.join("”, “")));
         }
@@ -278,7 +326,7 @@ mod tests {
     }
 
     fn open(file: &str, bytes: &[u8]) -> Vec<(Option<String>, Table)> {
-        let found = tables(file, bytes, &[], MOST).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let found = tables(file, &bytes, &[], MOST).unwrap_or_else(|e| panic!("{file}: {e}"));
         found.list.into_iter().map(|(p, t)| (p.name, t)).collect()
     }
 
@@ -346,6 +394,11 @@ mod tests {
             check(file, &found[0].1);
             // The name does not matter.
             check(file, &open("unknown", &read(file))[0].1);
+            // Neither does how much of the file is in the memory.
+            for size in [600, 2000] {
+                let found = crate::source::tests::with_blocks(size, || open(file, &read(file)));
+                check(&format!("{file} in blocks of {size}"), &found[0].1);
+            }
         }
     }
 
@@ -395,11 +448,11 @@ mod tests {
 
     #[test]
     fn other_files_are_named() {
-        let fails = |b: &[u8]| tables("x", b, &[], MOST).err().unwrap();
+        let fails = |b: &[u8]| tables("x", &b, &[], MOST).err().unwrap();
         assert!(fails(b"\x89HDF\r\n\x1a\n\0\0").contains("HDF5"));
         assert!(fails(b"PK\x05\x06").contains("damaged"));
         assert!(fails(b"PAR1").contains("damaged"));
-        assert!(tables("x.json", b"{\"a\":", &[], MOST).err().unwrap().contains("JSON"));
+        assert!(tables("x.json", &&b"{\"a\":"[..], &[], MOST).err().unwrap().contains("JSON"));
     }
 
     /// Damaged files may give errors or odd values, but nothing worse.

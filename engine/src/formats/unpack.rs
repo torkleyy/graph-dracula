@@ -1,35 +1,51 @@
 //! Compressed data and ZIP archives.
 
 use super::cut::Cut;
-use std::io::Read;
+use crate::source::{Bytes, Packing};
+use std::io::{Chain, Cursor, Read};
 
 /// More than a file can sensibly expand to, against sizes that are made up.
 const MOST: usize = 1100;
 
-/// Reads until the end, or up to where the data is damaged. That is an error only if nothing was read before.
-fn all(mut from: impl Read, notes: &mut Vec<String>) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    match from.read_to_end(&mut out) {
-        Err(_) if out.is_empty() => Err("The compressed data is damaged.".into()),
-        Err(_) => {
-            notes.push("The compressed file is damaged or incomplete, so the end is missing".into());
-            Ok(out)
+/// The frames of a zstd file, one after the other.
+pub struct Frames<R: Read> {
+    rest: Option<R>,
+    frame: Option<Box<Frame<R>>>,
+}
+
+type Frame<R> = ruzstd::decoding::StreamingDecoder<Chain<Cursor<[u8; 4]>, R>, ruzstd::decoding::FrameDecoder>;
+
+impl<R: Read> Frames<R> {
+    pub fn new(from: R) -> Self {
+        Self { rest: Some(from), frame: None }
+    }
+
+    /// Passes over frames with something else than data. The rest is gone at the end.
+    fn open(&mut self) -> std::io::Result<()> {
+        while let Some(mut from) = self.rest.take() {
+            let (mut magic, mut n) = ([0; 4], 0);
+            while n < 4 {
+                match from.read(&mut magic[n..])? {
+                    0 => return Ok(()),
+                    more => n += more,
+                }
+            }
+            if u32::from_le_bytes(magic) >> 4 == 0x0184_D2A5 {
+                let mut size = [0; 4];
+                from.read_exact(&mut size)?;
+                std::io::copy(&mut from.by_ref().take(u32::from_le_bytes(size) as u64), &mut std::io::sink())?;
+                self.rest = Some(from);
+                continue;
+            }
+            let new = ruzstd::decoding::StreamingDecoder::new(Cursor::new(magic).chain(from));
+            self.frame = Some(Box::new(new.map_err(std::io::Error::other)?));
+            break;
         }
-        Ok(_) => Ok(out),
+        Ok(())
     }
 }
 
-pub fn gzip(data: &[u8], notes: &mut Vec<String>) -> Result<Vec<u8>, String> {
-    all(flate2::bufread::MultiGzDecoder::new(data), notes)
-}
-
-/// The frames of a zstd file, one after the other.
-struct Frames<'a> {
-    rest: &'a [u8],
-    frame: Option<Box<ruzstd::decoding::StreamingDecoder<&'a [u8], ruzstd::decoding::FrameDecoder>>>,
-}
-
-impl Read for Frames<'_> {
+impl<R: Read> Read for Frames<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         loop {
             if let Some(f) = &mut self.frame {
@@ -37,45 +53,26 @@ impl Read for Frames<'_> {
                 if n > 0 || out.is_empty() {
                     return Ok(n);
                 }
-                self.rest = self.frame.take().map_or(self.rest, |f| f.into_inner());
+                self.rest = self.frame.take().map(|f| f.into_inner().into_inner().1);
             }
-            let mut c = Cut(self.rest);
-            match c.u32() {
-                None => return Ok(0),
-                // A frame with something else than data.
-                Some(magic) if magic >> 4 == 0x0184_D2A5 => {
-                    let skipped = c.size().and_then(|n| c.take(n));
-                    self.rest = if skipped.is_some() { c.0 } else { &[] };
-                }
-                Some(_) => {
-                    let new = ruzstd::decoding::StreamingDecoder::new(self.rest).map_err(std::io::Error::other)?;
-                    self.frame = Some(Box::new(new));
-                }
+            self.open()?;
+            if self.frame.is_none() {
+                return Ok(0);
             }
         }
     }
 }
 
-pub fn zstd(data: &[u8], notes: &mut Vec<String>) -> Result<Vec<u8>, String> {
-    all(Frames { rest: data, frame: None }, notes)
-}
-
 /// Zstd data that must be complete.
 pub fn zstd_block(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    Frames { rest: data, frame: None }.read_to_end(&mut out).ok()?;
+    Frames::new(data).read_to_end(&mut out).ok()?;
     Some(out)
 }
 
 pub fn gzip_block(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     flate2::bufread::MultiGzDecoder::new(data).read_to_end(&mut out).ok()?;
-    Some(out)
-}
-
-fn inflate(data: &[u8], size: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(size.min(data.len().saturating_mul(MOST)));
-    flate2::bufread::DeflateDecoder::new(data).read_to_end(&mut out).ok()?;
     Some(out)
 }
 
@@ -192,41 +189,63 @@ struct Entry {
     name: String,
     method: u16,
     locked: bool,
-    packed: usize,
-    size: usize,
+    packed: u64,
+    size: u64,
     /// Where its own header starts.
-    at: usize,
+    at: u64,
 }
 
 pub struct Zip<'a> {
-    data: &'a [u8],
+    bytes: Bytes<'a>,
     entries: Vec<Entry>,
 }
 
 impl<'a> Zip<'a> {
-    pub fn open(data: &'a [u8]) -> Result<Self, String> {
-        Self::list(data).map(|entries| Self { data, entries }).ok_or("The archive is damaged or incomplete.".into())
+    /// `bytes` must not be packed again.
+    pub fn open(bytes: Bytes<'a>) -> Result<Self, String> {
+        let entries = Self::list(&bytes)?.ok_or("The archive is damaged or incomplete.")?;
+        Ok(Self { bytes, entries })
     }
 
-    fn list(data: &[u8]) -> Option<Vec<Entry>> {
+    fn list(bytes: &Bytes) -> Result<Option<Vec<Entry>>, String> {
         // The directory is at the end, before a comment of up to 64 kB.
-        let last = (data.len().saturating_sub(65_557)..=data.len().checked_sub(22)?).rev();
-        let end = last.into_iter().find(|i| data[*i..].starts_with(b"PK\x05\x06"))?;
-        let mut c = Cut::at(data, end + 10)?;
-        let (mut count, _) = (c.u16()? as u64, c.u32()?);
-        let mut start = c.u32()? as u64;
-        // Large archives have another directory end with 64 bits before that.
-        if let Some(mut c) = end.checked_sub(20).and_then(|i| Cut::at(data, i))
+        const TAIL: u64 = 65_557 + 20;
+        let from = bytes.size().saturating_sub(TAIL);
+        let tail = bytes.read(from, TAIL as usize)?;
+        let Some((start, large, mut count)) = Self::end(&tail, from + tail.len() as u64) else { return Ok(None) };
+        let mut start = start;
+        if let Some(at) = large {
+            let Some(b) = bytes.exact(at, 56)? else { return Ok(None) };
+            let mut c = Cut(&b);
+            if c.take(4) == Some(b"PK\x06\x06") {
+                c.take(28);
+                (count, _, start) = (c.u64().unwrap_or(0), c.u64(), c.u64().unwrap_or(0));
+            }
+        }
+        let size = (bytes.size().saturating_sub(start)).min(1 << 30) as usize;
+        Ok(Self::entries(&bytes.read(start, size)?, count))
+    }
+
+    /// Where the directory starts, where another one with 64 bits is, and the number of entries. `size` is the one of
+    /// the whole file.
+    fn end(tail: &[u8], size: u64) -> Option<(u64, Option<u64>, u64)> {
+        let last = (0..=tail.len().checked_sub(22)?).rev();
+        let end = last.into_iter().find(|i| tail[*i..].starts_with(b"PK\x05\x06"))?;
+        let mut c = Cut::at(tail, end + 10)?;
+        let (count, _) = (c.u16()? as u64, c.u32()?);
+        let start = c.u32()? as u64;
+        let mut large = None;
+        if let Some(mut c) = end.checked_sub(20).and_then(|i| Cut::at(tail, i))
             && c.take(4)? == b"PK\x06\x07"
         {
             c.take(4)?;
-            let mut c = Cut::at(data, c.u64()? as usize)?;
-            if c.take(4)? == b"PK\x06\x06" {
-                c.take(28)?;
-                (count, _, start) = (c.u64()?, c.u64()?, c.u64()?);
-            }
+            large = Some(c.u64()?).filter(|at| *at < size);
         }
-        let mut c = Cut::at(data, start as usize)?;
+        Some((start, large, count))
+    }
+
+    fn entries(directory: &[u8], count: u64) -> Option<Vec<Entry>> {
+        let mut c = Cut(directory);
         let mut out = Vec::new();
         for _ in 0..count {
             if c.take(4)? != b"PK\x01\x02" {
@@ -253,7 +272,6 @@ impl<'a> Zip<'a> {
                     }
                 }
             }
-            let (packed, size, at) = (packed as usize, size as usize, at as usize);
             out.push(Entry { name, method, locked: flags & 1 > 0, packed, size, at });
         }
         Some(out)
@@ -267,26 +285,47 @@ impl<'a> Zip<'a> {
         self.names().any(|n| n.eq_ignore_ascii_case(name))
     }
 
-    pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+    fn entry(&self, name: &str) -> Result<&Entry, String> {
         let e = self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name));
-        let e = e.ok_or_else(|| format!("The file has no part “{name}”."))?;
+        e.ok_or_else(|| format!("The file has no part “{name}”."))
+    }
+
+    /// A file in the archive.
+    pub fn bytes(&self, name: &str) -> Result<Bytes<'a>, String> {
+        let e = self.entry(name)?;
         if e.locked {
             return Err("The file is protected with a password.".into());
         }
-        let packed = || {
-            let mut c = Cut::at(self.data, e.at)?;
-            c.take(26)?;
-            let skip = c.u16()? as usize + c.u16()? as usize;
-            c.take(skip)?;
-            c.take(e.packed)
-        };
-        let content = packed().and_then(|p| match e.method {
-            0 => Some(p.to_vec()),
-            8 => inflate(p, e.size),
-            93 => zstd_block(p),
-            _ => None,
+        let head = self.bytes.exact(e.at, 30)?;
+        let skip = head.and_then(|h| {
+            let mut c = Cut::at(&h, 26)?;
+            Some(c.u16()? as u64 + c.u16()? as u64)
         });
-        content.ok_or_else(|| format!("“{name}” is damaged or packed in an unusual way."))
+        let start = skip.map(|n| e.at + 30 + n).filter(|at| at.saturating_add(e.packed) <= self.bytes.size());
+        let packing = match e.method {
+            0 => Some(None),
+            8 => Some(Some(Packing::Deflate)),
+            93 => Some(Some(Packing::Zstd)),
+            _ => None,
+        };
+        let (Some(start), Some(packing)) = (start, packing) else {
+            return Err(format!("“{name}” is damaged or packed in an unusual way."));
+        };
+        let bytes = self.bytes.part(start, e.packed);
+        Ok(match packing {
+            Some(p) => bytes.unpacked(p),
+            None => bytes,
+        })
+    }
+
+    /// The whole content of a file in the archive.
+    pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        let (bytes, mut notes) = (self.bytes(name)?, Vec::new());
+        let content = bytes.whole(Some(self.entry(name)?.size), &mut notes);
+        content
+            .ok()
+            .filter(|_| notes.is_empty())
+            .ok_or_else(|| format!("“{name}” is damaged or packed in an unusual way."))
     }
 }
 

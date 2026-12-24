@@ -381,12 +381,30 @@ pub struct Strip {
 }
 
 impl Strip {
-    pub fn new(row: usize, values: &[f64]) -> Self {
-        let (head, rest) = values.split_at(values.len().min((CHUNK - row % CHUNK) % CHUNK));
-        let (full, tail) = rest.as_chunks::<CHUNK>();
-        let mut places = 0;
-        let chunks = full.iter().map(|v| Chunk::new(v, &mut places)).collect();
-        Self { head: head.to_vec(), chunks, tail: tail.to_vec() }
+    /// `row` is the one of the first value.
+    pub fn new(row: usize, values: impl IntoIterator<Item = f64>) -> Self {
+        let mut values = values.into_iter();
+        let head = values.by_ref().take((CHUNK - row % CHUNK) % CHUNK).collect();
+        let (mut chunks, mut tail, mut places) = (Vec::new(), Vec::with_capacity(CHUNK), 0);
+        for v in values {
+            tail.push(v);
+            if tail.len() == CHUNK {
+                chunks.push(Chunk::new(&tail, &mut places));
+                tail.clear();
+            }
+        }
+        Self { head, chunks, tail }
+    }
+
+    /// Passes all values to `each`, some at a time.
+    pub fn each(&self, mut each: impl FnMut(&[f64])) {
+        each(&self.head);
+        let mut some = [0.0; CHUNK];
+        for c in &self.chunks {
+            c.read(0, &mut some);
+            each(&some);
+        }
+        each(&self.tail);
     }
 
     /// Joins strips that follow each other.
@@ -472,7 +490,7 @@ mod tests {
     fn strips_join_wherever_they_were_cut() {
         let values = mixed(60_000);
         for size in [1000, 4096, 7001, 60_000] {
-            let strips = values.chunks(size).enumerate().map(|(i, v)| Strip::new(i * size, v));
+            let strips = values.chunks(size).enumerate().map(|(i, v)| Strip::new(i * size, v.iter().copied()));
             assert!(same(Strip::join(strips).iter(), &values), "{size}");
         }
     }

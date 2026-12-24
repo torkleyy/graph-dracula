@@ -2,10 +2,10 @@
 
 use super::{
     cut::Cut,
-    typed::{self, Cells, Meaning, Values},
+    typed::{self, Cells, Groups, Meaning, Texts, Values},
     unpack,
 };
-use crate::{csv::Table, par};
+use crate::{csv::Table, source::Bytes};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 const DAMAGED: &str = "The Arrow file is damaged or incomplete.";
@@ -191,12 +191,22 @@ impl Field {
         Some(Self { name: f.text(0).unwrap_or_default(), stored, meaning, words, children })
     }
 
-    /// The columns that this field stands for: more than one if it has others inside.
+    fn is_struct(&self) -> bool {
+        self.stored == Stored::Struct && self.words.is_none()
+    }
+
+    /// How many columns this field stands for.
+    fn width(&self) -> usize {
+        if self.is_struct() { self.children.iter().map(Self::width).sum() } else { 1 }
+    }
+
+    /// Those columns: more than one if it has others inside.
     fn columns(&self, path: &str, out: &mut Vec<(String, Meaning)>) {
         let name = if path.is_empty() { self.name.clone() } else { format!("{path}.{}", self.name) };
-        match self.stored {
-            Stored::Struct if self.words.is_none() => self.children.iter().for_each(|c| c.columns(&name, out)),
-            _ => out.push((name, self.meaning)),
+        if self.is_struct() {
+            self.children.iter().for_each(|c| c.columns(&name, out));
+        } else {
+            out.push((name, self.meaning));
         }
     }
 }
@@ -217,17 +227,21 @@ enum Raw {
     Real(Vec<f64>),
     /// All texts, and where each one is.
     Text(Arc<Vec<u8>>, Vec<(usize, usize)>),
-    None,
 }
 
+/// The columns of a batch, of which only one is read.
 struct Batch<'a> {
     nodes: Cut<'a>,
     buffers: Cut<'a>,
-    body: &'a [u8],
+    file: &'a Bytes<'a>,
+    /// Where the values start in the file, and their size.
+    body: (u64, u64),
     /// The number of a compression.
     codec: Option<u8>,
     /// How many buffers each column of short texts has.
     views: Vec<usize>,
+    /// Why the file could not be read.
+    trouble: Option<String>,
 }
 
 fn bits(data: &[u8], n: usize) -> Option<Vec<bool>> {
@@ -250,19 +264,14 @@ fn whole(data: &[u8], size: usize, signed: bool, n: usize) -> Option<Vec<i64>> {
 }
 
 impl<'a> Batch<'a> {
-    fn new(b: Flat<'a>, body: &'a [u8]) -> Option<Self> {
+    fn new(b: Flat<'a>, file: &'a Bytes<'a>, body: (u64, u64)) -> Self {
         let views = b.list(4, 8).map(|(c, _)| c.0.as_chunks().0.iter().map(|n| u64::from_le_bytes(*n) as usize));
         let mut views: Vec<usize> = views.map(Iterator::collect).unwrap_or_default();
         views.reverse();
         let codec = b.table(3).map(|c| c.u8(0).unwrap_or(0));
         let empty = (Cut(&[]), 0);
-        Some(Self {
-            nodes: b.list(1, 16).unwrap_or(empty).0,
-            buffers: b.list(2, 16).unwrap_or(empty).0,
-            body,
-            codec,
-            views,
-        })
+        let (nodes, buffers) = (b.list(1, 16).unwrap_or(empty).0, b.list(2, 16).unwrap_or(empty).0);
+        Self { nodes, buffers, file, body, codec, views, trouble: None }
     }
 
     fn skip(&mut self, buffers: usize) -> Option<()> {
@@ -270,13 +279,20 @@ impl<'a> Batch<'a> {
     }
 
     fn buffer(&mut self) -> Option<Cow<'a, [u8]>> {
-        let (at, n) = (self.buffers.u64()? as usize, self.buffers.u64()? as usize);
-        let data = self.body.get(at..at.checked_add(n)?)?;
-        let Some(codec) = self.codec.filter(|_| n > 0) else { return Some(Cow::Borrowed(data)) };
-        let mut c = Cut(data);
+        let (at, n) = (self.buffers.u64()?, self.buffers.u64()?);
+        at.checked_add(n).filter(|end| *end <= self.body.1)?;
+        let data = match self.file.exact(self.body.0 + at, n.try_into().ok()?) {
+            Ok(data) => data?,
+            Err(e) => {
+                self.trouble = Some(e);
+                return None;
+            }
+        };
+        let Some(codec) = self.codec.filter(|_| n > 0) else { return Some(data) };
+        let mut c = Cut(&data);
         let size = c.u64()?;
         if size == u64::MAX {
-            return Some(Cow::Borrowed(c.0));
+            return Some(Cow::Owned(c.0.to_vec()));
         }
         Some(Cow::Owned(match codec {
             0 => unpack::lz4_frame(c.0, size as usize)?,
@@ -285,8 +301,39 @@ impl<'a> Batch<'a> {
         }))
     }
 
-    /// Reads a field and everything inside of it. Columns go to `out`, unless `parent` is no struct.
-    fn field(&mut self, f: &Field, parent: Option<&[bool]>, out: &mut Vec<Part>) -> Option<()> {
+    /// Goes to the next field.
+    fn pass(&mut self, f: &Field) -> Option<()> {
+        self.nodes.take(16)?;
+        let stored = f.words.as_ref().map_or(&f.stored, |w| &w.1);
+        let own = match stored {
+            Stored::Nothing | Stored::Runs => 0,
+            Stored::Struct | Stored::FixedList => 1,
+            Stored::Bits | Stored::Int(..) | Stored::Float(_) | Stored::Decimal(_) | Stored::Fixed(_) => 2,
+            Stored::List(_) => 2,
+            Stored::Bytes(_) | Stored::ListView(_) => 3,
+            Stored::Union(dense) => 1 + *dense as usize,
+            Stored::Views => 2 + self.views.pop().unwrap_or(0),
+        };
+        self.skip(own)?;
+        let inside = if f.words.is_none() { &f.children[..] } else { &[] };
+        inside.iter().try_for_each(|c| self.pass(c))
+    }
+
+    /// Reads the column with this number from some fields.
+    fn column(&mut self, fields: &[Field], mut number: usize, parent: Option<&[bool]>) -> Option<Part> {
+        for f in fields {
+            let width = f.width();
+            if number < width {
+                return self.field(f, number, parent);
+            }
+            self.pass(f)?;
+            number -= width;
+        }
+        None
+    }
+
+    /// The same for the columns of one field.
+    fn field(&mut self, f: &Field, number: usize, parent: Option<&[bool]>) -> Option<Part> {
         let (rows, _) = (self.nodes.u64()? as usize, self.nodes.u64()?);
         if rows > u32::MAX as usize {
             return None;
@@ -300,7 +347,6 @@ impl<'a> Batch<'a> {
             let p = p.get(..rows)?;
             valid = Some(valid.map_or(p.to_vec(), |v| v.iter().zip(p).map(|(a, b)| *a && *b).collect()));
         }
-        let children = if f.words.is_none() { &f.children[..] } else { &[] };
         let values = match *stored {
             Stored::Nothing => {
                 valid = Some(vec![false; rows]);
@@ -363,38 +409,16 @@ impl<'a> Batch<'a> {
                 }
                 Raw::Text(Arc::new(data), places)
             }
-            Stored::Struct => {
-                for c in children {
-                    self.field(c, valid.as_deref(), out)?;
-                }
-                return Some(());
-            }
-            Stored::Fixed(_) => {
-                self.skip(1)?;
-                Raw::None
-            }
-            Stored::List(_) => {
-                self.skip(1)?;
-                Raw::None
-            }
-            Stored::ListView(_) => {
-                self.skip(2)?;
-                Raw::None
-            }
-            Stored::Union(dense) => {
-                self.skip(1 + dense as usize)?;
-                Raw::None
-            }
-            Stored::FixedList | Stored::Runs => Raw::None,
+            Stored::Struct => return self.column(&f.children, number, valid.as_deref()),
+            // These cannot be plotted.
+            Stored::Fixed(_)
+            | Stored::List(_)
+            | Stored::ListView(_)
+            | Stored::Union(_)
+            | Stored::FixedList
+            | Stored::Runs => return None,
         };
-        if matches!(values, Raw::None) {
-            // Its content has to be passed over.
-            for c in children {
-                self.field(c, None, &mut Vec::new())?;
-            }
-        }
-        out.push(Part { values, valid, rows });
-        Some(())
+        Some(Part { values, valid, rows })
     }
 }
 
@@ -417,7 +441,6 @@ fn look_up(part: Part, words: &Part) -> Option<Part> {
         Raw::Whole(v) => Raw::Whole(pick(v, &keys, filled)?),
         Raw::Real(v) => Raw::Real(pick(v, &keys, filled)?),
         Raw::Text(data, places) => Raw::Text(data.clone(), pick(places, &keys, filled)?),
-        Raw::None => Raw::None,
     };
     Some(Part { values, valid, rows })
 }
@@ -449,73 +472,112 @@ fn with_words<'f>(fields: &'f [Field], out: &mut HashMap<i64, &'f Field>) {
     }
 }
 
-/// The fields that are columns, in their order.
-fn flat<'f>(fields: &'f [Field], out: &mut Vec<&'f Field>) {
-    for f in fields {
-        if f.stored == Stored::Struct && f.words.is_none() { flat(&f.children, out) } else { out.push(f) }
+/// A part of the file, without its values.
+struct Message {
+    kind: u8,
+    meta: Vec<u8>,
+    /// Where the values start, and their size.
+    body: (u64, u64),
+}
+
+impl Message {
+    fn head(&self) -> Option<Flat<'_>> {
+        Flat::root(&self.meta)?.table(2)
     }
 }
 
-struct Message<'a> {
-    kind: u8,
-    head: Flat<'a>,
-    body: &'a [u8],
-}
-
-fn message<'a>(c: &mut Cut<'a>) -> Option<Message<'a>> {
-    let mut size = c.u32()?;
+/// The message at `at`, which moves to the end of it.
+fn message(file: &Bytes, at: &mut u64) -> Result<Option<Message>, String> {
+    let head = file.read(*at, 8)?;
+    let mut c = Cut(&head);
+    let Some(mut size) = c.u32() else { return Ok(None) };
+    *at += 4;
     // Older files do not have this mark.
     if size == u32::MAX {
-        size = c.u32()?;
+        let Some(next) = c.u32() else { return Ok(None) };
+        size = next;
+        *at += 4;
     }
     if size == 0 {
-        return None;
+        return Ok(None);
     }
-    let meta = Flat::root(c.take(size as usize)?)?;
-    let body = c.take(meta.i64(3).try_into().ok()?)?;
-    Some(Message { kind: meta.u8(1)?, head: meta.table(2)?, body })
+    let Some(meta) = file.exact(*at, size as usize)?.map(Cow::into_owned) else { return Ok(None) };
+    let start = *at + size as u64;
+    let read = || {
+        let root = Flat::root(&meta)?;
+        root.table(2)?;
+        Some((root.u8(1)?, u64::try_from(root.i64(3)).ok()?))
+    };
+    let Some((kind, n)) = read().filter(|(_, n)| start.checked_add(*n).is_some_and(|end| end <= file.size())) else {
+        return Ok(None);
+    };
+    *at = start + n;
+    Ok(Some(Message { kind, meta, body: (start, n) }))
 }
 
-/// The schema and what follows, by the directory at the end of a file.
-fn directory(file: &[u8]) -> Option<(Flat<'_>, Vec<Message<'_>>)> {
-    let end = file.strip_suffix(b"ARROW1")?;
-    let (rest, size) = end.split_last_chunk::<4>()?;
-    let footer = Flat::root(rest.get(rest.len().checked_sub(u32::from_le_bytes(*size) as usize)?..)?)?;
+/// The schema and what follows.
+struct Content {
+    fields: Vec<Field>,
+    big_endian: bool,
+    messages: Vec<Message>,
+}
+
+impl Content {
+    fn new(schema: Flat, messages: Vec<Message>) -> Option<Self> {
+        let fields = schema.tables(1).into_iter().map(|f| Field::read(f, 0)).collect::<Option<_>>()?;
+        Some(Self { fields, big_endian: schema.i16(0) != 0, messages })
+    }
+}
+
+/// By the directory at the end of a file.
+fn directory(file: &Bytes) -> Result<Option<Content>, String> {
+    let end = file.size().saturating_sub(10);
+    let tail = file.read(end, 10)?;
+    let Some(size) = tail.strip_suffix(b"ARROW1").and_then(|t| Cut(t).size()) else { return Ok(None) };
+    let Some(at) = end.checked_sub(size as u64) else { return Ok(None) };
+    let footer = file.read(at, size)?;
+    let Some(footer) = Flat::root(&footer) else { return Ok(None) };
     let mut out = Vec::new();
     // Dictionaries come before the rows that need them.
     for id in [2, 3] {
         let Some((mut c, n)) = footer.list(id, 24) else { continue };
         for _ in 0..n {
-            out.push(message(&mut Cut::at(file, c.u64()? as usize)?)?);
-            c.take(16)?;
+            let Some(mut at) = c.u64() else { return Ok(None) };
+            c.take(16);
+            let Some(m) = message(file, &mut at)? else { return Ok(None) };
+            out.push(m);
         }
     }
-    Some((footer.table(1)?, out))
+    Ok(footer.table(1).and_then(|schema| Content::new(schema, out)))
 }
 
 /// The same from the start to the end, which also works while a program is still writing.
-fn stream<'a>(file: &'a [u8], notes: &mut Vec<String>) -> Option<(Flat<'a>, Vec<Message<'a>>)> {
-    let mut c = Cut(if file.starts_with(b"ARROW1") { file.get(8..)? } else { file });
-    let schema = message(&mut c).filter(|m| m.kind == 1)?.head;
+fn stream(file: &Bytes, notes: &mut Vec<String>) -> Result<Option<Content>, String> {
+    let mut at = if file.read(0, 6)?.starts_with(b"ARROW1") { 8 } else { 0 };
+    let Some(schema) = message(file, &mut at)?.filter(|m| m.kind == 1) else { return Ok(None) };
     let mut out = Vec::new();
     loop {
-        let rest = c.0;
-        let Some(m) = message(&mut c) else {
+        let rest = file.read(at, 8)?;
+        let Some(m) = message(file, &mut at)? else {
             // The mark of the end is missing then.
             let ended =
                 rest.is_empty() || rest.starts_with(&[0; 4]) || rest.starts_with(&[255, 255, 255, 255, 0, 0, 0, 0]);
             if !ended {
                 notes.push("The file is incomplete, so the end is missing".to_owned());
             }
-            return Some((schema, out));
+            return Ok(schema.head().and_then(|schema| Content::new(schema, out)));
         };
         out.push(m);
     }
 }
 
+/// Dictionaries by their numbers.
+type Words = HashMap<i64, Arc<Part>>;
+
 /// Keeps a dictionary for the rows that come next.
-fn dictionary(m: &Message, owners: &HashMap<i64, &Field>, known: &mut HashMap<i64, Part>) -> Option<()> {
-    let (id, content) = (m.head.i64(0), m.head.table(1)?);
+fn dictionary(file: &Bytes, m: &Message, owners: &HashMap<i64, &Field>, known: &mut Words) -> Option<()> {
+    let head = m.head()?;
+    let (id, content) = (head.i64(0), head.table(1)?);
     let owner = owners.get(&id)?;
     if owner.stored == Stored::Struct || owner.meaning == Meaning::Other {
         return Some(());
@@ -523,90 +585,109 @@ fn dictionary(m: &Message, owners: &HashMap<i64, &Field>, known: &mut HashMap<i6
     // Its values are like the field, but no references.
     let (name, children) = (String::new(), Vec::new());
     let f = Field { name, stored: owner.stored.clone(), meaning: owner.meaning, words: None, children };
-    let mut out = Vec::new();
-    Batch::new(content, m.body)?.field(&f, None, &mut out)?;
-    let new = out.pop()?;
+    let new = Batch::new(content, file, m.body).field(&f, 0, None)?;
     match known.get_mut(&id) {
-        Some(old) if m.head.u8(2) == Some(1) => extend(old, new)?,
-        _ => _ = known.insert(id, new),
+        Some(old) if head.u8(2) == Some(1) => extend(Arc::make_mut(old), new)?,
+        _ => _ = known.insert(id, Arc::new(new)),
     }
     Some(())
 }
 
-/// The columns of some rows, and how many rows these are.
-fn batch(m: &Message, fields: &[Field], leaves: &[&Field], words: &HashMap<i64, Part>) -> Option<(Vec<Part>, usize)> {
-    let mut out = Vec::new();
-    let mut batch = Batch::new(m.head, m.body)?;
-    for f in fields {
-        batch.field(f, None, &mut out)?;
-    }
-    for (p, f) in out.iter_mut().zip(leaves) {
-        if let Some((id, _)) = f.words.as_ref().filter(|_| f.meaning != Meaning::Other) {
-            let part = std::mem::replace(p, Part { values: Raw::None, valid: None, rows: 0 });
-            *p = look_up(part, words.get(id)?)?;
-        }
-    }
-    Some((out, m.head.i64(0).try_into().ok()?))
+/// The rows of a file, in batches.
+struct File<'a> {
+    bytes: &'a Bytes<'a>,
+    fields: Vec<Field>,
+    batches: Vec<Message>,
+    rows: Vec<usize>,
+    /// The dictionaries for each batch, which may change in between.
+    words: Vec<Arc<Words>>,
 }
 
-pub fn load(file: &[u8]) -> Result<Table, String> {
+impl File<'_> {
+    /// The dictionary of a column.
+    fn words(&self, batch: usize, mut column: usize) -> Option<Option<&Part>> {
+        let mut fields = self.fields.iter().collect::<Vec<_>>();
+        while !fields.is_empty() {
+            let mut inside = None;
+            for f in fields {
+                let width = f.width();
+                if column < width {
+                    inside = Some(f);
+                    break;
+                }
+                column -= width;
+            }
+            let f = inside?;
+            if !f.is_struct() {
+                return Some(match &f.words {
+                    Some((id, _)) => Some(self.words[batch].get(id)?),
+                    None => None,
+                });
+            }
+            fields = f.children.iter().collect();
+        }
+        None
+    }
+}
+
+impl Groups for File<'_> {
+    fn sizes(&self) -> &[usize] {
+        &self.rows
+    }
+
+    fn cells(&self, group: usize, column: usize) -> Result<Cells, String> {
+        let m = &self.batches[group];
+        let mut batch = Batch::new(m.head().ok_or(DAMAGED)?, self.bytes, m.body);
+        let Some(mut part) = batch.column(&self.fields, column, None) else {
+            return Err(batch.trouble.unwrap_or(DAMAGED.into()));
+        };
+        if let Some(words) = self.words(group, column).ok_or(DAMAGED)? {
+            part = look_up(part, words).ok_or(DAMAGED)?;
+        }
+        let values = match part.values {
+            Raw::Whole(v) => Values::Whole(v),
+            Raw::Real(v) => Values::Real(v),
+            Raw::Text(data, places) => {
+                let places = places.into_iter().map(|(at, n)| (0, n as u32, at as u64)).collect();
+                Values::Text(Texts { buffers: vec![data], places })
+            }
+        };
+        Ok(Cells { values, valid: part.valid })
+    }
+}
+
+pub fn load(bytes: &Bytes) -> Result<Table, String> {
     let mut notes = Vec::new();
-    let (schema, messages) = directory(file).or_else(|| stream(file, &mut notes)).ok_or(DAMAGED)?;
-    if schema.i16(0) != 0 {
+    let content = match directory(bytes)? {
+        Some(c) => Some(c),
+        None => stream(bytes, &mut notes)?,
+    };
+    let Content { fields, big_endian, messages } = content.ok_or(DAMAGED)?;
+    if big_endian {
         return Err("The Arrow file is from a big-endian computer, which is not supported.".into());
     }
-    let fields = schema.tables(1).into_iter().map(|f| Field::read(f, 0)).collect::<Option<Vec<_>>>().ok_or(DAMAGED)?;
-    let mut columns = Vec::new();
+    let (mut columns, mut owners) = (Vec::new(), HashMap::new());
     fields.iter().for_each(|f| f.columns("", &mut columns));
-    let (mut owners, mut leaves) = (HashMap::new(), Vec::new());
     with_words(&fields, &mut owners);
-    flat(&fields, &mut leaves);
 
-    let mut parts: Vec<Vec<Part>> = columns.iter().map(|_| Vec::new()).collect();
-    let mut dictionaries: HashMap<i64, Part> = HashMap::new();
-    let mut rows = 0;
-    let mut rest = &messages[..];
-    while let Some(first) = rest.first() {
-        // Rows between two dictionaries do not depend on each other.
-        let n = rest.iter().take_while(|m| m.kind == 3).count();
-        let (now, next) = rest.split_at(n.max(1));
-        rest = next;
-        if first.kind == 2 {
-            dictionary(first, &owners, &mut dictionaries).ok_or(DAMAGED)?;
-        }
-        for found in par::map(n, |i| batch(&now[i], &fields, &leaves, &dictionaries)) {
-            let (found, n) = found.ok_or(DAMAGED)?;
-            if n > 0 && (found.len() != parts.len() || found.iter().any(|p| p.rows != n)) {
-                return Err(DAMAGED.into());
+    let (mut batches, mut rows, mut words) = (Vec::new(), Vec::new(), Vec::new());
+    let mut known: Arc<Words> = Arc::default();
+    for m in messages {
+        if m.kind == 2 {
+            dictionary(bytes, &m, &owners, Arc::make_mut(&mut known)).ok_or(DAMAGED)?;
+        } else if m.kind == 3 {
+            let n: usize = m.head().and_then(|h| h.i64(0).try_into().ok()).ok_or(DAMAGED)?;
+            if n > 0 {
+                rows.push(n);
+                words.push(known.clone());
+                batches.push(m);
             }
-            rows += n;
-            parts.iter_mut().zip(found).filter(|_| n > 0).for_each(|(all, p)| all.push(p));
         }
     }
-
-    let mut table = typed::table("Arrow", columns, rows, |i| {
-        let parts = &parts[i];
-        let valid = parts
-            .iter()
-            .any(|p| p.valid.is_some())
-            .then(|| parts.iter().flat_map(|p| p.valid.clone().unwrap_or_else(|| vec![true; p.rows])).collect());
-        let mut values = match leaves[i].stored {
-            Stored::Float(_) | Stored::Decimal(_) => Values::Real(Vec::with_capacity(rows)),
-            Stored::Bytes(_) | Stored::Views => Values::Text(Vec::with_capacity(rows)),
-            _ => Values::Whole(Vec::with_capacity(rows)),
-        };
-        for p in parts {
-            match (&mut values, &p.values) {
-                (Values::Whole(a), Raw::Whole(b)) => a.extend_from_slice(b),
-                (Values::Real(a), Raw::Real(b)) => a.extend_from_slice(b),
-                (Values::Text(a), Raw::Text(data, places)) => {
-                    a.extend(places.iter().map(|(at, n)| data.get(*at..at + n).unwrap_or_default()));
-                }
-                _ => return Err(DAMAGED.into()),
-            }
-        }
-        Ok(Cells { values, valid })
-    })?;
+    let all = rows.iter().try_fold(0usize, |a, b| a.checked_add(*b)).filter(|n| *n <= u32::MAX as usize);
+    all.ok_or(DAMAGED)?;
+    drop(owners);
+    let mut table = typed::table("Arrow", columns, &File { bytes, fields, batches, rows, words })?;
     table.notes.extend(notes);
     Ok(table)
 }

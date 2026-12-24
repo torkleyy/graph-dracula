@@ -1,12 +1,16 @@
 //! The cells of a sheet. They become text for the CSV parser, so that headers, units, dates and codes are recognized
 //! in the same way.
 
-use crate::csv::{self, Overrides, Table};
+use crate::csv::{self, Block, Blocks, Overrides, Table};
+use std::{
+    cell::RefCell,
+    sync::atomic::{AtomicIsize, Ordering::Relaxed},
+};
 
 /// Separates the cells; no one types it.
 const BREAK: u8 = 0x1f;
 /// A small file can stand for more cells than fit into the memory, by repeating them.
-const MOST_CELLS: usize = 1 << 25;
+pub const MOST_CELLS: isize = 1 << 25;
 /// A table should start this early.
 const HEAD: usize = 100;
 
@@ -22,9 +26,43 @@ pub struct Grid {
     rows: Vec<usize>,
     /// Some numbers are not text in the file, so they have a decimal point.
     points: bool,
-    /// The names of the columns if they are known. The first row has them otherwise, or a later one.
+    /// The names of the columns up to here if they are known. The first row has them otherwise, or a later one.
     pub names: Option<Vec<String>>,
     pub notes: Vec<String>,
+}
+
+/// Many texts in one piece of the memory.
+#[derive(Default)]
+pub struct Strings {
+    text: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Strings {
+    pub fn push(&mut self, s: &[u8]) {
+        csv::append(&mut self.text, s);
+        csv::append(&mut self.ends, &[self.text.len()]);
+    }
+
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        let end = *self.ends.get(i)?;
+        Some(&self.text[i.checked_sub(1).map_or(0, |i| self.ends[i])..end])
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn append(&mut self, other: Self) {
+        let before = self.text.len();
+        csv::append(&mut self.text, &other.text);
+        csv::append(&mut self.ends, &other.ends.iter().map(|e| e + before).collect::<Vec<_>>());
+    }
+}
+
+/// Gives the cells of a sheet, some rows at a time.
+pub trait Sheet {
+    fn next(&mut self) -> Result<Option<Grid>, String>;
 }
 
 impl Grid {
@@ -51,6 +89,20 @@ impl Grid {
         self.rows.push(self.columns.len());
     }
 
+    /// Whether it is time to go on with another one.
+    pub fn is_full(&self) -> bool {
+        self.text.len() + self.columns.len() * 2 >= crate::source::block()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.notes.is_empty()
+    }
+
+    /// Only a message.
+    pub fn note(text: &str) -> Self {
+        Self { notes: vec![text.to_owned()], ..Default::default() }
+    }
+
     /// Adds the rows of another part of the same sheet.
     pub fn append(&mut self, other: Self) {
         let (cells, text) = (self.columns.len(), self.text.len());
@@ -69,11 +121,12 @@ impl Grid {
         }
     }
 
-    /// Repeats the last row.
-    pub fn repeat_row(&mut self, times: usize) {
+    /// Repeats the last row, for which `left` cells may be added.
+    pub fn repeat_row(&mut self, times: usize, left: &AtomicIsize) {
         let Some(last) = self.rows.len().checked_sub(1) else { return };
         for _ in 0..times {
-            if self.columns.len() + self.filled(last) > MOST_CELLS {
+            let filled = self.filled(last) as isize;
+            if left.fetch_sub(filled, Relaxed) < filled {
                 self.notes.push("The sheet has too many cells, so the end is missing".into());
                 break;
             }
@@ -116,64 +169,152 @@ impl Grid {
         };
         (0..count.min(HEAD)).find(starts).or((0..count).find(|r| filled[*r] > 0)).unwrap_or(0)
     }
+}
 
-    /// The table as text, without columns that are empty, and how many remarks each column had between its numbers.
-    fn write(&self) -> (Vec<u8>, Vec<usize>) {
-        let start = if self.names.is_some() { 0 } else { self.start() };
-        let body = if start < self.rows.len() { self.cells(start).start } else { self.columns.len() };
-        let width = self.columns.iter().max().map_or(0, |c| *c as usize + 1);
-        let mut places = vec![usize::MAX; width];
-        self.columns[body..].iter().for_each(|c| places[*c as usize] = 0);
-        let used: Vec<usize> = (0..width).filter(|c| places[*c] == 0).collect();
-        used.iter().enumerate().for_each(|(i, c)| places[*c] = i);
+/// What a pass through all cells tells about the columns, in the order in which they come up.
+#[derive(Default)]
+struct Totals {
+    /// The column in the sheet, and the place of each of these.
+    columns: Vec<u32>,
+    places: Vec<usize>,
+    /// How many more cells are numbers than text.
+    balance: Vec<i64>,
+    /// What that was at first.
+    numeric: Vec<bool>,
+    /// Texts between the numbers of a column, which are not worth making it text.
+    remarks: Vec<usize>,
+    /// Whether another part of the sheet says something else about a column than the first one.
+    mixed: bool,
+    points: bool,
+    notes: Vec<String>,
+}
 
-        let mut out = Vec::with_capacity(self.text.len() + self.columns.len() * 2);
-        if let Some(names) = &self.names {
-            let names: Vec<&[u8]> = used.iter().map(|c| names.get(*c).map_or(&b""[..], |n| n.as_bytes())).collect();
-            line(&mut out, &names);
+/// Turns the cells into text without columns that are empty.
+struct Writer<'t, 's> {
+    sheet: Box<dyn Sheet + 's>,
+    totals: &'t RefCell<Totals>,
+    /// Those of the pass before, if that one has to be repeated.
+    known: Option<&'t Totals>,
+    begun: bool,
+}
+
+impl Blocks for Writer<'_, '_> {
+    fn next(&mut self) -> Result<Option<Block>, String> {
+        let Some(grid) = self.sheet.next()? else { return Ok(None) };
+        let t = &mut *self.totals.borrow_mut();
+        let first = !std::mem::replace(&mut self.begun, true);
+        if first {
+            *t = Totals::default();
         }
-        // Most cells of a column are numbers, so the others are not worth making it text.
-        let mut balance = vec![0i64; used.len()];
-        (body..self.columns.len())
-            .for_each(|i| balance[places[self.columns[i] as usize]] += if self.numbers[i] { 1 } else { -1 });
-        let mut remarks = vec![0; used.len()];
-        let mut cells: Vec<&[u8]> = vec![b""; used.len()];
-        for row in start..self.rows.len() {
-            let filled = self.cells(row);
+        let start = if grid.names.is_some() || !first { 0 } else { grid.start() };
+        let body = if start < grid.rows.len() { grid.cells(start).start } else { grid.columns.len() };
+        let mut width = t.places.len();
+        width = grid.columns.iter().max().map_or(width, |c| width.max(*c as usize + 1));
+        t.places.resize(width, usize::MAX);
+
+        let mut new = vec![false; width];
+        grid.columns[body..].iter().for_each(|c| new[*c as usize] = true);
+        let new: Vec<usize> = (0..width).filter(|c| new[*c] && t.places[*c] == usize::MAX).collect();
+        for c in &new {
+            t.places[*c] = t.columns.len();
+            t.columns.push(*c as u32);
+        }
+        let count = t.columns.len();
+        t.balance.resize(count, 0);
+        t.remarks.resize(count, 0);
+        for i in body..grid.columns.len() {
+            t.balance[t.places[grid.columns[i] as usize]] += if grid.numbers[i] { 1 } else { -1 };
+        }
+        for i in t.numeric.len()..count {
+            let known = self.known.and_then(|k| k.places.get(t.columns[i] as usize).and_then(|p| k.balance.get(*p)));
+            t.numeric.push(*known.unwrap_or(&t.balance[i]) > 0);
+        }
+        t.mixed |= t.numeric.iter().zip(&t.balance).any(|(n, b)| *n != (*b > 0));
+        t.points |= grid.points;
+        t.notes.extend(grid.notes.iter().cloned());
+
+        let mut out = Vec::with_capacity(grid.text.len() + grid.columns.len() * 2);
+        let name = |c: &usize| grid.names.as_ref().and_then(|n| n.get(*c)).cloned().unwrap_or_default();
+        let names: Vec<String> = new.iter().map(name).collect();
+        if first && grid.names.is_some() {
+            line(&mut out, &names.iter().map(String::as_bytes).collect::<Vec<_>>());
+        }
+        let mut cells: Vec<&[u8]> = vec![b""; count];
+        for row in start..grid.rows.len() {
+            let filled = grid.cells(row);
             if filled.is_empty() {
                 continue;
             }
             for i in filled.clone() {
-                let (place, text) = (places[self.columns[i] as usize], &self.text[self.span(i)]);
+                let (place, text) = (t.places[grid.columns[i] as usize], &grid.text[grid.span(i)]);
                 // The first rows may have names and units.
-                let remark = balance[place] > 0 && !self.numbers[i] && row > start + 2;
+                let remark = t.numeric[place] && !grid.numbers[i] && (row > start + 2 || !first);
                 if remark && csv::number(text, b'.').is_none() {
-                    remarks[place] += !csv::is_null(text) as usize;
+                    t.remarks[place] += !csv::is_null(text) as usize;
                 } else {
                     cells[place] = text;
                 }
             }
             line(&mut out, &cells);
-            filled.for_each(|i| cells[places[self.columns[i] as usize]] = b"");
+            filled.for_each(|i| cells[t.places[grid.columns[i] as usize]] = b"");
         }
-        (out, remarks)
+        // Also for numbers that someone typed as text with a decimal comma: they would be misread otherwise.
+        let points = t.points || self.known.is_some_and(|k| k.points);
+        Ok(Some(Block { text: out, added: if first { Vec::new() } else { names }, decimal: points.then_some(b'.') }))
     }
+}
 
-    pub fn table(&self, source: &'static str, overrides: &Overrides) -> Result<Table, String> {
-        let format = Overrides {
-            delimiter: Some(BREAK as char),
-            // Also for numbers that someone typed as text with a decimal comma: they would be misread otherwise.
-            decimal: self.points.then_some('.'),
-            header: if self.names.is_some() { Some(true) } else { overrides.header },
-            scale: overrides.scale.clone(),
-            lines: false,
+/// Starts to read a sheet from the beginning.
+pub type Open<'s> = dyn Fn() -> Result<Box<dyn Sheet + 's>, String> + 's;
+
+/// The table of a sheet. `named` tells whether it comes with the names of its columns.
+pub fn table(open: &Open, named: bool, source: &'static str, overrides: &Overrides) -> Result<Table, String> {
+    table_from(open()?, open, named, source, overrides)
+}
+
+/// The same with a sheet that is open already.
+pub fn table_from<'s>(
+    sheet: Box<dyn Sheet + 's>,
+    open: &Open<'s>,
+    named: bool,
+    source: &'static str,
+    overrides: &Overrides,
+) -> Result<Table, String> {
+    let format = Overrides {
+        delimiter: Some(BREAK as char),
+        decimal: None,
+        header: if named { Some(true) } else { overrides.header },
+        scale: overrides.scale.clone(),
+        lines: false,
+    };
+    let (mut known, opened) = (None, RefCell::new(Some(sheet)));
+    loop {
+        let totals = RefCell::new(Totals::default());
+        let found = {
+            let (known, totals) = (known.as_ref(), &totals);
+            let start = || {
+                let sheet = opened.borrow_mut().take().map_or_else(open, Ok)?;
+                Ok(Box::new(Writer { sheet, totals, known, begun: false }) as Box<dyn Blocks>)
+            };
+            csv::load_blocks(&start, &format)
         };
-        let (text, remarks) = self.write();
-        let mut table = csv::load(&text, &format)?;
-        table.columns.iter_mut().zip(remarks).for_each(|(c, n)| c.bad += n);
+        let totals = totals.into_inner();
+        // Going by the first part of a long sheet was wrong.
+        let decimal = found.as_ref().ok().and_then(|t| t.format.as_ref()).map(|f| f.decimal);
+        if known.is_none() && (totals.mixed || totals.points && decimal == Some(b',')) {
+            known = Some(totals);
+            continue;
+        }
+        let mut table = found?;
+        table.columns.iter_mut().zip(&totals.remarks).for_each(|(c, n)| c.bad += n);
+        if !totals.columns.is_sorted() && totals.columns.len() == table.columns.len() {
+            let mut columns: Vec<_> = totals.columns.iter().zip(table.columns).collect();
+            columns.sort_by_key(|c| c.0);
+            table.columns = columns.into_iter().map(|c| c.1).collect();
+        }
         (table.source, table.format) = (source, None);
-        table.notes.extend(self.notes.iter().cloned());
-        Ok(table)
+        table.notes.extend(totals.notes);
+        return Ok(table);
     }
 }
 
@@ -206,13 +347,28 @@ fn line(out: &mut Vec<u8>, cells: &[&[u8]]) {
 mod tests {
     use super::*;
 
+    /// A sheet that is in the memory.
+    struct Whole(Option<Grid>);
+
+    impl Sheet for Whole {
+        fn next(&mut self) -> Result<Option<Grid>, String> {
+            Ok(self.0.take())
+        }
+    }
+
+    fn load(make: impl Fn() -> Grid, how: &Overrides) -> Table {
+        table(&|| Ok(Box::new(Whole(Some(make())))), false, "Test", how).unwrap()
+    }
+
     fn text(rows: &[&str]) -> String {
         let mut g = Grid::default();
         for row in rows {
             row.split('|').enumerate().for_each(|(i, c)| g.cell(i, c.as_bytes()));
             g.end_row();
         }
-        String::from_utf8(g.write().0).unwrap().replace(BREAK as char, "|")
+        let (sheet, totals) = (Box::new(Whole(Some(g))), RefCell::default());
+        let block = Writer { sheet, totals: &totals, known: None, begun: false }.next().unwrap().unwrap();
+        String::from_utf8(block.text).unwrap().replace(BREAK as char, "|")
     }
 
     #[test]
@@ -232,20 +388,23 @@ mod tests {
 
     #[test]
     fn remarks_between_numbers() {
-        let mut g = Grid::default();
-        (0..2).for_each(|c| g.cell(c, [&b"t"[..], b"level"][c]));
-        g.end_row();
-        for i in 0..20 {
-            g.number(0, i.to_string().as_bytes());
-            match i {
-                4 => g.cell(1, b"broken"),
-                5 => g.cell(1, b":"),
-                6 => g.cell(1, b"2.5"),
-                _ => g.number(1, b"1.5"),
-            }
+        let make = || {
+            let mut g = Grid::default();
+            (0..2).for_each(|c| g.cell(c, [&b"t"[..], b"level"][c]));
             g.end_row();
-        }
-        let t = g.table("Test", &Default::default()).unwrap();
+            for i in 0..20 {
+                g.number(0, i.to_string().as_bytes());
+                match i {
+                    4 => g.cell(1, b"broken"),
+                    5 => g.cell(1, b":"),
+                    6 => g.cell(1, b"2.5"),
+                    _ => g.number(1, b"1.5"),
+                }
+                g.end_row();
+            }
+            g
+        };
+        let t = load(make, &Default::default());
         let csv::Data::Number(v) = &t.columns[1].data else { panic!() };
         assert!((v.at(4).is_nan(), v.at(5).is_nan(), v.at(6), v.at(7)) == (true, true, 2.5, 1.5));
         assert_eq!((t.rows, t.columns[1].bad), (20, 1));
@@ -253,14 +412,52 @@ mod tests {
 
     #[test]
     fn cells_survive() {
-        let mut g = Grid::default();
-        for row in [["#t", "note"], ["", "a \"b\"\nc"], ["1", "x"]] {
-            row.iter().enumerate().for_each(|(i, c)| g.cell(i, c.as_bytes()));
-            g.end_row();
-        }
-        let t = g.table("Test", &Overrides { header: Some(true), ..Default::default() }).unwrap();
+        let make = || {
+            let mut g = Grid::default();
+            for row in [["#t", "note"], ["", "a \"b\"\nc"], ["1", "x"]] {
+                row.iter().enumerate().for_each(|(i, c)| g.cell(i, c.as_bytes()));
+                g.end_row();
+            }
+            g
+        };
+        let t = load(make, &Overrides { header: Some(true), ..Default::default() });
         assert_eq!((t.rows, t.columns[0].name.as_str()), (2, "t"));
         let csv::Data::Text { labels, .. } = &t.columns[1].data else { panic!() };
         assert_eq!(**labels, ["a \"b\"\nc", "x"]);
+    }
+
+    /// Columns that begin late or turn out to be something else than at the start.
+    #[test]
+    fn long_sheets_come_in_parts() {
+        struct Parts(usize);
+        impl Sheet for Parts {
+            fn next(&mut self) -> Result<Option<Grid>, String> {
+                let mut g = Grid::default();
+                g.names = Some(["t", "late", "v", "c"].map(str::to_owned).to_vec());
+                for i in self.0 * 10..self.0 * 10 + 10 {
+                    g.number(0, i.to_string().as_bytes());
+                    if i >= 20 {
+                        g.number(1, b"1.5");
+                    }
+                    if i < 10 {
+                        g.cell(2, b"off")
+                    } else {
+                        g.number(2, b"7")
+                    }
+                    g.cell(3, b"3,5");
+                    g.end_row();
+                }
+                self.0 += 1;
+                Ok((self.0 <= 20).then_some(g))
+            }
+        }
+        let t = table(&|| Ok(Box::new(Parts(0))), true, "Test", &Default::default()).unwrap();
+        let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!((t.rows, names), (200, vec!["t", "late", "v", "c"]));
+        let values = |c: usize| if let csv::Data::Number(v) = &t.columns[c].data { v.to_vec() } else { panic!("{c}") };
+        assert!(values(1).iter().enumerate().all(|(i, v)| if i < 20 { v.is_nan() } else { *v == 1.5 }));
+        assert!(values(2).iter().enumerate().all(|(i, v)| if i < 10 { v.is_nan() } else { *v == 7.0 }));
+        // Texts in the first three rows may have been names or units.
+        assert!(t.columns[2].bad >= 7);
     }
 }

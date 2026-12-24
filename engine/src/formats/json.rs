@@ -1,7 +1,16 @@
 //! JSON: a list of records, one record per line, or lists of values by their names, also deep inside of a document.
 
-use super::grid::Grid;
-use std::{borrow::Cow, collections::HashMap};
+use super::grid::{self, Grid, Sheet};
+use crate::{
+    csv::{self, Overrides, Table},
+    par,
+    source::{Bytes, Text as Letters, block},
+};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 /// Longer lists inside of a record are no columns.
 const LONGEST: usize = 16;
@@ -214,6 +223,7 @@ struct Rows {
     /// The name of a value inside of others.
     path: Vec<u8>,
     count: usize,
+    /// Whether the columns have names.
     named: bool,
     long: bool,
 }
@@ -276,52 +286,336 @@ impl Rows {
 
     fn record(&mut self, v: &Value) {
         match v {
-            Value::Object(_) => {
-                self.named = true;
-                self.value(v);
-            }
+            Value::Object(_) => self.value(v),
             Value::List(items) => {
                 items.iter().take(MOST_COLUMNS).enumerate().for_each(|(i, v)| self.put(i, v));
             }
             v => self.put(0, v),
         }
+        self.end();
+    }
+
+    fn end(&mut self) {
         self.grid.end_row();
         self.count += 1;
     }
 
-    fn finish(mut self) -> Grid {
+    /// The rows up to here. More of them may follow.
+    fn take(&mut self) -> Grid {
+        let mut grid = std::mem::take(&mut self.grid);
+        if self.named {
+            grid.names = Some(self.names.clone());
+        }
+        grid
+    }
+
+    /// What to say about all rows.
+    fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
         if self.names.len() >= MOST_COLUMNS {
-            self.grid.notes.push(format!("Only the first {MOST_COLUMNS} names are shown"));
+            notes.push(format!("Only the first {MOST_COLUMNS} names are shown"));
         }
         if self.long {
-            self.grid.notes.push(format!("Lists with more than {LONGEST} values inside of records are left out"));
+            notes.push(format!("Lists with more than {LONGEST} values inside of records are left out"));
         }
-        if self.named {
-            self.grid.names = Some(self.names);
+        notes
+    }
+}
+
+// ---------------------------------------------------------------- text in pieces
+
+/// A text of which only the part in use is in the memory.
+struct Feed<'a> {
+    text: Letters<'a>,
+    data: Vec<u8>,
+    at: usize,
+    /// Where `data` starts in the text.
+    base: u64,
+    ended: bool,
+}
+
+impl<'a> Feed<'a> {
+    fn new(bytes: &Bytes<'a>, at: u64) -> Result<Self, String> {
+        Ok(Self { text: Letters::at(bytes, at)?, data: Vec::new(), at: 0, base: at, ended: false })
+    }
+
+    /// Reads on. What was used before is gone then.
+    fn more(&mut self) -> Result<(), String> {
+        self.data.drain(..self.at);
+        (self.base, self.at) = (self.base + self.at as u64, 0);
+        // Of long records, twice as much each time.
+        let n = self.data.len().max(block().min(1 << 20));
+        self.ended |= self.text.fill(&mut self.data, n)? == 0;
+        Ok(())
+    }
+
+    fn position(&self) -> u64 {
+        self.base + self.at as u64
+    }
+
+    fn peek(&mut self) -> Result<Option<u8>, String> {
+        loop {
+            let mut p = Parser { data: &self.data, at: self.at };
+            let found = p.peek();
+            self.at = p.at;
+            if found.is_some() || self.ended {
+                return Ok(found);
+            }
+            self.more()?;
         }
-        self.grid
+    }
+
+    fn eat(&mut self, c: u8) -> Result<bool, String> {
+        let found = self.peek()? == Some(c);
+        self.at += found as usize;
+        Ok(found)
+    }
+
+    /// Passes the next value to `f`. None if it is damaged; its place stays the same then.
+    fn value<R>(&mut self, depth: usize, f: impl FnOnce(&Value) -> R) -> Result<Option<R>, String> {
+        loop {
+            let mut p = Parser { data: &self.data[self.at..], at: 0 };
+            let found = p.value(depth);
+            let left = p.data.len() - p.at;
+            match &found {
+                // A number may go on.
+                Some(v) if left > 0 || self.ended => {
+                    let (out, used) = (f(v), p.at);
+                    self.at += used;
+                    return Ok(Some(out));
+                }
+                // `\u1234` is the longest that counts as one.
+                None if left > 6 || self.ended => return Ok(None),
+                _ => {}
+            }
+            self.more()?;
+        }
+    }
+
+    /// Passes over a value without a closer look. False if the text ends before.
+    fn skip(&mut self) -> Result<bool, String> {
+        if !matches!(self.peek()?, Some(b'[' | b'{')) {
+            return Ok(self.value(0, |_| ())?.is_some());
+        }
+        let (mut depth, mut quoted) = (0, false);
+        loop {
+            while let Some(c) = self.data.get(self.at) {
+                self.at += 1;
+                match (quoted, c) {
+                    (_, b'"') => quoted = !quoted,
+                    (true, b'\\') if self.at < self.data.len() => self.at += 1,
+                    (true, b'\\') => {
+                        self.at -= 1;
+                        break;
+                    }
+                    (false, b'[' | b'{') => depth += 1,
+                    (false, b']' | b'}') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok(true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if self.ended {
+                return Ok(false);
+            }
+            self.more()?;
+        }
+    }
+
+    /// Goes to the next item after one, and tells whether there is one. None if the text is damaged.
+    fn next_item(&mut self, end: u8) -> Result<Option<bool>, String> {
+        Ok(if self.eat(end)? {
+            Some(false)
+        } else if self.eat(b',')? {
+            Some(true)
+        } else {
+            None
+        })
     }
 }
 
 // ---------------------------------------------------------------- documents
 
-/// A table inside of a document.
-enum Found<'v, 'a> {
-    Records(&'v [Value<'a>], Option<Vec<String>>, Option<&'v [Value<'a>]>),
-    /// Lists of values with their names.
-    Lists(Vec<(&'v Text<'a>, &'v [Value<'a>])>),
-    /// Objects with the same names in each one, which are the rows if the flag is set.
-    Objects(&'v [(Text<'a>, Value<'a>)], bool),
+/// What labels are.
+#[derive(Clone, Copy)]
+struct Labels {
+    /// They only count the rows.
+    count: bool,
+    /// All have 13 digits. Pandas writes times as milliseconds.
+    millis: bool,
+}
+
+impl Labels {
+    const NONE: Self = Self { count: true, millis: true };
+
+    fn see(&mut self, i: usize, label: &[u8]) {
+        self.count &= label == i.to_string().as_bytes();
+        self.millis &= label.len() == 13 && label.iter().all(u8::is_ascii_digit);
+    }
+
+    /// The name for their column, if they need one.
+    fn name(self) -> Option<&'static str> {
+        if self.count { None } else { Some(if self.millis { "time" } else { "index" }) }
+    }
+}
+
+/// What a value is, with only the first ones of what is inside of it, and where it starts.
+struct Outline {
+    at: u64,
+    what: What,
+}
+
+enum What {
+    Plain { text: Vec<u8>, is_text: bool },
+    List { items: Vec<Outline>, count: usize, plain: bool, labels: Labels },
+    Object { fields: Vec<(Vec<u8>, Outline)>, like: Like, labels: Labels, alike: bool },
+}
+
+/// What two objects have in common if they are rows or columns of one table.
+#[derive(Clone, Copy, PartialEq)]
+struct Like {
+    count: usize,
+    names: u64,
+    /// Nothing is inside of the values.
+    plain: bool,
+}
+
+impl Outline {
+    fn read(f: &mut Feed, depth: usize) -> Result<Option<Self>, String> {
+        /// Of values with others inside, and of plain ones, which may be the names of columns.
+        const KEPT: [usize; 2] = [100, MOST_COLUMNS];
+        let first = f.peek()?;
+        let at = f.position();
+        if depth > 100 {
+            return Ok(None);
+        }
+        let mut labels = Labels::NONE;
+        match first {
+            Some(b'[') => {
+                f.at += 1;
+                let (mut items, mut count, mut plain) = (Vec::new(), 0, true);
+                let mut more = !f.eat(b']')?;
+                while more {
+                    let is_plain = !matches!(f.peek()?, Some(b'[' | b'{'));
+                    let kept = items.len() < KEPT[is_plain as usize];
+                    plain &= is_plain;
+                    if is_plain {
+                        let at = f.position();
+                        let look = |v: &Value| {
+                            labels.see(count, v.cell());
+                            kept.then(|| Self::plain(at, v))
+                        };
+                        let Some(item) = f.value(depth + 1, look)? else { return Ok(None) };
+                        items.extend(item);
+                    } else if kept {
+                        let Some(item) = Self::read(f, depth + 1)? else { return Ok(None) };
+                        items.push(item);
+                    } else if !f.skip()? {
+                        return Ok(None);
+                    }
+                    count += 1;
+                    let Some(next) = f.next_item(b']')? else { return Ok(None) };
+                    more = next;
+                }
+                Ok(Some(Self { at, what: What::List { items, count, plain, labels } }))
+            }
+            Some(b'{') => {
+                f.at += 1;
+                let (mut fields, mut names) = (Vec::new(), DefaultHasher::new());
+                let (mut like, mut alike, mut model) = (Like { count: 0, names: 0, plain: true }, true, None);
+                let mut more = !f.eat(b'}')?;
+                while more {
+                    let kept = fields.len() < MOST_COLUMNS;
+                    let see = |v: &Value| {
+                        labels.see(like.count, v.cell());
+                        v.cell().hash(&mut names);
+                        matches!(v, Value::Text(_)).then(|| if kept { v.cell().to_vec() } else { Vec::new() })
+                    };
+                    let Some(Some(name)) = f.value(depth + 1, see)? else { return Ok(None) };
+                    if !f.eat(b':')? {
+                        return Ok(None);
+                    }
+                    let is_plain = !matches!(f.peek()?, Some(b'[' | b'{'));
+                    like.plain &= is_plain;
+                    let inner = if fields.len() < KEPT[is_plain as usize] {
+                        let Some(v) = Self::read(f, depth + 1)? else { return Ok(None) };
+                        let inner = if let What::Object { like, .. } = v.what { Some(like) } else { None };
+                        fields.push((name, v));
+                        inner
+                    } else {
+                        let Some(inner) = f.value(depth + 1, Like::of)? else { return Ok(None) };
+                        inner
+                    };
+                    alike &= inner.is_some_and(|l| l.plain && l == *model.get_or_insert(l));
+                    like.count += 1;
+                    let Some(next) = f.next_item(b'}')? else { return Ok(None) };
+                    more = next;
+                }
+                like.names = names.finish();
+                Ok(Some(Self { at, what: What::Object { fields, like, labels, alike } }))
+            }
+            _ => f.value(depth, |v| Self::plain(at, v)),
+        }
+    }
+
+    fn plain(at: u64, v: &Value) -> Self {
+        let text = v.cell();
+        let text = text[..text.len().min(1000)].to_vec();
+        Self { at, what: What::Plain { text, is_text: matches!(v, Value::Text(_)) } }
+    }
+}
+
+impl Like {
+    fn of(v: &Value) -> Option<Self> {
+        let Value::Object(fields) = v else { return None };
+        let mut names = DefaultHasher::new();
+        fields.iter().for_each(|(name, _)| (&**name).hash(&mut names));
+        Some(Self { count: fields.len(), names: names.finish(), plain: fields.iter().all(|f| f.1.is_plain()) })
+    }
+}
+
+/// Where the table is in a text, and how it is written.
+pub enum Shape {
+    /// One value after the other. The flag tells whether they are objects.
+    Lines(bool),
+    List(List),
+    /// The rows are the values of an object, whose names may be another column.
+    Rows {
+        at: u64,
+        names: Vec<String>,
+        labels: Option<&'static str>,
+    },
+    /// The columns are lists or objects, and the first one may be the names inside of the objects.
+    Columns(Vec<Column>),
+}
+
+pub struct List {
+    at: u64,
+    /// The names of the columns if the rows are lists.
+    names: Option<Vec<String>>,
+    /// Another list with the label of each row, and a name for these.
+    index: Option<(u64, &'static str)>,
+    is_named: bool,
+}
+
+pub struct Column {
+    name: String,
+    at: u64,
+    is_label: bool,
 }
 
 /// The names in a list next to the rows.
-fn names(v: &Value) -> Option<Vec<String>> {
-    let Value::List(items) = v else { return None };
-    let one = |v: &Value| match v {
-        Value::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
-        Value::Object(fields) => {
+fn names(v: &Outline) -> Option<Vec<String>> {
+    let What::List { items, .. } = &v.what else { return None };
+    let text = |t: &[u8]| String::from_utf8_lossy(t).into_owned();
+    let one = |v: &Outline| match &v.what {
+        What::Plain { text: t, is_text: true } => Some(text(t)),
+        What::Object { fields, .. } => {
             let name = fields.iter().find(|(k, _)| matches!(&**k, b"name" | b"text" | b"id"))?;
-            Some(String::from_utf8_lossy(name.1.cell()).into_owned())
+            if let What::Plain { text: t, .. } = &name.1.what { Some(text(t)) } else { Some(String::new()) }
         }
         _ => None,
     };
@@ -330,204 +624,369 @@ fn names(v: &Value) -> Option<Vec<String>> {
 
 /// Finds the largest table in a document, and its number of rows. The outer one is better than one inside of its
 /// records, unless that is far longer.
-fn find<'v, 'a>(v: &'v Value<'a>) -> Option<(usize, Found<'v, 'a>)> {
-    let better = |a: Option<(usize, Found<'v, 'a>)>, b: Option<(usize, Found<'v, 'a>)>, factor: usize| match (a, b) {
+fn find(v: &Outline) -> Option<(usize, Shape)> {
+    let better = |a: Option<(usize, Shape)>, b: Option<(usize, Shape)>, factor: usize| match (a, b) {
         (Some(a), Some(b)) => Some(if b.0 > a.0 * factor { b } else { a }),
         (a, b) => a.or(b),
     };
-    match v {
-        Value::List(items) => {
-            let records = items.len() > 1 && !items.iter().all(Value::is_plain);
-            let own = records.then_some((items.len(), Found::Records(items, None, None)));
+    let text = |t: &[u8]| String::from_utf8_lossy(t).into_owned();
+    match &v.what {
+        What::Plain { .. } => None,
+        What::List { items, count, plain, .. } => {
+            let is_named = matches!(items.first(), Some(Outline { what: What::Object { .. }, .. }));
+            let list = || List { at: v.at, names: None, index: None, is_named };
+            let own = (*count > 1 && !plain).then(|| (*count, Shape::List(list())));
             let inner = items.iter().take(100).map(find).fold(None, |a, b| better(a, b, 1));
             better(own, inner, 10)
         }
-        Value::Object(fields) => {
-            let lists: Vec<_> = fields
-                .iter()
-                .filter_map(|(k, v)| if let Value::List(items) = v { Some((k, &items[..])) } else { None })
-                .filter(|(_, items)| items.len() > 1 && items.iter().all(Value::is_plain))
-                .collect();
-            let longest = lists.iter().map(|l| l.1.len()).max().unwrap_or(0);
-            let same: Vec<_> = lists.into_iter().filter(|l| l.1.len() == longest).collect();
-
-            let first = if let Some((_, Value::Object(f))) = fields.first() { &f[..] } else { &[] };
-            let like_first = |(_, v): &(Text, Value)| match v {
-                Value::Object(f) => {
-                    f.len() == first.len() && f.iter().zip(first).all(|(a, b)| a.0 == b.0 && a.1.is_plain())
+        What::Object { fields, like, labels, alike } => {
+            let lists = || {
+                fields.iter().filter_map(|(k, v)| match v.what {
+                    What::List { count, plain: true, .. } if count > 1 => Some((k, v.at, count)),
+                    _ => None,
+                })
+            };
+            let longest = lists().map(|l| l.2).max().unwrap_or(0);
+            let first = match fields.first() {
+                Some((_, Outline { at, what: What::Object { fields, like, labels, .. } })) => {
+                    Some((*at, fields, like.count, labels))
                 }
-                _ => false,
+                _ => None,
             };
-            let own = if !first.is_empty() && fields.len() + first.len() > 3 && fields.iter().all(like_first) {
-                let rows = fields.len() > first.len();
-                Some((fields.len().max(first.len()), Found::Objects(fields, rows)))
-            } else {
-                (longest > 1).then_some((longest, Found::Lists(same)))
+            let own = match first {
+                Some((first_at, inside, size, inner)) if *alike && size > 0 && like.count + size > 3 => {
+                    let shape = if like.count > size {
+                        let names = inside.iter().map(|f| text(&f.0)).collect();
+                        Shape::Rows { at: v.at, names, labels: labels.name() }
+                    } else {
+                        let label = inner.name().map(|n| Column { name: n.to_owned(), at: first_at, is_label: true });
+                        let one = |(k, v): &(Vec<u8>, Outline)| Column { name: text(k), at: v.at, is_label: false };
+                        Shape::Columns(label.into_iter().chain(fields.iter().map(one)).collect())
+                    };
+                    Some((like.count.max(size), shape))
+                }
+                _ => (longest > 1).then(|| {
+                    let same = lists().filter(|l| l.2 == longest);
+                    let one = |(k, at, _): (&Vec<u8>, u64, _)| Column { name: text(k), at, is_label: false };
+                    (longest, Shape::Columns(same.map(one).collect()))
+                }),
             };
+            let is_lists = own.is_some() && !(*alike && first.is_some());
 
             let near =
                 |words: &[&str]| fields.iter().find(|(k, _)| words.iter().any(|w| w.as_bytes() == &**k)).map(|f| &f.1);
             let inner = fields.iter().map(|(_, v)| {
                 let mut found = find(v);
-                if let (Some((n, Found::Records(items, head @ None, index))), Value::List(own)) = (&mut found, v)
-                    && std::ptr::eq(*items, &own[..])
-                    && matches!(items.first(), Some(Value::List(_)))
+                if let (Some((n, Shape::List(list))), What::List { items, .. }) = (&mut found, &v.what)
+                    && list.at == v.at
+                    && matches!(items.first(), Some(Outline { what: What::List { .. }, .. }))
                 {
-                    *head = near(&["columns", "fields", "header", "headers", "names", "keys"]).and_then(names);
-                    *index = match near(&["index"]) {
-                        Some(Value::List(i)) if i.len() == *n && i.iter().all(Value::is_plain) => Some(i),
+                    list.names = near(&["columns", "fields", "header", "headers", "names", "keys"]).and_then(names);
+                    list.is_named = list.names.is_some();
+                    list.index = near(&["index"]).and_then(|i| match i.what {
+                        What::List { count, plain: true, labels, .. } if count == *n => Some((i.at, labels.name()?)),
                         _ => None,
-                    };
+                    });
                 }
                 found
             });
             // The list of the names is no table if there are rows, too.
             let inner = inner.fold(None, |a, b| better(a, b, 1));
             match (&own, &inner) {
-                (Some((n, Found::Lists(_))), Some((m, Found::Records(..)))) if m * 10 >= *n => inner,
+                (Some((n, _)), Some((m, Shape::List(_)))) if is_lists && m * 10 >= *n => inner,
                 _ => better(own, inner, 1),
             }
         }
-        _ => None,
     }
 }
 
-/// The name for the labels of the rows. Pandas writes times as milliseconds.
-fn index_name<'k>(mut keys: impl Iterator<Item = &'k [u8]>) -> &'static str {
-    if keys.all(|k| k.len() == 13 && k.iter().all(u8::is_ascii_digit)) { "time" } else { "index" }
-}
+/// How many values are looked at to tell whether a text is JSON.
+const TRIED: usize = 1000;
 
-/// Whether the labels only count the rows.
-fn counts<'k>(keys: impl Iterator<Item = &'k [u8]>) -> bool {
-    keys.enumerate().all(|(i, k)| k == i.to_string().as_bytes())
-}
-
-fn table(found: Found) -> Grid {
-    let mut rows = Rows::default();
-    let text = |t: &[u8]| String::from_utf8_lossy(t).into_owned();
-    match found {
-        Found::Records(items, names, index) => {
-            let index = index.filter(|i| !counts(i.iter().map(Value::cell)));
-            let shift = index.is_some() as usize;
-            for (i, v) in items.iter().enumerate() {
-                match v {
-                    Value::List(cells) if names.is_some() => {
-                        index.iter().for_each(|index| rows.put(0, &index[i]));
-                        cells.iter().enumerate().for_each(|(c, v)| rows.put(c + shift, v));
-                        rows.grid.end_row();
-                    }
-                    v => rows.record(v),
-                }
-            }
-            if let Some(names) = names {
-                let first = index.map(|i| index_name(i.iter().map(Value::cell)).to_owned());
-                (rows.named, rows.names) = (true, first.into_iter().chain(names).collect());
-            }
-        }
-        Found::Lists(lists) => {
-            for i in 0..lists.first().map_or(0, |l| l.1.len()) {
-                lists.iter().enumerate().for_each(|(c, l)| rows.put(c, &l.1[i]));
-                rows.grid.end_row();
-            }
-            (rows.named, rows.names) = (true, lists.iter().map(|l| text(l.0)).collect());
-        }
-        Found::Objects(fields, are_rows) => {
-            let inner = |i: usize| if let Value::Object(f) = &fields[i].1 { &f[..] } else { &[] };
-            let (outer_keys, inner_keys) = (|| fields.iter().map(|f| &*f.0), || inner(0).iter().map(|f| &*f.0));
-            let (labels, names): (Vec<&[u8]>, Vec<&[u8]>) = if are_rows {
-                (outer_keys().collect(), inner_keys().collect())
-            } else {
-                (inner_keys().collect(), outer_keys().collect())
-            };
-            let shift = !counts(labels.iter().copied()) as usize;
-            for (r, label) in labels.iter().enumerate() {
-                if shift > 0 {
-                    rows.grid.cell(0, label);
-                }
-                for c in 0..names.len() {
-                    rows.put(c + shift, if are_rows { &inner(r)[c].1 } else { &inner(c)[r].1 });
-                }
-                rows.grid.end_row();
-            }
-            let first = (shift > 0).then(|| index_name(labels.iter().copied()).to_owned());
-            (rows.named, rows.names) = (true, first.into_iter().chain(names.iter().map(|n| text(n))).collect());
-        }
-    }
-    rows.finish()
-}
-
-/// Reads one value after the other.
-fn lines(data: &[u8]) -> Option<Grid> {
-    let mut p = Parser { data, at: 0 };
-    let (mut rows, mut bad) = (Rows::default(), 0);
-    while p.peek().is_some() {
-        let start = p.at;
-        let value = p.value(0).filter(|v| !v.is_plain());
-        // Whatever comes next has to be on its own line.
-        let ended = matches!(p.data.get(p.at), None | Some(b'\n' | b'\r' | b' ' | b',' | b'{' | 0x1e));
-        if let Some(v) = value.filter(|_| ended) {
-            rows.record(&v);
-            p.eat(b',');
-        } else {
-            bad += 1;
-            p.at = start + data[start..].iter().position(|c| *c == b'\n').unwrap_or(data.len() - start);
-        }
-    }
-    if bad > rows.count {
-        return None;
-    }
-    let mut grid = rows.finish();
-    if bad > 0 {
-        grid.notes.push(format!("{bad} {} left out", if bad == 1 { "damaged line is" } else { "damaged lines are" }));
-    }
-    Some(grid)
-}
-
-/// None if this is something else after all.
-pub fn load(data: &[u8]) -> Option<Grid> {
-    let mut p = Parser { data, at: 0 };
-    if p.peek()? == b'{' {
-        let document = p.value(0);
+/// Finds the table in a text. None if this is something else after all.
+pub fn open(bytes: &Bytes) -> Result<Option<Shape>, String> {
+    let mut f = Feed::new(bytes, 0)?;
+    if f.peek()? == Some(b'{') {
+        let document = Outline::read(&mut f, 0)?.filter(|_| matches!(f.peek(), Ok(None)));
         return match document {
-            Some(v) if p.peek().is_none() => match find(&v) {
-                Some((_, found)) => Some(table(found)),
-                None => {
-                    let mut rows = Rows::default();
-                    rows.record(&v);
-                    Some(rows.finish())
-                }
-            },
-            _ => lines(data),
+            Some(v) => Ok(Some(find(&v).map_or(Shape::Lines(true), |f| f.1))),
+            None => lines(bytes),
         };
     }
-    if !p.eat(b'[') {
-        return None;
+    if !f.eat(b'[')? {
+        return Ok(None);
     }
-    let (mut rows, mut first) = (Rows::default(), None);
-    let mut complete = p.eat(b']');
-    while !complete {
-        let Some(v) = p.value(1) else { break };
-        rows.record(&v);
-        first = if rows.count == 1 { Some(v) } else { None };
-        complete = p.eat(b']');
-        if !complete && !p.eat(b',') {
-            break;
+    let list = |is_named| Shape::List(List { at: 0, names: None, index: None, is_named });
+    if f.eat(b']')? {
+        return if f.peek()?.is_some() { lines(bytes) } else { Ok(Some(list(false))) };
+    }
+    let Some(first) = Outline::read(&mut f, 1)? else { return Ok(None) };
+    let is_named = matches!(first.what, What::Object { .. });
+    match f.next_item(b']')? {
+        None => return Ok(None),
+        Some(false) if f.peek()?.is_some() => return lines(bytes),
+        Some(false) => return Ok(Some(find(&first).map_or(list(is_named), |f| f.1))),
+        Some(true) => {}
+    }
+    // Each line may be a list, which is not that long.
+    let mut count = 1;
+    while f.position() < block() as u64 {
+        let good = if count < TRIED { f.value(1, |_| ())?.is_some() } else { f.skip()? };
+        count += good as usize;
+        match if good { f.next_item(b']')? } else { None } {
+            Some(true) => {}
+            Some(false) if f.peek()?.is_some() => return lines(bytes),
+            Some(false) => break,
+            // What was read of a long list is still useful.
+            None => return Ok((count > 1 && is_named).then(|| list(true))),
         }
     }
-    if complete && p.peek().is_some() {
-        return lines(data);
-    }
-    if let Some((_, found)) = first.as_ref().filter(|_| complete).and_then(find) {
-        return Some(table(found));
-    }
-    if !complete {
-        // What was read of a long list is still useful.
-        if rows.count < 2 || !rows.named {
-            return None;
+    Ok(Some(list(is_named)))
+}
+
+fn lines(bytes: &Bytes) -> Result<Option<Shape>, String> {
+    let mut l = Lines { feed: Feed::new(bytes, 0)?, bad: 0 };
+    let (mut count, mut is_named) = (0, false);
+    while count + l.bad < TRIED
+        && let Some(good) = l.next(|v| matches!(v, Value::Object(_)))?
+    {
+        if let Some(object) = good {
+            is_named |= object;
+            count += 1;
         }
-        rows.grid.notes.push(format!("The file is damaged or incomplete after row {}", rows.count));
     }
-    Some(rows.finish())
+    Ok((l.bad <= count).then_some(Shape::Lines(is_named)))
+}
+
+// ---------------------------------------------------------------- tables
+
+/// Reads one value after the other.
+struct Lines<'a> {
+    feed: Feed<'a>,
+    bad: usize,
+}
+
+impl Lines<'_> {
+    /// Passes the next value to `f`. The inner result is none if it is damaged, and the outer one at the end.
+    fn next<R>(&mut self, f: impl FnOnce(&Value) -> R) -> Result<Option<Option<R>>, String> {
+        let feed = &mut self.feed;
+        if feed.peek()?.is_none() {
+            return Ok(None);
+        }
+        // Whatever comes next has to be on its own line.
+        let after = |p: &Feed| matches!(p.data.get(p.at), None | Some(b'\n' | b'\r' | b' ' | b',' | b'{' | 0x1e));
+        let start = feed.position();
+        let found = feed.value(0, |v| (!v.is_plain()).then(|| f(v)))?.flatten();
+        if let Some(out) = found.filter(|_| after(feed)) {
+            feed.eat(b',')?;
+            return Ok(Some(Some(out)));
+        }
+        self.bad += 1;
+        // The rest of the line, from where the value began if that is still there.
+        feed.at = start.checked_sub(feed.base).map_or(feed.at, |at| at as usize);
+        loop {
+            if let Some(n) = feed.data[feed.at..].iter().position(|c| *c == b'\n') {
+                feed.at += n;
+                break;
+            }
+            feed.at = feed.data.len();
+            if feed.ended {
+                break;
+            }
+            feed.more()?;
+        }
+        Ok(Some(None))
+    }
+}
+
+enum Way<'a> {
+    Lines(Lines<'a>),
+    /// With the labels of the rows, and whether there are names for the columns.
+    List(Feed<'a>, Option<Feed<'a>>, bool),
+    /// And whether the names are labels.
+    Rows(Feed<'a>, bool),
+}
+
+struct Records<'a> {
+    way: Way<'a>,
+    rows: Rows,
+    ended: bool,
+}
+
+impl<'a> Records<'a> {
+    fn new(bytes: &Bytes<'a>, shape: &Shape) -> Result<Self, String> {
+        let mut rows = Rows::default();
+        let start = |at: u64| {
+            let mut f = Feed::new(bytes, at)?;
+            f.peek()?;
+            f.at += 1;
+            Ok::<_, String>(f)
+        };
+        let way = match shape {
+            Shape::Lines(is_named) => {
+                rows.named = *is_named;
+                Way::Lines(Lines { feed: Feed::new(bytes, 0)?, bad: 0 })
+            }
+            Shape::List(l) => {
+                rows.named = l.is_named;
+                if let Some(names) = &l.names {
+                    let first = l.index.map(|i| i.1.to_owned());
+                    rows.names = first.into_iter().chain(names.iter().cloned()).collect();
+                }
+                Way::List(start(l.at)?, l.index.map(|i| start(i.0)).transpose()?, l.names.is_some())
+            }
+            Shape::Rows { at, names, labels } => {
+                rows.named = true;
+                rows.names = labels.iter().map(|l| l.to_string()).chain(names.iter().cloned()).collect();
+                Way::Rows(start(*at)?, labels.is_some())
+            }
+            Shape::Columns(_) => return Err("Columns are no records.".into()),
+        };
+        Ok(Self { way, rows, ended: false })
+    }
+
+    /// Reads one record. False at the end.
+    fn record(&mut self) -> Result<bool, String> {
+        let rows = &mut self.rows;
+        let damaged = |rows: &mut Rows| {
+            rows.grid.notes.push(format!("The file is damaged or incomplete after row {}", rows.count));
+            Ok(false)
+        };
+        match &mut self.way {
+            Way::Lines(l) => {
+                if l.next(|v| rows.record(v))?.is_some() {
+                    return Ok(true);
+                }
+                if l.bad > rows.count {
+                    return Err("The JSON in this file is damaged.".into());
+                } else if l.bad > 0 {
+                    let what = if l.bad == 1 { "damaged line is" } else { "damaged lines are" };
+                    rows.grid.notes.push(format!("{} {what} left out", l.bad));
+                }
+                Ok(false)
+            }
+            Way::List(f, index, has_names) => {
+                if rows.count == 0 && f.eat(b']')? {
+                    return Ok(false);
+                }
+                let shift = index.is_some() as usize;
+                if let Some(index) = index {
+                    index.value(1, |v| rows.put(0, v))?;
+                    index.next_item(b']')?;
+                }
+                let add = |v: &Value| match v {
+                    Value::List(cells) if *has_names => {
+                        cells.iter().take(MOST_COLUMNS).enumerate().for_each(|(c, v)| rows.put(c + shift, v));
+                        rows.end();
+                    }
+                    v => rows.record(v),
+                };
+                if f.value(1, add)?.is_none() {
+                    return damaged(rows);
+                }
+                f.next_item(b']')?.map_or_else(|| damaged(rows), Ok)
+            }
+            Way::Rows(f, has_labels) => {
+                let shift = *has_labels as usize;
+                if f.value(1, |v| {
+                    if shift > 0 {
+                        rows.grid.cell(0, v.cell())
+                    }
+                })?
+                .is_none()
+                    || !f.eat(b':')?
+                {
+                    return damaged(rows);
+                }
+                let add = |v: &Value| {
+                    if let Value::Object(fields) = v {
+                        fields.iter().enumerate().for_each(|(c, f)| rows.put(c + shift, &f.1));
+                    }
+                    rows.end();
+                };
+                if f.value(1, add)?.is_none() {
+                    return damaged(rows);
+                }
+                f.next_item(b'}')?.map_or_else(|| damaged(rows), Ok)
+            }
+        }
+    }
+}
+
+impl Sheet for Records<'_> {
+    fn next(&mut self) -> Result<Option<Grid>, String> {
+        if self.ended {
+            return Ok(None);
+        }
+        while !self.ended && !self.rows.grid.is_full() {
+            self.ended = !self.record()?;
+        }
+        if self.ended {
+            let notes = self.rows.notes();
+            self.rows.grid.notes.extend(notes);
+        }
+        Ok(Some(self.rows.take()))
+    }
+}
+
+/// Passes the values of a list or an object on, or the names in the latter.
+fn cells(bytes: &Bytes, column: &Column, each: &mut dyn FnMut(&[&[u8]])) -> Result<(), String> {
+    const AT_ONCE: usize = 1 << 16;
+    let mut f = Feed::new(bytes, column.at)?;
+    let is_object = f.peek()? == Some(b'{');
+    f.at += 1;
+    let (mut text, mut ends, mut more) = (Vec::new(), Vec::new(), true);
+    while more {
+        let mut add = |v: &Value| {
+            text.extend_from_slice(v.cell());
+            ends.push(text.len());
+        };
+        if is_object {
+            f.value(1, |v| {
+                if column.is_label {
+                    add(v)
+                }
+            })?;
+            f.eat(b':')?;
+        }
+        f.value(1, |v| {
+            if !column.is_label {
+                add(v)
+            }
+        })?;
+        more = f.next_item(if is_object { b'}' } else { b']' })? == Some(true);
+        if !more || ends.len() == AT_ONCE {
+            let starts = std::iter::once(0).chain(ends.iter().copied());
+            each(&starts.zip(&ends).map(|(from, to)| &text[from..*to]).collect::<Vec<_>>());
+            text.clear();
+            ends.clear();
+        }
+    }
+    Ok(())
+}
+
+pub fn table(bytes: &Bytes, shape: &Shape, overrides: &Overrides) -> Result<Table, String> {
+    const SOURCE: &str = "JSON";
+    let Shape::Columns(columns) = shape else {
+        let named = match shape {
+            Shape::Lines(is_named) => *is_named,
+            Shape::List(l) => l.is_named,
+            _ => true,
+        };
+        return grid::table(&|| Ok(Box::new(Records::new(bytes, shape)?)), named, SOURCE, overrides);
+    };
+    let (names, units) = csv::headings(columns.iter().map(|c| c.name.clone()).collect());
+    let found = par::map(columns.len(), |i| {
+        csv::text_column(names[i].clone(), units[i].clone(), &|each| cells(bytes, &columns[i], each))
+    });
+    let mut found = found.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let rows = found.iter().filter_map(csv::Column::rows).max().unwrap_or(0);
+    if found.iter().filter_map(csv::Column::rows).any(|n| n != rows) {
+        return Err("The JSON in this file is damaged.".into());
+    }
+    found.retain(|c| !matches!(c.data, csv::Data::Empty));
+    overrides.scale(&mut found);
+    Ok(Table { format: None, source: SOURCE, columns: found, rows, notes: Vec::new() })
 }
 
 #[cfg(test)]
@@ -536,7 +995,14 @@ mod tests {
     use crate::csv::{Data, Table};
 
     fn open(s: &str) -> Table {
-        load(s.as_bytes()).unwrap().table("JSON", &Default::default()).unwrap()
+        let read = || {
+            let (bytes, how) = (s.as_bytes(), Default::default());
+            let bytes = Bytes::new(&bytes);
+            super::table(&bytes, &super::open(&bytes).unwrap().unwrap(), &how).unwrap()
+        };
+        let (all, parts) = (read(), crate::source::tests::with_blocks(40, read));
+        assert_eq!(self::all(&all), self::all(&parts), "{s}");
+        all
     }
 
     /// The names of the columns and their values.
@@ -608,7 +1074,7 @@ mod tests {
     #[test]
     fn other_text_is_no_json() {
         for s in ["[Header]\na,b\n1,2\n", "{x}\n1\n2\n", "[1", "{", "[", "[[[["] {
-            assert!(load(s.as_bytes()).is_none(), "{s}");
+            assert!(super::open(&Bytes::new(&s.as_bytes())).unwrap().is_none(), "{s}");
         }
     }
 }
