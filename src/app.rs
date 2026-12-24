@@ -310,6 +310,8 @@ impl App {
         join: bool,
     ) -> Self {
         cc.egui_ctx.set_fonts(theme::fonts());
+        #[cfg(not(target_arch = "wasm32"))]
+        cc.egui_ctx.add_font_provider(Arc::<theme::SystemFonts>::default());
         // Zooming the interface would fight with zooming the plots.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let settings = Settings::load();

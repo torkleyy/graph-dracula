@@ -1,8 +1,10 @@
 //! JSON: a list of records, one record per line, or lists of values by their names, also deep inside of a document.
 
-use super::grid::{self, Grid, Sheet, Strings};
+use super::grid::{self, Grid, Sheet, Side};
 use crate::{
-    csv::{Overrides, Table},
+    csv::{Overrides, Place, Table},
+    live::Named,
+    marks::{find, first, marks, odd},
     par,
     source::{Bytes, CUT_OFF, Text as Letters, block},
 };
@@ -181,9 +183,113 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Passes the values of an object and their names to `each`. False if the line is none.
-pub fn fields(line: &[u8], each: &mut impl FnMut(&[u8], &[u8])) -> bool {
-    fn walk(path: &mut Vec<u8>, v: &Value, each: &mut impl FnMut(&[u8], &[u8])) {
+/// A plain value that is easy to read.
+struct Simple {
+    /// Where its text is, without quotes. Nothing has none.
+    start: usize,
+    end: usize,
+    next: usize,
+    is_number: bool,
+}
+
+/// None if a value needs a closer look.
+#[inline(always)]
+fn simple(d: &[u8], at: usize) -> Option<Simple> {
+    simple_until::<false>(d, at)
+}
+
+/// `END` is for short texts, of which the last bytes matter, too.
+#[inline(always)]
+fn simple_until<const END: bool>(d: &[u8], at: usize) -> Option<Simple> {
+    let word = |n: usize| Some(Simple { start: at, end: at + n, next: at + n, is_number: false });
+    match d.get(at)? {
+        b'"' => {
+            let ends = |c| c == b'"' || c == b'\\' || c < b' ';
+            let end = if END { find(d, at + 1, ends) } else { first(d, at + 1, ends) }?;
+            (d[end] == b'"').then_some(Simple { start: at + 1, end, next: end + 1, is_number: false })
+        }
+        b'-' | b'0'..=b'9' => {
+            let ends = |c| !is_digit(c);
+            let end = if END { find(d, at + 1, ends) } else { first(d, at + 1, ends) }?;
+            // Letters would go on with it.
+            let good = !d[end].is_ascii_alphabetic();
+            good.then_some(Simple { start: at, end, next: end, is_number: true })
+        }
+        b't' if d[at..].starts_with(b"true") => word(4),
+        b'f' if d[at..].starts_with(b"false") => word(5),
+        b'n' if d[at..].starts_with(b"null") => Some(Simple { start: at, end: at, next: at + 4, is_number: false }),
+        _ => None,
+    }
+    .filter(|v| !d.get(v.next).is_some_and(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Whether a number may have this byte.
+#[inline(always)]
+fn is_digit(c: u8) -> bool {
+    c.wrapping_sub(b'0') < 10 || c == b'.' || c == b'-' || c == b'+' || c | 0x20 == b'e'
+}
+
+fn is_blank(c: u8) -> bool {
+    matches!(c, b' ' | b'\n' | b'\r' | b'\t')
+}
+
+/// Where the next thing starts.
+#[inline(always)]
+fn after_blanks(d: &[u8], mut at: usize) -> usize {
+    while d.get(at).is_some_and(|c| is_blank(*c)) {
+        at += 1;
+    }
+    at
+}
+
+/// Goes through numbers from the start of one on, as long as each has a comma behind it. Returns how many there are, and
+/// where the last comma ends. If `out` is there, it gets where they start and end, plus `shift`.
+fn numbers(d: &[u8], from: usize, shift: u32, mut out: Option<&mut Vec<Place>>) -> (usize, usize) {
+    let old = out.as_ref().map_or(0, |o| o.len());
+    let (mut count, mut at, mut filled) = (0, from, 2 * old);
+    // Whether the block before ends with a digit, and whether a number there has no comma yet.
+    let (mut inside, mut waits) = (0, 0);
+    for (i, bytes) in d[from..].as_chunks::<64>().0.iter().enumerate() {
+        let start = from + i * 64;
+        let [digits] = marks(&bytes.map(|c| is_digit(c) as u8), [1]);
+        let [heads] = marks(&bytes.map(|c| (c.wrapping_sub(b'0') < 10 || c == b'-') as u8), [1]);
+        let [commas, a, b, c, e] = marks(bytes, *b", \n\r\t");
+        let before = digits << 1 | inside;
+        let starts = digits & !before;
+        // Numbers and commas take turns, and each number starts in the right way.
+        let turns = odd(starts | commas) ^ waits;
+        let wrong = !(digits | commas | a | b | c | e) | starts & !(heads & turns) | commas & turns;
+        let good = if wrong == 0 { !0 } else { (1 << wrong.trailing_zeros()) - 1 };
+        if let Some(out) = &mut out {
+            if out.len() * 2 < filled + 64 {
+                out.resize(out.len() * 2 + 64, [0; 2]);
+            }
+            let mut edges = (digits ^ before) & good;
+            let n = edges.count_ones() as usize;
+            for place in &mut out.as_flattened_mut()[filled..filled + n] {
+                *place = (start as u32 + edges.trailing_zeros()).wrapping_add(shift);
+                edges &= edges - 1;
+            }
+            filled += n;
+        }
+        let commas = commas & good;
+        if commas != 0 {
+            (count, at) = (count + commas.count_ones() as usize, start + 64 - commas.leading_zeros() as usize);
+        }
+        if wrong != 0 {
+            break;
+        }
+        (inside, waits) = (digits >> 63, ((turns as i64) >> 63) as u64);
+    }
+    if let Some(out) = out {
+        out.truncate(old + count);
+    }
+    (count, at)
+}
+
+/// Finds the values of an object and their names. False if the line is none.
+pub fn fields(line: &[u8], out: &mut Named) -> bool {
+    fn walk(path: &mut Vec<u8>, v: &Value, out: &mut Named) {
         let end = path.len();
         match v {
             Value::Object(fields) => {
@@ -192,7 +298,7 @@ pub fn fields(line: &[u8], each: &mut impl FnMut(&[u8], &[u8])) -> bool {
                         path.push(b'.');
                     }
                     path.extend_from_slice(name);
-                    walk(path, v, each);
+                    walk(path, v, out);
                     path.truncate(end);
                 }
             }
@@ -200,17 +306,45 @@ pub fn fields(line: &[u8], each: &mut impl FnMut(&[u8], &[u8])) -> bool {
             Value::List(items) => {
                 for (i, v) in items.iter().enumerate() {
                     path.extend_from_slice(format!("[{i}]").as_bytes());
-                    walk(path, v, each);
+                    walk(path, v, out);
                     path.truncate(end);
                 }
             }
-            v => each(path, v.cell()),
+            v => out.add(path, v.cell()),
         }
     }
+    if simple_fields(line, out).is_some() {
+        return true;
+    }
+    out.clear();
     let mut p = Parser { data: line, at: 0 };
     let Some(v @ Value::Object(_)) = p.value(0).filter(|_| p.peek().is_none()) else { return false };
-    walk(&mut Vec::new(), &v, each);
+    walk(&mut Vec::new(), &v, out);
     true
+}
+
+/// The same for an object that is easy to read, as nearly all are. None for all others.
+fn simple_fields(d: &[u8], out: &mut Named) -> Option<()> {
+    let mut at = after_blanks(d, 0);
+    if d.get(at) != Some(&b'{') {
+        return None;
+    }
+    loop {
+        at = after_blanks(d, at + 1);
+        let name = simple_until::<true>(d, at).filter(|_| d[at] == b'"')?;
+        at = after_blanks(d, name.next);
+        if d.get(at) != Some(&b':') {
+            return None;
+        }
+        let v = simple_until::<true>(d, after_blanks(d, at + 1))?;
+        out.add(&d[name.start..name.end], &d[v.start..v.end]);
+        at = after_blanks(d, v.next);
+        match d.get(at)? {
+            b',' => {}
+            b'}' => return (after_blanks(d, at + 1) == d.len()).then_some(()),
+            _ => return None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- records
@@ -230,6 +364,119 @@ struct Rows {
     named: bool,
     long: bool,
     wide: bool,
+    /// The columns of the values in this row.
+    used: Vec<u32>,
+    models: Models,
+}
+
+/// What records look like, which is mostly the same as before.
+#[derive(Default)]
+struct Models {
+    all: Vec<Model>,
+    /// The last one that fits.
+    last: usize,
+    fits: usize,
+    fails: usize,
+}
+
+struct Model {
+    /// What is before each value, and after the last one.
+    gaps: Vec<Gap>,
+    /// Twice the column of each value.
+    kinds: Vec<u32>,
+}
+
+struct Gap {
+    text: Box<[u8]>,
+    /// The same if it is short.
+    near: u128,
+    mask: u128,
+}
+
+impl Gap {
+    fn new(text: &[u8]) -> Self {
+        let (mut near, mut mask) = ([0; 16], [0; 16]);
+        for (i, c) in text.iter().take(16).enumerate() {
+            (near[i], mask[i]) = (*c, 0xff);
+        }
+        Self { text: text.into(), near: u128::from_le_bytes(near), mask: u128::from_le_bytes(mask) }
+    }
+
+    /// Where the text after it begins, if it is there.
+    #[inline(always)]
+    fn pass(&self, d: &[u8], at: usize) -> Option<usize> {
+        let near = u128::from_le_bytes(*d.get(at..at + 16)?.first_chunk()?);
+        let n = self.text.len();
+        let good = near & self.mask == self.near && (n <= 16 || d[at + 16..].starts_with(&self.text[16..]));
+        good.then_some(at + n)
+    }
+}
+
+impl Model {
+    /// From a record whose values are in these columns.
+    fn new(d: &[u8], columns: &[u32]) -> Option<Self> {
+        /// Finds the plain values.
+        fn walk(p: &mut Parser, depth: usize, out: &mut Vec<(usize, usize)>) -> Option<()> {
+            let c = p.peek()?;
+            if !matches!(c, b'[' | b'{') {
+                let start = p.at;
+                p.value(depth)?;
+                out.push((start, p.at));
+                return Some(());
+            }
+            p.at += 1;
+            while !p.eat(c + 2) {
+                if c == b'{' {
+                    p.string()?;
+                    p.eat(b':');
+                }
+                walk(p, depth + 1, out)?;
+                p.eat(b',');
+            }
+            Some(())
+        }
+        let mut found = Vec::new();
+        walk(&mut Parser { data: d, at: 0 }, 0, &mut found)?;
+        if found.is_empty() || found.len() != columns.len() {
+            return None;
+        }
+        let starts = found.iter().map(|f| f.0).chain([d.len()]);
+        let gaps = [0].into_iter().chain(found.iter().map(|f| f.1)).zip(starts).map(|(a, b)| Gap::new(&d[a..b]));
+        Some(Self { gaps: gaps.collect(), kinds: columns.iter().map(|c| c * 2).collect() })
+    }
+
+    /// Adds the cells of a record that looks like this, and returns where it ends.
+    fn read(&self, d: &[u8], mut at: usize, grid: &mut Grid) -> Option<usize> {
+        let (last, gaps) = self.gaps.split_last()?;
+        for (gap, kind) in gaps.iter().zip(&self.kinds) {
+            let v = simple(d, gap.pass(d, at)?)?;
+            if v.start < v.end {
+                grid.piece(kind + v.is_number as u32, d, v.start, v.end);
+            }
+            at = v.next;
+        }
+        last.pass(d, at)
+    }
+}
+
+impl Models {
+    /// Remembers what a record looks like that none of them fits.
+    fn learn(&mut self, d: &[u8], columns: &[u32]) {
+        /// Some files have several kinds of records.
+        const MOST: usize = 8;
+        self.fails += 1;
+        // It takes longer than to read the record, so it has to be worth it.
+        if self.fails > 2 * MOST + self.fits / 4 {
+            return;
+        }
+        if let Some(model) = Model::new(d, columns) {
+            if self.all.len() == MOST {
+                self.all.remove(0);
+            }
+            self.all.push(model);
+            self.last = self.all.len() - 1;
+        }
+    }
 }
 
 fn too_wide() -> String {
@@ -237,6 +484,20 @@ fn too_wide() -> String {
 }
 
 impl Rows {
+    /// Adds the cells of a record if it looks like one before, and returns where it ends.
+    fn quick(&mut self, d: &[u8], at: usize) -> Option<usize> {
+        let (models, mark) = (&mut self.models, self.grid.mark());
+        for i in 0..models.all.len() {
+            let i = (models.last + i) % models.all.len();
+            if let Some(end) = models.all[i].read(d, at, &mut self.grid) {
+                (models.last, models.fits) = (i, models.fits + 1);
+                return Some(end);
+            }
+            self.grid.forget(mark);
+        }
+        None
+    }
+
     fn column(&mut self) -> Option<usize> {
         let next = if self.last + 1 < self.names.len() { self.last + 1 } else { 0 };
         if self.names.get(next).is_some_and(|n| n.as_bytes() == self.path) {
@@ -289,6 +550,9 @@ impl Rows {
     }
 
     fn put(&mut self, column: usize, v: &Value) {
+        if v.is_plain() {
+            self.used.push(column as u32);
+        }
         match v {
             Value::Number(n) => self.grid.number(column, n),
             v => self.grid.cell(column, v.cell()),
@@ -349,12 +613,16 @@ struct Feed<'a> {
     /// How much to read at once.
     step: usize,
     ended: bool,
+    /// Where the last value was in the text.
+    last: (u64, u64),
 }
 
 impl<'a> Feed<'a> {
     fn new(bytes: &Bytes<'a>, at: u64) -> Result<Self, String> {
-        let step = block().min(bytes.step());
-        Ok(Self { text: Letters::at(bytes, at)?, data: Vec::new(), at: 0, base: at, step, ended: false })
+        /// Not more than what fits into the fast memory of a processor.
+        const STEP: usize = 1 << 18;
+        let step = block().min(bytes.step()).min(STEP);
+        Ok(Self { text: Letters::at(bytes, at)?, data: Vec::new(), at: 0, base: at, step, ended: false, last: (0, 0) })
     }
 
     /// Reads on. What was used before is gone then.
@@ -371,7 +639,15 @@ impl<'a> Feed<'a> {
         self.base + self.at as u64
     }
 
+    #[inline]
     fn peek(&mut self) -> Result<Option<u8>, String> {
+        match self.data.get(self.at) {
+            Some(c) if *c > b' ' => Ok(Some(*c)),
+            _ => self.look(),
+        }
+    }
+
+    fn look(&mut self) -> Result<Option<u8>, String> {
         loop {
             let mut p = Parser { data: &self.data, at: self.at };
             let found = p.peek();
@@ -410,6 +686,7 @@ impl<'a> Feed<'a> {
                 Some(_) if p.data.get(p.at).is_some_and(|c| !good(*c)) => return Ok(None),
                 Some(v) if left > 0 || self.ended => {
                     let (out, used) = (f(v), p.at);
+                    self.last = (self.position(), self.position() + used as u64);
                     self.at += used;
                     return Ok(Some(out));
                 }
@@ -426,9 +703,39 @@ impl<'a> Feed<'a> {
         if !matches!(self.peek()?, Some(b'[' | b'{')) {
             return Ok(self.value(0, |_| ())?.is_some());
         }
-        let (mut depth, mut quoted) = (0, false);
+        let (mut depth, mut quoted) = (0i64, false);
         loop {
-            while let Some(c) = self.data.get(self.at) {
+            // Many bytes at once, as long as nothing in them has a backslash and the value does not end there.
+            while let Some(bytes) = self.data.get(self.at..self.at + 64).and_then(|b| b.first_chunk()) {
+                let [quotes, backs] = marks(bytes, *b"\"\\");
+                let [opens, closes] = marks(&bytes.map(|c| c | 0x20), *b"{}");
+                if backs != 0 {
+                    break;
+                }
+                let inside = odd(quotes) ^ if quoted { !0 } else { 0 };
+                let (opens, mut closes) = (opens & !inside, closes & !inside);
+                if depth <= closes.count_ones() as i64 {
+                    // It may end after one of these.
+                    let mut before = 0;
+                    while closes != 0 {
+                        let place = closes.trailing_zeros();
+                        before += 1;
+                        if depth + (opens & ((1 << place) - 1)).count_ones() as i64 == before {
+                            self.at += place as usize + 1;
+                            return Ok(true);
+                        }
+                        closes &= closes - 1;
+                    }
+                    depth += opens.count_ones() as i64 - before;
+                } else {
+                    depth += opens.count_ones() as i64 - closes.count_ones() as i64;
+                }
+                quoted = inside >> 63 == 1;
+                self.at += 64;
+            }
+            let start = self.at;
+            let end = self.data.len().min(start + 64);
+            while let Some(c) = self.data[..end].get(self.at) {
                 self.at += 1;
                 match (quoted, c) {
                     (_, b'"') => quoted = !quoted,
@@ -447,11 +754,72 @@ impl<'a> Feed<'a> {
                     _ => {}
                 }
             }
-            if self.ended {
+            if self.data.len() - self.at >= 64 {
+                continue;
+            } else if self.ended && (self.at == start || self.at == self.data.len()) {
                 return Ok(false);
+            } else if !self.ended {
+                self.more()?;
             }
-            self.more()?;
         }
+    }
+
+    /// Goes through plain values with commas behind them, as far as that is easy, but not through more than `most`.
+    /// Returns how many there were. `side` gets them.
+    fn run(&mut self, most: usize, mut side: Option<&mut Side>) -> usize {
+        let (d, from) = (&self.data, self.at);
+        let (mut at, mut count) = (from, 0);
+        let shift = side.as_ref().map_or(0, |s| (s.text.len() as u32).wrapping_sub(from as u32));
+        while count < most {
+            at = after_blanks(d, at);
+            if matches!(d.get(at), Some(b'-' | b'0'..=b'9')) {
+                let (mut n, mut end) = numbers(d, at, shift, side.as_mut().map(|s| &mut s.places));
+                if let Some(side) = &mut side {
+                    if n > most - count {
+                        // The first one that is too much comes again.
+                        let row = side.places.len() - n + most - count;
+                        (n, end) = (most - count, side.places[row][0].wrapping_sub(shift) as usize);
+                        side.places.truncate(row);
+                    }
+                    side.filled += n;
+                }
+                (at, count) = (end, count + n);
+                if n > 0 {
+                    continue;
+                }
+            }
+            let Some(v) = simple(d, at) else { break };
+            let next = after_blanks(d, v.next);
+            if d.get(next) != Some(&b',') {
+                break;
+            }
+            if let Some(side) = &mut side {
+                side.put([v.start, v.end].map(|at| (at as u32).wrapping_add(shift)), v.is_number);
+            }
+            (at, count) = (next + 1, count + 1);
+        }
+        if count > 0 {
+            if let Some(side) = side {
+                side.text.extend_from_slice(&d[from..at]);
+            }
+            self.at = at;
+        }
+        count
+    }
+
+    /// The next name in an object and its value, if both are easy to read and a comma follows.
+    fn field(&mut self) -> Option<(&[u8], &[u8], bool)> {
+        let at = after_blanks(&self.data, self.at);
+        let d = &self.data[..];
+        let name = simple(d, at).filter(|_| d[at] == b'"')?;
+        let at = after_blanks(d, name.next);
+        let v = simple(d, after_blanks(d, at + 1)).filter(|_| d[at] == b':')?;
+        let next = after_blanks(d, v.next);
+        if d.get(next) != Some(&b',') {
+            return None;
+        }
+        self.at = next + 1;
+        Some((&d[name.start..name.end], &d[v.start..v.end], v.is_number))
     }
 
     /// Passes the next value on its own line to `f`. The inner result is none if it is damaged, and the outer one at the
@@ -511,8 +879,11 @@ impl Labels {
     const NONE: Self = Self { count: true, millis: true };
 
     fn see(&mut self, i: usize, label: &[u8]) {
-        self.count = self.count && label == i.to_string().as_bytes();
-        self.millis &= label.len() == 13 && label.iter().all(u8::is_ascii_digit);
+        let value =
+            || label.iter().try_fold(0u64, |n, c| Some(n * 10 + c.checked_sub(b'0').filter(|c| *c < 10)? as u64));
+        let is_plain = matches!(label, [b'0'] | [b'1'..=b'9', ..]) && label.len() < 19;
+        self.count = self.count && is_plain && value() == Some(i as u64);
+        self.millis = self.millis && label.len() == 13 && label.iter().all(u8::is_ascii_digit);
     }
 
     /// The name for their column, if they need one.
@@ -619,6 +990,23 @@ impl Outline {
         f.at += 1;
         let mut more = !f.eat(b']')?;
         while more {
+            if all.names.is_none() || all.count >= MOST_COLUMNS {
+                // Only their number is of interest, or whether they are labels.
+                let count = if !all.labels.count && !all.labels.millis {
+                    f.run(usize::MAX, None)
+                } else {
+                    let mut some = Side::default();
+                    let count = f.run(1000, Some(&mut some));
+                    for (i, [start, end]) in some.places.iter().enumerate() {
+                        all.labels.see(all.count + i, &some.text[*start as usize..*end as usize]);
+                    }
+                    count
+                };
+                all.count += count;
+                if count > 0 {
+                    continue;
+                }
+            }
             let kind = f.peek()?;
             let may_name = all.count < MOST_COLUMNS && all.names.is_some();
             let mut name = None;
@@ -687,6 +1075,22 @@ impl Outline {
         let mut more = !f.eat(b'}')?;
         while more {
             let n = all.like.count;
+            if n > 0
+                && let place = f.position()
+                && let Some((name, value, _)) = f.field()
+            {
+                if !named && is_name(name) {
+                    (named, all.name) = (true, lossy(value));
+                }
+                all.labels.see(n, name);
+                name.hash(&mut hash);
+                if n < MOST_COLUMNS {
+                    all.names.push((lossy(name), place));
+                }
+                all.like.count += 1;
+                alike = false;
+                continue;
+            }
             let look = |v: &Value| {
                 key.clear();
                 key.extend_from_slice(v.cell());
@@ -696,7 +1100,7 @@ impl Outline {
                 return Ok(None);
             }
             all.labels.see(n, &key);
-            key.hash(&mut hash);
+            key[..].hash(&mut hash);
             let kind = f.peek()?;
             let at = f.position();
             if n < MOST_COLUMNS {
@@ -972,8 +1376,62 @@ impl<'a> Records<'a> {
         Ok(Self { feed, way, rows, bad: 0, resumed: None, ended: false })
     }
 
+    /// Reads a record that looks like one before, and is not the last one. False if there is none.
+    fn quick(&mut self) -> bool {
+        let (d, rows) = (&self.feed.data[..], &mut self.rows);
+        let mark = rows.grid.mark();
+        let mut read = || {
+            let mut at = after_blanks(d, self.feed.at);
+            if let Way::Rows { has_labels } = self.way {
+                let label = simple(d, at).filter(|_| d[at] == b'"')?;
+                if has_labels && label.start < label.end {
+                    rows.grid.piece(0, d, label.start, label.end);
+                }
+                at = after_blanks(d, label.next);
+                at = after_blanks(d, at + (d.get(at)? == &b':') as usize);
+            }
+            let end = rows.quick(d, at)?;
+            let next = after_blanks(d, end);
+            let comma = d.get(next)? == &b',';
+            // Whatever comes next has to be on its own line.
+            let good = comma || matches!((&self.way, d[end]), (Way::Lines, b'\n' | b'\r' | b' '));
+            good.then_some(next + comma as usize)
+        };
+        match read() {
+            Some(at) => {
+                rows.end();
+                self.feed.at = at;
+                true
+            }
+            None => {
+                rows.grid.forget(mark);
+                false
+            }
+        }
+    }
+
     /// Reads one record. False at the end.
     fn record(&mut self) -> Result<bool, String> {
+        let may_learn = self.resumed.is_none() && !matches!(self.way, Way::List { index: Some(_), .. });
+        if may_learn && self.quick() {
+            return Ok(true);
+        }
+        self.rows.used.clear();
+        let count = self.rows.count;
+        let more = self.closer()?;
+        let f = &self.feed;
+        if may_learn
+            && self.rows.count == count + 1
+            && let Some(start) = f.last.0.checked_sub(f.base)
+        {
+            let start = after_blanks(&f.data, start as usize);
+            self.rows.models.learn(&f.data[start..(f.last.1 - f.base) as usize], &self.rows.used);
+        }
+        Ok(more)
+    }
+
+    /// The same for any record.
+    fn closer(&mut self) -> Result<bool, String> {
         let (f, rows) = (&mut self.feed, &mut self.rows);
         let next = match &mut self.way {
             Way::Lines => return self.line(),
@@ -1103,14 +1561,23 @@ impl<'a> Values<'a> {
         Ok(Self { feed, is_object, is_label: column.is_label, ended: false })
     }
 
-    /// The next ones, up to `n`, and which of them the file has as numbers.
-    fn take(&mut self, n: usize) -> Result<(Strings, Vec<bool>), String> {
-        let (mut texts, mut numbers) = (Strings::default(), Vec::new());
-        while !self.ended && numbers.len() < n {
-            let mut add = |v: &Value| {
-                texts.push(v.cell());
-                numbers.push(matches!(v, Value::Number(_)));
-            };
+    /// The next ones, up to `n`.
+    fn take(&mut self, n: usize) -> Result<Side, String> {
+        let mut side = Side::default();
+        while !self.ended && side.places.len() < n {
+            if !self.is_object {
+                if self.feed.run(n - side.places.len(), Some(&mut side)) > 0 {
+                    continue;
+                }
+            } else if let Some((name, value, is_number)) = self.feed.field() {
+                if self.is_label {
+                    side.push(name, false)
+                } else {
+                    side.push(value, is_number)
+                }
+                continue;
+            }
+            let mut add = |v: &Value| side.push(v.cell(), matches!(v, Value::Number(_)));
             if self.is_object {
                 self.feed.value(1, |v| {
                     if self.is_label {
@@ -1126,7 +1593,7 @@ impl<'a> Values<'a> {
             })?;
             self.ended = self.feed.next_item(if self.is_object { b'}' } else { b']' })? != Some(true);
         }
-        Ok((texts, numbers))
+        Ok(side)
     }
 }
 
@@ -1151,25 +1618,15 @@ impl Sheet for Sides<'_> {
     fn next(&mut self) -> Result<Option<Grid>, String> {
         let n = (block() / 16 / self.columns.len().max(1)).clamp(1, 1 << 18);
         let found = par::map(self.columns.len(), |i| self.columns[i].lock().unwrap().take(n));
-        let found = found.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let rows = found.first().map_or(0, |c| c.1.len());
-        if found.iter().any(|c| c.1.len() != rows) {
+        let sides = found.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let rows = sides.first().map_or(0, |s| s.places.len());
+        if sides.iter().any(|s| s.places.len() != rows) {
             return Err("The JSON in this file is damaged.".into());
         } else if rows == 0 {
             return Ok(None);
         }
-        let mut grid = Grid::named(self.names.clone());
-        if self.is_cut {
-            grid.notes.push(too_wide());
-        }
-        for row in 0..rows {
-            for (c, (texts, numbers)) in found.iter().enumerate() {
-                let text = texts.get(row).unwrap_or_default();
-                if numbers[row] { grid.number(c, text) } else { grid.cell(c, text) }
-            }
-            grid.end_row();
-        }
-        Ok(Some(grid))
+        let notes = if self.is_cut { vec![too_wide()] } else { Vec::new() };
+        Ok(Some(Grid::by_column(sides, self.names.clone(), notes)))
     }
 }
 
@@ -1242,6 +1699,18 @@ mod tests {
             let t = open(&cut);
             assert_eq!((all(&t), t.notes.len()), (want.clone(), 1));
         }
+    }
+
+    #[test]
+    fn labels_that_count() {
+        let count = |i, label: &str| {
+            let mut labels = Labels::NONE;
+            labels.see(i, label.as_bytes());
+            labels.count
+        };
+        assert!(count(0, "0") && count(12, "12"));
+        // The second one does not fit in the 32 bits of the web version.
+        assert!(!count(1, "01") && !count(0, "4294967296") && !count(0, "9999999999999999999"));
     }
 
     #[test]

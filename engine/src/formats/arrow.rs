@@ -1,10 +1,10 @@
 //! Arrow files and streams, which are also known as Feather.
 
 use super::{
-    typed::{self, Cells, Groups, Meaning, Texts, Values},
-    unpack,
+    typed::{self, Cells, Groups, Meaning, Packed, Texts, Values, Width},
+    unpack, zstd,
 };
-use crate::{csv::Table, cut::Cut, source::Bytes};
+use crate::{csv::Table, cut::Cut, source::Bytes, spare};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 const DAMAGED: &str = "The Arrow file is damaged or incomplete.";
@@ -224,6 +224,7 @@ struct Part {
 enum Raw {
     Whole(Vec<i64>),
     Real(Vec<f64>),
+    Packed(Packed),
     /// All texts, and where each one is.
     Text(Arc<Vec<u8>>, Vec<(usize, usize)>),
 }
@@ -293,11 +294,22 @@ impl<'a> Batch<'a> {
         if size == u64::MAX {
             return Some(Cow::Owned(c.0.to_vec()));
         }
-        Some(Cow::Owned(match codec {
+        let out = match codec {
             0 => unpack::lz4_frame(c.0, size as usize)?,
-            1 => unpack::zstd_block(c.0)?,
+            1 => zstd::block(c.0)?,
             _ => return None,
-        }))
+        };
+        if let Cow::Owned(data) = data {
+            spare::give(data);
+        }
+        Some(Cow::Owned(out))
+    }
+
+    /// The first `size` bytes of the next buffer.
+    fn packed(&mut self, width: Width, size: usize) -> Option<Raw> {
+        let mut bytes = self.buffer()?.into_owned();
+        (bytes.len() >= size).then(|| bytes.truncate(size))?;
+        Some(Raw::Packed(Packed { width, bytes }))
     }
 
     /// Goes to the next field.
@@ -352,15 +364,26 @@ impl<'a> Batch<'a> {
                 Raw::Whole(vec![0; rows])
             }
             Stored::Bits => Raw::Whole(bits(&self.buffer()?, rows)?.into_iter().map(i64::from).collect()),
-            Stored::Int(size, signed) => Raw::Whole(whole(&self.buffer()?, size, signed, rows)?),
-            Stored::Float(size) => {
+            Stored::Int(size, signed) => {
+                let width = match (size, signed) {
+                    (1, true) => Width::I8,
+                    (1, false) => Width::U8,
+                    (2, true) => Width::I16,
+                    (2, false) => Width::U16,
+                    (4, true) => Width::I32,
+                    (4, false) => Width::U32,
+                    (8, _) => Width::I64,
+                    _ => return None,
+                };
+                self.packed(width, rows.checked_mul(size)?)?
+            }
+            Stored::Float(2) => {
                 let data = self.buffer()?;
-                let data = data.get(..rows.checked_mul(size)?)?;
-                Raw::Real(match size {
-                    2 => data.as_chunks().0.iter().map(|b| typed::half(u16::from_le_bytes(*b))).collect(),
-                    4 => data.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b) as f64).collect(),
-                    _ => data.as_chunks().0.iter().map(|b| f64::from_le_bytes(*b)).collect(),
-                })
+                let data = data.get(..rows.checked_mul(2)?)?;
+                Raw::Real(data.as_chunks().0.iter().map(|b| typed::half(u16::from_le_bytes(*b))).collect())
+            }
+            Stored::Float(size) => {
+                self.packed(if size == 4 { Width::F32 } else { Width::F64 }, rows.checked_mul(size)?)?
             }
             Stored::Decimal(size) => {
                 let data = self.buffer()?;
@@ -371,11 +394,12 @@ impl<'a> Batch<'a> {
                 let (ends, data) = (self.buffer()?, self.buffer()?);
                 // Without rows, there may be no offsets at all.
                 let ends = if rows == 0 { Vec::new() } else { whole(&ends, size, true, rows + 1)? };
-                let places = ends.windows(2).map(|w| {
-                    let (from, to) = (usize::try_from(w[0]).ok()?, usize::try_from(w[1]).ok()?);
-                    (from <= to && to <= data.len()).then(|| (from, to - from))
-                });
-                let places = places.collect::<Option<_>>()?;
+                // One below zero becomes one that is far too large.
+                let good = ends.windows(2).fold(true, |good, w| good & (w[0] as u64 <= w[1] as u64));
+                if !good || ends.last().is_some_and(|end| *end as u64 > data.len() as u64) {
+                    return None;
+                }
+                let places = ends.windows(2).map(|w| (w[0] as usize, (w[1] - w[0]) as usize)).collect();
                 Raw::Text(Arc::new(data.into_owned()), places)
             }
             Stored::Views => {
@@ -421,9 +445,21 @@ impl<'a> Batch<'a> {
     }
 }
 
+impl Raw {
+    /// The same, but not packed.
+    fn plain(self) -> Self {
+        let Self::Packed(p) = self else { return self };
+        match p.whole() {
+            Some(v) => Self::Whole(v),
+            None => Self::Real(p.real()),
+        }
+    }
+}
+
 /// Replaces the references of a column with the texts or numbers of its dictionary.
 fn look_up(part: Part, words: &Part) -> Option<Part> {
-    let Part { values: Raw::Whole(keys), mut valid, rows } = part else { return None };
+    let Part { values, mut valid, rows } = part;
+    let Raw::Whole(keys) = values.plain() else { return None };
     let filled = |i: usize| valid.as_ref().is_none_or(|v| v[i]);
     let known = |k: i64| words.valid.as_ref().is_none_or(|v| usize::try_from(k).is_ok_and(|k| v.get(k) == Some(&true)));
     if words.valid.is_some() {
@@ -439,6 +475,7 @@ fn look_up(part: Part, words: &Part) -> Option<Part> {
     let values = match &words.values {
         Raw::Whole(v) => Raw::Whole(pick(v, &keys, filled)?),
         Raw::Real(v) => Raw::Real(pick(v, &keys, filled)?),
+        Raw::Packed(_) => return None,
         Raw::Text(data, places) => Raw::Text(data.clone(), pick(places, &keys, filled)?),
     };
     Some(Part { values, valid, rows })
@@ -591,7 +628,8 @@ fn dictionary(
     // Its values are like the field, but no references.
     let (name, children) = (String::new(), Vec::new());
     let f = Field { name, stored: owner.stored.clone(), meaning: owner.meaning, words: None, children };
-    let new = Batch::new(content, file, m.body).field(&f, 0, None)?;
+    let mut new = Batch::new(content, file, m.body).field(&f, 0, None)?;
+    new.values = new.values.plain();
     match known.get(&id) {
         // The rows before do not need the new words, but those that they need stay in their places.
         Some(old) if head.u8(2) == Some(1) => extend(&mut all[*old], new)?,
@@ -646,7 +684,7 @@ impl Groups for File<'_> {
         &self.rows
     }
 
-    fn cells(&self, group: usize, column: usize) -> Result<Cells, String> {
+    fn cells(&self, group: usize, column: usize, each: &mut dyn FnMut(&Cells)) -> Result<(), String> {
         let m = &self.batches[group];
         let mut batch = Batch::new(m.head().ok_or(DAMAGED)?, self.bytes, m.body);
         let Some(mut part) = batch.column(&self.fields, column, None) else {
@@ -658,12 +696,18 @@ impl Groups for File<'_> {
         let values = match part.values {
             Raw::Whole(v) => Values::Whole(v),
             Raw::Real(v) => Values::Real(v),
+            Raw::Packed(v) => Values::Packed(v),
             Raw::Text(data, places) => {
                 let places = places.into_iter().map(|(at, n)| (0, n as u32, at as u64)).collect();
                 Values::Text(Texts { buffers: vec![data], places })
             }
         };
-        Ok(Cells { values, valid: part.valid })
+        let cells = Cells { values, valid: part.valid };
+        each(&cells);
+        if let Values::Packed(p) = cells.values {
+            spare::give(p.bytes);
+        }
+        Ok(())
     }
 }
 

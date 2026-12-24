@@ -3,6 +3,7 @@
 mod arrow;
 mod excel;
 mod grid;
+pub(crate) mod inflate;
 mod json;
 mod ods;
 mod parquet;
@@ -10,6 +11,7 @@ mod typed;
 pub(crate) mod unpack;
 mod xls;
 mod xml;
+pub(crate) mod zstd;
 
 use crate::{
     csv::{self, Overrides, Table},

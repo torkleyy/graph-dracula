@@ -2,6 +2,7 @@
 
 use crate::{
     csv::{Column, Data, Table},
+    numbers::{Builder, CHUNK, Numbers},
     par, series,
     time::{self, Backwards, Order, Stamp},
     timeline,
@@ -21,7 +22,7 @@ pub enum Axis {
 
 pub struct Times {
     /// Nanoseconds since the epoch; `i64::MIN` where empty.
-    pub ns: Vec<i64>,
+    pub ns: Arc<Vec<i64>>,
     pub offset: Option<i32>,
     /// The columns that they are from, and the nanoseconds in 1 if that has numbers.
     pub from: (Vec<usize>, Option<f64>),
@@ -46,14 +47,32 @@ pub struct Share {
 
 /// Where the rows of a table go, and what is added to a column that starts over.
 struct Place {
-    rows: Vec<u32>,
+    rows: Rows,
+    /// How many there are.
+    n: usize,
     shift: f64,
     range: Option<(i64, i64)>,
 }
 
+enum Rows {
+    /// They follow each other from this one on, and those of the next table come after them.
+    From(usize),
+    Each(Vec<u32>),
+}
+
+impl Place {
+    fn row(&self, i: usize) -> usize {
+        match &self.rows {
+            Rows::From(first) => first + i,
+            Rows::Each(rows) => rows[i] as usize,
+        }
+    }
+}
+
 /// `x` is the column for the x axis, if a config names one. There has to be at least one table.
 pub fn join(mut named: Vec<(String, Table)>, x: Option<&str>, backwards: Option<Backwards>) -> Joined {
-    let mut axes = par::map(named.len(), |i| timeline::axis_of(&named[i].1, x));
+    let cells = named.iter().map(|(_, t)| t.rows * t.columns.len()).sum();
+    let mut axes = par::map_some(named.len(), cells, |i| timeline::axis_of(&named[i].1, x));
     let (mut notes, mut without) = (Vec::new(), 0);
     if axes.iter().any(|a| matches!(a, Axis::Times(_))) {
         for i in (0..named.len()).rev().filter(|i| !matches!(axes[*i], Axis::Times(_))).collect::<Vec<_>>() {
@@ -92,7 +111,7 @@ pub fn join(mut named: Vec<(String, Table)>, x: Option<&str>, backwards: Option<
             found[i].1[k] = Some(c);
         }
     }
-    let columns = par::map(found.len(), |i| {
+    let columns = par::map_some(found.len(), rows * found.len(), |i| {
         let (name, parts) = &found[i];
         Column { name: name.clone(), ..stack(parts, &places, rows, Some(name.as_str()) == restarting) }
     });
@@ -114,8 +133,10 @@ pub fn join(mut named: Vec<(String, Table)>, x: Option<&str>, backwards: Option<
 
 fn range(a: &Axis) -> Option<(i64, i64)> {
     let Axis::Times(t) = a else { return None };
-    let valid = || t.ns.iter().copied().filter(|t| *t != i64::MIN);
-    valid().min().zip(valid().max())
+    let last = t.ns.iter().fold(i64::MIN, |last, t| last.max(*t));
+    // Only an empty one has no number before it.
+    let first = t.ns.iter().fold(u64::MAX, |first, t| first.min((*t as u64 ^ 1 << 63).wrapping_sub(1)));
+    (last != i64::MIN).then_some((first.wrapping_add(1) as i64 ^ i64::MIN, last))
 }
 
 fn overlap(axes: &[Axis]) -> bool {
@@ -131,6 +152,9 @@ fn overlap(axes: &[Axis]) -> bool {
 
 fn is_set_back(a: &Axis) -> bool {
     let Axis::Times(t) = a else { return false };
+    if !time::falls(&t.ns) {
+        return false;
+    }
     let valid: Vec<i64> = t.ns.iter().copied().filter(|t| *t != i64::MIN).collect();
     !valid.is_sorted() && time::choose(&valid, true) == Backwards::Continue
 }
@@ -153,7 +177,8 @@ fn correct_clocks(named: &[(String, Table)], axes: &mut [Axis], notes: &mut Vec<
         let keep: Vec<usize> = (0..t.ns.len()).filter(|i| t.ns[*i] != i64::MIN).collect();
         let mut kept: Vec<i64> = keep.iter().map(|i| t.ns[*i]).collect();
         let (_, note) = timeline::go_on(&mut kept);
-        keep.iter().zip(kept).for_each(|(i, ns)| t.ns[*i] = ns);
+        let all = Arc::make_mut(&mut t.ns);
+        keep.iter().zip(kept).for_each(|(i, ns)| all[*i] = ns);
         notes.extend(note.map(|note| format!("{name}: {note}")));
         corrected = true;
     }
@@ -185,7 +210,7 @@ fn unify(named: &mut [(String, Table)], axes: &mut [Axis], x: Option<&str>, corr
             _ => None,
         });
         let data = Data::Time {
-            ns: Arc::new(times.ns.clone()),
+            ns: times.ns.clone(),
             stamp: stamp.unwrap_or(Stamp::DateTime(Order::Ymd)),
             offset: times.offset,
         };
@@ -205,7 +230,7 @@ fn place(tables: &[Table], axes: &[Axis]) -> (Vec<Place>, usize) {
     if overlap(axes) && !axes.iter().any(is_set_back) {
         return merge(axes, ranges);
     }
-    let (mut next, mut end) = (0u32, f64::NEG_INFINITY);
+    let (mut next, mut end) = (0, f64::NEG_INFINITY);
     let mut places = Vec::new();
     for ((t, a), range) in tables.iter().zip(axes).zip(ranges) {
         let mut shift = 0.0;
@@ -213,10 +238,10 @@ fn place(tables: &[Table], axes: &[Axis]) -> (Vec<Place>, usize) {
             shift = if from <= end { end + step - from } else { 0.0 };
             end = to + shift;
         }
-        places.push(Place { rows: (next..next + t.rows as u32).collect(), shift, range });
-        next += t.rows as u32;
+        places.push(Place { rows: Rows::From(next), n: t.rows, shift, range });
+        next += t.rows;
     }
-    (places, next as usize)
+    (places, next)
 }
 
 /// Where the numbers on the x axis start and end, and their usual distance.
@@ -230,28 +255,121 @@ fn rising(t: &Table, a: &Axis, first: &Axis) -> Option<(f64, f64, f64)> {
 }
 
 fn merge(axes: &[Axis], ranges: Vec<Option<(i64, i64)>>) -> (Vec<Place>, usize) {
-    let mut all: Vec<(i64, u32, u32)> = Vec::new();
-    let mut places = Vec::new();
-    for ((k, a), range) in axes.iter().enumerate().zip(ranges) {
-        let Axis::Times(Times { ns, .. }) = a else { continue };
-        all.extend(ns.iter().enumerate().map(|(row, t)| (*t, k as u32, row as u32)));
-        places.push(Place { rows: vec![0; ns.len()], shift: 0.0, range });
+    let times = axes.iter().filter_map(|a| if let Axis::Times(t) = a { Some(&t.ns[..]) } else { None });
+    let times: Vec<&[i64]> = times.collect();
+    let (rows, n) =
+        if times.len() <= 32 && times.iter().all(|t| t.is_sorted()) { merge_sorted(&times) } else { merge_any(&times) };
+    let place = |(rows, range): (Vec<u32>, _)| Place { n: rows.len(), rows: Rows::Each(rows), shift: 0.0, range };
+    (rows.into_iter().zip(ranges).map(place).collect(), n)
+}
+
+/// Goes through all tables at the same time.
+fn merge_sorted(times: &[&[i64]]) -> (Vec<Vec<u32>>, usize) {
+    let mut out: Vec<Vec<u32>> = times.iter().map(|t| Vec::with_capacity(t.len())).collect();
+    let mut left: usize = times.iter().map(|t| t.len()).sum();
+    // The next time of each, and the last there is after the end.
+    let head = |k: usize, at: usize| times[k].get(at).copied().unwrap_or(i64::MAX);
+    let mut heads: Vec<i64> = (0..times.len()).map(|k| head(k, 0)).collect();
+    let mut next = 0;
+    while left > 0 {
+        let now = heads.iter().fold(i64::MAX, |a, b| a.min(*b));
+        // A file may have several rows with the same time, which stay apart.
+        let mut most = 0;
+        for (k, rows) in out.iter_mut().enumerate() {
+            let mut n = 0;
+            while heads[k] == now && rows.len() < times[k].len() {
+                rows.push(next + n);
+                n += 1;
+                heads[k] = head(k, rows.len());
+            }
+            left -= n as usize;
+            most = most.max(n);
+        }
+        next += most;
     }
+    (out, next as usize)
+}
+
+fn merge_any(times: &[&[i64]]) -> (Vec<Vec<u32>>, usize) {
+    let mut all: Vec<(i64, u32, u32)> = Vec::new();
+    for (k, ns) in times.iter().enumerate() {
+        all.extend(ns.iter().enumerate().map(|(row, t)| (*t, k as u32, row as u32)));
+    }
+    let mut out: Vec<Vec<u32>> = times.iter().map(|t| vec![0; t.len()]).collect();
     // The rows of each file mostly are in order already, which only the stable sort makes use of.
     all.sort();
     let mut next = 0;
     for same in all.chunk_by(|a, b| a.0 == b.0) {
-        // A file may have several rows with the same time, which stay apart.
         let mut most = 0;
         for of_one in same.chunk_by(|a, b| a.1 == b.1) {
             for (n, (_, k, row)) in of_one.iter().enumerate() {
-                places[*k as usize].rows[*row as usize] = next + n as u32;
+                out[*k as usize][*row as usize] = next + n as u32;
             }
             most = most.max(of_one.len() as u32);
         }
         next += most;
     }
-    (places, next as usize)
+    (out, next as usize)
+}
+
+/// Changes some numbers of the table with that number.
+type Change<'a> = dyn Fn(usize, &mut [f64]) + 'a;
+
+/// Puts numbers of several tables together, after `change` has made others of them, which it gets with the number of
+/// the table. Where several have a value, the last one counts.
+fn gather(parts: &[(&Numbers, &Place)], rows: usize, change: Option<&Change>) -> Numbers {
+    let mut out = Builder::default();
+    let mut some = [0.0; CHUNK];
+    if parts.iter().all(|(_, p)| matches!(p.rows, Rows::From(_))) {
+        for (k, (v, p)) in parts.iter().enumerate() {
+            out.fill(f64::NAN, p.row(0) - out.len());
+            match change {
+                None => out.append(v),
+                Some(change) => v.each(0..v.len(), |_, v| {
+                    some[..v.len()].copy_from_slice(v);
+                    change(k, &mut some[..v.len()]);
+                    out.extend(&some[..v.len()]);
+                }),
+            }
+        }
+        out.fill(f64::NAN, rows - out.len());
+        return out.finish();
+    }
+    let each = |p: &Place| if let Rows::Each(rows) = &p.rows { rows.is_sorted() } else { false };
+    if !parts.iter().all(|(_, p)| each(p)) {
+        let mut all = vec![f64::NAN; rows];
+        for (k, (v, p)) in parts.iter().enumerate() {
+            v.each(0..v.len(), |row, v| {
+                some[..v.len()].copy_from_slice(v);
+                change.inspect(|change| change(k, &mut some[..v.len()]));
+                for (i, v) in some[..v.len()].iter().enumerate().filter(|(_, v)| !v.is_nan()) {
+                    all[p.row(row + i)] = *v;
+                }
+            });
+        }
+        return all.into();
+    }
+    // Some rows of all of them at a time, so that these stay in the fastest memory.
+    let mut from = vec![0; parts.len()];
+    for start in (0..rows).step_by(CHUNK) {
+        let n = (rows - start).min(CHUNK);
+        let mut all = [f64::NAN; CHUNK];
+        for (k, (v, p)) in parts.iter().enumerate() {
+            let Rows::Each(to) = &p.rows else { continue };
+            let to = &to[from[k]..];
+            let to = &to[..to[..to.len().min(CHUNK)].partition_point(|row| (*row as usize) < start + n)];
+            let some = &mut some[..to.len()];
+            v.read(from[k], some);
+            change.inspect(|change| change(k, some));
+            for (v, row) in some.iter().zip(to) {
+                let old = &mut all[*row as usize % CHUNK];
+                *old = if v.is_nan() { *old } else { *v };
+            }
+            from[k] += to.len();
+        }
+        out.extend(&all[..n]);
+    }
+    out.finish()
 }
 
 /// One column out of those with the same name. Where several files have a value, the last one counts.
@@ -269,15 +387,10 @@ fn stack(parts: &[Option<&Column>], places: &[Place], rows: usize, shifted: bool
     } else if texts {
         stack_texts(present(), rows)
     } else if numbers {
-        let mut out = vec![f64::NAN; rows];
-        for (c, p) in present() {
-            let Data::Number(v) = &c.data else { continue };
-            let shift = if shifted { p.shift } else { 0.0 };
-            for (v, row) in v.iter().zip(&p.rows).filter(|(v, _)| !v.is_nan()) {
-                out[*row as usize] = v + shift;
-            }
-        }
-        Data::Number(Arc::new(out.into()))
+        let parts = present().filter_map(|(c, p)| if let Data::Number(v) = &c.data { Some((&**v, p)) } else { None });
+        let parts: Vec<_> = parts.collect();
+        let shift = |k: usize, v: &mut [f64]| v.iter_mut().for_each(|v| *v += parts[k].1.shift);
+        Data::Number(Arc::new(gather(&parts, rows, shifted.then_some(&shift))))
     } else {
         Data::Empty
     };
@@ -297,15 +410,15 @@ fn stack_exact<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: u
     let mut out = vec![0; rows];
     for (c, p) in parts {
         let Data::Number(v) = &c.data else { continue };
-        for (i, (row, v)) in p.rows.iter().zip(v.iter()).enumerate().filter(|(_, (_, v))| !v.is_nan()) {
-            out[*row as usize] = c.exact.as_ref().map_or_else(|| series::register(v), |e| e[i]);
+        for (i, v) in v.iter().enumerate().filter(|(_, v)| !v.is_nan()) {
+            out[p.row(i)] = c.exact.as_ref().map_or_else(|| series::register(v), |e| e[i]);
         }
     }
     out
 }
 
 fn stack_times<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: usize, lost: &mut usize) -> Data {
-    let mut out = vec![i64::MIN; rows];
+    let mut out = Vec::with_capacity(rows);
     let mut kind: Option<(Stamp, Option<i32>)> = None;
     for (c, p) in parts {
         match &c.data {
@@ -314,21 +427,30 @@ fn stack_times<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: u
                 if kind.is_none_or(|(s, _)| (s == Stamp::Clock) == (*stamp == Stamp::Clock)) =>
             {
                 kind = Some(kind.map_or((*stamp, *offset), |(s, o)| (s, o.or(*offset))));
-                for (t, row) in ns.iter().zip(&p.rows).filter(|(t, _)| **t != i64::MIN) {
-                    out[*row as usize] = *t;
+                match &p.rows {
+                    Rows::From(first) => {
+                        out.resize(*first, i64::MIN);
+                        out.extend_from_slice(ns);
+                    }
+                    Rows::Each(to) => {
+                        out.resize(rows, i64::MIN);
+                        for (t, row) in ns.iter().zip(to).filter(|(t, _)| **t != i64::MIN) {
+                            out[*row as usize] = *t;
+                        }
+                    }
                 }
             }
             Data::Empty => {}
-            _ => *lost += p.rows.len(),
+            _ => *lost += p.n,
         }
     }
+    out.resize(rows, i64::MIN);
     let (stamp, offset) = kind.unwrap_or((Stamp::Clock, None));
     Data::Time { ns: Arc::new(out), stamp, offset }
 }
 
 /// Numbers among the texts become texts as well.
 fn stack_texts<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: usize) -> Data {
-    let mut out = vec![f64::NAN; rows];
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut labels: Vec<String> = Vec::new();
     let mut code = |label: &str| {
@@ -338,22 +460,22 @@ fn stack_texts<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: u
             labels.len() - 1
         })
     };
+    // The codes of each table, and what becomes of them.
+    let mut all: Vec<(Arc<Numbers>, Vec<f64>, &Place)> = Vec::new();
     for (c, p) in parts {
         match &c.data {
             Data::Text { codes, labels } => {
-                let new: Vec<f64> = labels.iter().map(|l| code(l) as f64).collect();
-                for (v, row) in codes.iter().zip(&p.rows).filter(|(v, _)| !v.is_nan()) {
-                    out[*row as usize] = new[v as usize];
-                }
+                all.push((codes.clone(), labels.iter().map(|l| code(l) as f64).collect(), p));
             }
             Data::Number(v) => {
                 let mut last = (f64::NAN, 0.0);
-                for (v, row) in v.iter().zip(&p.rows).filter(|(v, _)| !v.is_nan()) {
-                    if v != last.0 {
+                let numbers = v.map(|v| {
+                    if v != last.0 && !v.is_nan() {
                         last = (v, code(&v.to_string()) as f64);
                     }
-                    out[*row as usize] = last.1;
-                }
+                    if v.is_nan() { v } else { last.1 }
+                });
+                all.push((Arc::new(numbers), Vec::new(), p));
             }
             _ => {}
         }
@@ -361,7 +483,14 @@ fn stack_texts<'a>(parts: impl Iterator<Item = (&'a Column, &'a Place)>, rows: u
     if labels.len() > MAX_LABELS {
         return Data::Prose;
     }
-    Data::Text { codes: Arc::new(out.into()), labels: Arc::new(labels) }
+    let parts: Vec<_> = all.iter().map(|(v, _, p)| (&**v, *p)).collect();
+    let change = |k: usize, v: &mut [f64]| {
+        let new = &all[k].1;
+        for v in v.iter_mut().filter(|v| !v.is_nan() && !new.is_empty()) {
+            *v = new[*v as usize];
+        }
+    };
+    Data::Text { codes: Arc::new(gather(&parts, rows, Some(&change))), labels: Arc::new(labels) }
 }
 
 #[cfg(test)]
@@ -407,6 +536,62 @@ mod tests {
         let day = |from: i32| (from..from + 5).map(|s| format!("2025-01-01 00:00:0{s},{s}\n")).collect::<String>();
         let j = joined(&[&format!("time,a\n{}", day(0)), &format!("time,a\n{}", day(3))]);
         assert_eq!(numbers(&j, "a"), (0..8).map(|v| Some(v as f64)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn rows_are_merged_like_sorted_ones() {
+        let mut seed = 5u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for round in 0..60 {
+            let files = 2 + next(4) as usize;
+            let times: Vec<Vec<i64>> = (0..files)
+                .map(|_| {
+                    let mut at = if next(3) == 0 { i64::MIN } else { next(5) as i64 };
+                    let step = 1 + next(3);
+                    let rows = if round % 10 == 0 { 9000 } else { next(40) };
+                    (0..rows)
+                        .map(|_| {
+                            let now = at;
+                            at = if now == i64::MIN && next(2) == 0 { now } else { now.max(0) + next(step + 1) as i64 };
+                            now
+                        })
+                        .collect()
+                })
+                .collect();
+            let of: Vec<&[i64]> = times.iter().map(|t| &t[..]).collect();
+            let (rows, n) = merge_sorted(&of);
+            assert_eq!((&rows, n), (&merge_any(&of).0, merge_any(&of).1));
+            // The values of all files, with gaps, go to their rows.
+            let values: Vec<Vec<f64>> = times
+                .iter()
+                .map(|t| t.iter().map(|_| if next(4) == 0 { f64::NAN } else { next(500) as f64 / 10.0 }).collect())
+                .collect();
+            let mut want = vec![f64::NAN; n];
+            for (rows, v) in rows.iter().zip(&values) {
+                for (row, v) in rows.iter().zip(v).filter(|(_, v)| !v.is_nan()) {
+                    want[*row as usize] = v + 1.0;
+                }
+            }
+            let all: Vec<Numbers> = values.iter().map(|v| v.clone().into()).collect();
+            let place = |rows: Vec<u32>| Place { n: rows.len(), rows: Rows::Each(rows), shift: 0.0, range: None };
+            let mut places: Vec<Place> = rows.into_iter().map(place).collect();
+            let change = |_: usize, v: &mut [f64]| v.iter_mut().for_each(|v| *v += 1.0);
+            let text = |n: &Numbers| n.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+            let want = text(&want.into());
+            for _ in 0..2 {
+                let parts: Vec<_> = all.iter().zip(&places).collect();
+                assert_eq!(text(&gather(&parts, n, Some(&change))), want);
+                // The first two rows change places, which all rows have to be looked at for.
+                let Rows::Each(rows) = &mut places[0].rows else { panic!() };
+                if rows.len() < 2 || all[0].at(0).is_nan() || all[0].at(0) != all[0].at(1) {
+                    break;
+                }
+                rows.swap(0, 1);
+            }
+        }
     }
 
     #[test]

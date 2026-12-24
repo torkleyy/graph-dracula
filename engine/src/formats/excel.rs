@@ -7,11 +7,13 @@ use super::{
     xml::{self, Pieces, Token, Xml},
 };
 use crate::{
-    csv, par,
+    csv,
+    marks::first,
+    par,
     source::{Bytes, CUT_OFF},
     time,
 };
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 /// How a cell shows its number.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,28 +68,72 @@ impl Look {
     }
 }
 
-/// A number as Excel would show it, with up to 15 digits.
-pub fn digits(v: f64) -> String {
-    let s = v.to_string();
-    if s.bytes().filter(u8::is_ascii_digit).count() <= 15 {
-        return s;
+/// Writes a number as Excel would show it, with up to 15 digits. `places` is how many decimals the number before had,
+/// which are likely the same.
+pub fn digits<'o>(v: f64, places: &mut usize, out: &'o mut [u8; 32]) -> Cow<'o, [u8]> {
+    const MOST: usize = 15;
+    const LARGE: f64 = 1e15;
+    const POWERS: [f64; MOST + 1] =
+        [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
+    // The one number with so few digits that is the nearest to it, if there is one.
+    let whole = |p: usize| {
+        let k = (v * POWERS[p]).round();
+        (k.abs() < LARGE && k / POWERS[p] == v).then_some(k)
+    };
+    let mut found = whole(*places).map(|k| (*places, k));
+    while let Some((p, _)) = found
+        && let Some(k) = p.checked_sub(1).and_then(whole)
+    {
+        found = Some((p - 1, k));
     }
-    format!("{v:.14e}").parse::<f64>().map_or(s, |v| v.to_string())
+    let Some((p, k)) = found.or_else(|| (0..=MOST).find_map(|p| Some((p, whole(p)?)))) else {
+        let s = format!("{v:.14e}").parse::<f64>().map_or_else(|_| v.to_string(), |v| v.to_string());
+        return Cow::Owned(s.into_bytes());
+    };
+    *places = p;
+    let (mut left, mut at) = (k.abs() as u64, out.len());
+    for i in 0.. {
+        if i > p && left == 0 {
+            break;
+        }
+        if i == p && p > 0 {
+            at -= 1;
+            out[at] = b'.';
+        }
+        at -= 1;
+        out[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+    }
+    if k < 0.0 || k == 0.0 && v.is_sign_negative() {
+        at -= 1;
+        out[at] = b'-';
+    }
+    Cow::Borrowed(&out[at..])
 }
 
 /// Adds a cell with a number that may be a date. `text` is how the file has it.
-pub fn number(grid: &mut Grid, column: usize, v: f64, text: Option<&[u8]>, look: Look, from_1904: bool) {
-    if let Some(moment) = Some(look).filter(|l| *l != Look::Number).and_then(|l| moment(v, l, from_1904)) {
-        return grid.cell(column, moment.as_bytes());
+pub fn number(
+    grid: &mut Grid,
+    column: usize,
+    v: f64,
+    text: Option<&[u8]>,
+    (look, from_1904): (Look, bool),
+    places: &mut usize,
+) {
+    let mut out = [0; 32];
+    if look != Look::Number
+        && let Some(n) = moment(v, look, from_1904, &mut out)
+    {
+        return grid.cell(column, &out[..n]);
     }
     match text.filter(|t| t.len() <= 16) {
         Some(t) => grid.number(column, t),
-        None => grid.number(column, digits(v).as_bytes()),
+        None => grid.number(column, &digits(v, places, &mut out)),
     }
 }
 
-/// The date and time that a number of days stands for.
-fn moment(v: f64, look: Look, from_1904: bool) -> Option<String> {
+/// Writes the date and time that a number of days stands for, and returns how long that is.
+fn moment(v: f64, look: Look, from_1904: bool, out: &mut [u8; 32]) -> Option<usize> {
     // Finer steps would only show how the number was rounded.
     const SECOND: i64 = 100_000;
     const DAY: i64 = 86_400 * SECOND;
@@ -96,20 +142,44 @@ fn moment(v: f64, look: Look, from_1904: bool) -> Option<String> {
     }
     let ticks = (v * DAY as f64).round() as i64;
     let (day, rest) = (ticks / DAY, ticks % DAY);
-    let clock = |ticks: i64| {
-        let (s, part) = (ticks / SECOND, ticks % SECOND);
-        let text = format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
-        if part == 0 { text } else { format!("{text}.{part:05}").trim_end_matches('0').to_owned() }
+    let mut n = 0;
+    let mut put = |v: i64, digits: usize, after: &[u8]| {
+        for i in 0..digits {
+            out[n + digits - 1 - i] = b'0' + (v / 10i64.pow(i as u32) % 10) as u8;
+        }
+        out[n + digits..][..after.len()].copy_from_slice(after);
+        n += digits + after.len();
+    };
+    let clock = |ticks: i64, put: &mut dyn FnMut(i64, usize, &[u8])| {
+        let (s, mut part) = (ticks / SECOND, ticks % SECOND);
+        let hours = s / 3600;
+        put(hours, 2.max(hours.checked_ilog10().unwrap_or(0) as usize + 1), b":");
+        put(s / 60 % 60, 2, b":");
+        put(s % 60, 2, if part == 0 { b"" } else { b"." });
+        if part > 0 {
+            let mut digits = 5;
+            while part % 10 == 0 {
+                (part, digits) = (part / 10, digits - 1);
+            }
+            put(part, digits, b"");
+        }
     };
     // A cell may show only the time of a full date.
     if day == 0 && (look != Look::Date || rest > 0) || look == Look::Clock && v < 10_000.0 {
-        return Some(clock(ticks));
+        clock(ticks, &mut put);
+        return Some(n);
     }
     // Excel believes that there was a February 29 in 1900.
     let first = if from_1904 { -24_107 } else { -25_569 + (day < 60) as i64 };
     let (y, m, d) = time::civil_from_days(day + first);
-    let date = format!("{y:04}-{m:02}-{d:02}");
-    Some(if look == Look::Date && rest == 0 { date } else { format!("{date} {}", clock(rest)) })
+    put(y, 4, b"-");
+    put(m as i64, 2, b"-");
+    let only_date = look == Look::Date && rest == 0;
+    put(d as i64, 2, if only_date { b"" } else { b" " });
+    if !only_date {
+        clock(rest, &mut put);
+    }
+    Some(n)
 }
 
 /// The column of a cell such as `AB12`.
@@ -220,11 +290,69 @@ impl Sheet for Cells<'_> {
     }
 }
 
+/// Adds a cell that is written as Excel does it, such as `<c r="B2" s="1" t="s"><v>17</v></c>`. Returns its column and
+/// how long it is, or none if it needs a closer look.
+#[inline(always)]
+fn quick(d: &[u8], grid: &mut Grid, book: &Book, places: &mut usize) -> Option<(usize, usize)> {
+    let rest = d.strip_prefix(b"<c r=\"")?;
+    let (mut at, mut column) = (0, 0);
+    while let Some(c) = rest.get(at).filter(|c| at < 4 && c.is_ascii_uppercase()) {
+        (column, at) = (column * 26 + (c - b'A') as usize + 1, at + 1);
+    }
+    let column = column.checked_sub(1).filter(|c| at < 4 && *c < 1 << 14)?;
+    while rest.get(at)?.is_ascii_digit() {
+        at += 1;
+    }
+    let (mut style, mut kind) = (0, b'n');
+    loop {
+        // Behind the last quote.
+        let more = rest.get(at + 1..at + 6)?;
+        match more {
+            [b'>', b'<', b'v', b'>', _] => break,
+            [b' ', b's', b'=', b'"', first @ b'0'..=b'9'] => {
+                (style, at) = ((first - b'0') as usize, at + 6);
+                while let Some(c @ b'0'..=b'9') = rest.get(at).filter(|_| style < 1 << 16) {
+                    (style, at) = (style * 10 + (c - b'0') as usize, at + 1);
+                }
+            }
+            [b' ', b't', b'=', b'"', c @ (b'n' | b's')] => (kind, at) = (*c, at + 6),
+            _ => return None,
+        }
+        if rest.get(at)? != &b'"' {
+            return None;
+        }
+    }
+    let start = at + 5;
+    let end = first(rest, start, |c| c == b'<' || c == b'&')?;
+    if !rest[end..].starts_with(b"</v></c>") {
+        return None;
+    }
+    let near = rest.get(end.checked_sub(16)?..end)?.first_chunk()?;
+    if kind == b's' {
+        grid.shared(column, &book.strings, xml::whole(&rest[start..end])?);
+    } else {
+        let (v, good) = csv::plain(near, end - start, b'.');
+        if !good {
+            return None;
+        }
+        match book.looks.get(style) {
+            None | Some(Look::Number) => grid.piece(column as u32 * 2 + 1, rest, start, end),
+            Some(look) => number(grid, column, v, Some(&rest[start..end]), (*look, book.from_1904), places),
+        }
+    }
+    Some((column, d.len() - rest.len() + end + 8))
+}
+
 fn rows(xml: &[u8], book: &Book) -> Grid {
     let mut grid = Grid::default();
     let mut x = Xml::new(xml);
-    let (mut row, mut at) = (0, 0);
-    while let Some(token) = x.next() {
+    let (mut row, mut at, mut places) = (0, 0, 0);
+    loop {
+        while let Some((column, n)) = quick(x.rest(), &mut grid, book, &mut places) {
+            at = column + 1;
+            x.pass(n);
+        }
+        let Some(token) = x.next() else { break };
         let t = match token {
             Token::Open(t) => t,
             Token::Close(b"row") => {
@@ -266,14 +394,12 @@ fn rows(xml: &[u8], book: &Book) -> Grid {
             b"n" => match text.parse() {
                 Ok(v) => {
                     let look = book.looks.get(style).copied().unwrap_or(Look::Number);
-                    number(&mut grid, at - 1, v, Some(text.as_bytes()), look, book.from_1904);
+                    let look = (look, book.from_1904);
+                    number(&mut grid, at - 1, v, Some(text.as_bytes()), look, &mut places);
                 }
                 Err(_) => grid.cell(at - 1, text.as_bytes()),
             },
-            b"s" => {
-                let string = text.parse().ok().and_then(|i: usize| book.strings.get(i));
-                grid.cell(at - 1, string.unwrap_or_default());
-            }
+            b"s" => _ = text.parse().map(|i| grid.shared(at - 1, &book.strings, i)),
             b"b" => grid.cell(at - 1, if text == "1" { b"true" } else { b"false" }),
             // An error such as #N/A.
             b"e" => {}
@@ -376,6 +502,11 @@ mod tests {
 
     #[test]
     fn days_to_dates() {
+        let moment = |v, look, from_1904| {
+            let mut out = [0; 32];
+            let n = moment(v, look, from_1904, &mut out)?;
+            Some(String::from_utf8(out[..n].to_vec()).unwrap())
+        };
         let of = |v, look| moment(v, look, false).unwrap_or_default();
         assert_eq!(of(45_822.0, Look::Date), "2025-06-14");
         assert_eq!(of(45_822.0, Look::DateTime), "2025-06-14 00:00:00");
@@ -411,9 +542,25 @@ mod tests {
             (column(b"A1"), column(b"AB12"), column(b"XFD1"), column(b"12")),
             (Some(0), Some(27), Some(16_383), None)
         );
+        for (n, text) in [(0, "0"), (12, " 12 "), (999_999_999, "999999999"), (4_294_967_295, "4294967295")] {
+            assert_eq!(xml::whole(text.as_bytes()), Some(n));
+        }
+        assert_eq!(xml::whole(b"99999999999999999999"), None);
+        // From all numbers of decimals, as the one before may have had any.
+        let digits = |v: f64| {
+            let one = |mut p: usize| String::from_utf8(digits(v, &mut p, &mut [0; 32]).into_owned()).unwrap();
+            let all: Vec<String> = (0..16).map(one).collect();
+            assert!(all.iter().all(|s| *s == all[0]), "{all:?}");
+            all[0].clone()
+        };
         assert_eq!(digits(0.1 + 0.2), "0.3");
         assert_eq!(digits(1.0 / 3.0), "0.333333333333333");
-        assert_eq!(digits(12.5), "12.5");
+        for text in
+            ["12.5", "0", "-0", "-0.05", "1000", "0.001", "999999999999999", "1000000000000000", "0.00000000001"]
+        {
+            assert_eq!(digits(text.parse().unwrap()), text);
+        }
+        assert_eq!(digits(123_456_789.123_456_79), "123456789.123457");
         assert_eq!(plain(b"a_x000A_b_c_x0041_".to_vec()), b"a\nb_cA");
     }
 }

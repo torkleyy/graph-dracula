@@ -2,10 +2,10 @@
 
 use super::{
     typed::{self, Cells, Groups, Meaning, Texts, Values},
-    unpack,
+    unpack, zstd,
 };
-use crate::{csv::Table, cut::Cut, source::Bytes};
-use std::sync::Arc;
+use crate::{csv::Table, cut::Cut, source::Bytes, spare};
+use std::{borrow::Cow, sync::Arc};
 
 const DAMAGED: &str = "The Parquet file is damaged or incomplete.";
 
@@ -217,10 +217,12 @@ impl Raw {
     /// Appends the values of a dictionary at `indices`.
     fn pick(&mut self, from: &Self, indices: &[u32]) -> Option<()> {
         fn copy<T: Copy>(to: &mut Vec<T>, from: &[T], indices: &[u32]) -> Option<()> {
-            to.reserve(indices.len());
-            for i in indices {
-                to.push(*from.get(*i as usize)?);
-            }
+            // All are compared at once, before any is needed.
+            let most = indices.iter().fold(0, |most, i| (*i).max(most)) as usize;
+            let Some(first) = from.first().copied().filter(|_| most < from.len()) else {
+                return indices.is_empty().then_some(());
+            };
+            to.extend(indices.iter().map(|i| from.get(*i as usize).copied().unwrap_or(first)));
             Some(())
         }
         match (self, from) {
@@ -231,34 +233,66 @@ impl Raw {
         }
     }
 
-    /// Moves the values from `start` on to the rows that have one.
-    fn spread(&mut self, start: usize, valid: &[bool]) -> Option<()> {
-        fn apply<T: Copy>(v: &mut Vec<T>, start: usize, valid: &[bool], none: T) -> Option<()> {
+    fn clear(&mut self) {
+        match self {
+            Self::Whole(v) => v.clear(),
+            Self::Real(v) => v.clear(),
+            Self::Text(v) => v.clear(),
+        }
+    }
+
+    /// Moves the values to the rows that have one.
+    fn spread(&mut self, valid: &[bool]) -> Option<()> {
+        fn apply<T: Copy>(v: &mut Vec<T>, valid: &[bool], none: T) -> Option<()> {
             let mut from = v.len();
-            v.resize(start + valid.len(), none);
+            if from != valid.iter().filter(|v| **v).count() {
+                return None;
+            }
+            v.resize(valid.len(), none);
             for i in (0..valid.len()).rev() {
-                v[start + i] = if valid[i] {
-                    from = from.checked_sub(1).filter(|f| *f >= start)?;
-                    v[from]
-                } else {
-                    none
-                };
+                // Without a branch, as gaps are hard to foresee.
+                from -= valid[i] as usize;
+                v[i] = if valid[i] { v[from.min(i)] } else { none };
             }
             Some(())
         }
         match self {
-            Self::Whole(v) => apply(v, start, valid, 0),
-            Self::Real(v) => apply(v, start, valid, 0.0),
-            Self::Text(v) => apply(v, start, valid, (0, 0, 0)),
+            Self::Whole(v) => apply(v, valid, 0),
+            Self::Real(v) => apply(v, valid, 0.0),
+            Self::Text(v) => apply(v, valid, (0, 0, 0)),
         }
     }
 }
 
+/// Appends `n` numbers of `width` bits, up to 57, that `bytes` has one after the other.
+fn unpack_bits<T>(
+    bytes: &[u8],
+    width: usize,
+    n: usize,
+    out: &mut Vec<T>,
+    mut each: impl FnMut(u64) -> T,
+) -> Option<()> {
+    if bytes.len() < n.checked_mul(width)?.div_ceil(8) {
+        return None;
+    }
+    let mask = (1 << width) - 1;
+    // Eight bytes from where a number begins, as long as there are so many.
+    let quick = (bytes.len().saturating_sub(8) * 8).checked_div(width).map_or(n, |fit| fit.min(n));
+    out.extend((0..quick).map(|i| {
+        let word = bytes.get(i * width / 8..).and_then(|b| b.first_chunk()).map_or(0, |b| u64::from_le_bytes(*b));
+        each(word >> (i * width % 8) & mask)
+    }));
+    out.extend((quick..n).map(|i| {
+        let rest = &bytes[i * width / 8..];
+        let word = rest.iter().take(8).rev().fold(0, |v, b| v << 8 | *b as u64);
+        each(word >> (i * width % 8) & mask)
+    }));
+    Some(())
+}
+
 /// Runs of equal numbers and packed ones, all with `width` bits.
-fn hybrid(data: &[u8], width: u32, count: usize) -> Option<Vec<u32>> {
+fn hybrid(data: &[u8], width: u32, count: usize, out: &mut Vec<u32>) -> Option<()> {
     let mut c = Cut(data);
-    let mut out = Vec::with_capacity(count.min(1 << 24));
-    let mask = if width >= 32 { u32::MAX } else { (1 << width) - 1 };
     if width > 32 {
         return None;
     }
@@ -270,31 +304,43 @@ fn hybrid(data: &[u8], width: u32, count: usize) -> Option<Vec<u32>> {
             return None;
         }
         if head & 1 == 0 {
-            let bytes = c.take(width.div_ceil(8) as usize)?;
-            let v = bytes.iter().rev().fold(0, |v, b| v << 8 | *b as u32);
+            let v = one(&mut c, width)?;
             out.resize(out.len() + n.min(count - out.len()), v);
         } else {
             // The last group may be cut off.
             let size = n.checked_mul(width as usize)?.min(c.0.len());
             let bytes = c.take(size)?;
             let n = n.saturating_mul(8).min(count - out.len());
-            if bytes.len() * 8 < n * width as usize {
-                return None;
-            }
-            let (mut bits, mut have, mut at) = (0u64, 0, 0);
-            for _ in 0..n {
-                while have < width {
-                    bits |= (bytes[at] as u64) << have;
-                    have += 8;
-                    at += 1;
-                }
-                out.push(bits as u32 & mask);
-                bits >>= width;
-                have -= width;
-            }
+            unpack_bits(bytes, width as usize, n, out, |v| v as u32)?;
         }
     }
-    Some(out)
+    Some(())
+}
+
+/// The number of a run.
+fn one(c: &mut Cut, width: u32) -> Option<u32> {
+    Some(c.take(width.div_ceil(8) as usize)?.iter().rev().fold(0, |v, b| v << 8 | *b as u32))
+}
+
+/// Which rows have a value: none if all of them do.
+fn filled(levels: &[u8], width: u32, count: usize, full: u32) -> Option<Option<Vec<bool>>> {
+    // Mostly a single run tells so.
+    let mut c = Cut(levels);
+    if let Some(head) = c.varint()
+        && head & 1 == 0
+        && (head >> 1) as usize >= count
+        && one(&mut c, width) == Some(full)
+    {
+        return Some(None);
+    }
+    let mut out = Vec::new();
+    hybrid(levels, width, count, &mut out)?;
+    Some(only_some(out, full))
+}
+
+fn only_some(levels: Vec<u32>, full: u32) -> Option<Vec<bool>> {
+    let all = levels.iter().fold(true, |all, l| all & (*l == full));
+    (!all).then(|| levels.into_iter().map(|l| l == full).collect())
 }
 
 /// Packed bits, as an old encoding has them, with the highest one first.
@@ -323,6 +369,14 @@ fn deltas(c: &mut Cut) -> Option<Vec<i64>> {
             }
             let width = *width as usize;
             let bytes = c.take(per_mini / 8 * width)?;
+            if width <= 57 {
+                let n = per_mini.min(total - out.len());
+                unpack_bits(bytes, width, n, &mut out, |v| {
+                    last = last.wrapping_add(least).wrapping_add(v as i64);
+                    last
+                })?;
+                continue;
+            }
             let (mut bits, mut have, mut at) = (0u128, 0, 0);
             let mask = if width >= 64 { u64::MAX } else { (1 << width) - 1 };
             for _ in 0..per_mini.min(total - out.len()) {
@@ -346,7 +400,9 @@ fn deltas(c: &mut Cut) -> Option<Vec<i64>> {
 struct Decoder<'l> {
     leaf: &'l Leaf,
     /// What texts refer to.
-    buffers: Vec<Vec<u8>>,
+    buffers: Vec<Arc<Vec<u8>>>,
+    /// For the places in a dictionary.
+    indices: Vec<u32>,
 }
 
 impl Decoder<'_> {
@@ -370,7 +426,7 @@ impl Decoder<'_> {
             }
             Raw::Whole(_) => return None,
         }
-        self.buffers.push(data);
+        self.buffers.push(Arc::new(data));
         Some(())
     }
 
@@ -451,13 +507,17 @@ impl Decoder<'_> {
                     return Some(());
                 }
                 let (width, data) = data.split_first()?;
-                out.pick(words?, &hybrid(data, *width as u32, n)?)
+                self.indices.clear();
+                hybrid(data, *width as u32, n, &mut self.indices)?;
+                out.pick(words?, &self.indices)
             }
             3 => {
                 let mut c = Cut(data);
                 let size = c.size()?;
                 let Raw::Whole(v) = out else { return None };
-                v.extend(hybrid(c.take(size)?, 1, n)?.into_iter().map(i64::from));
+                self.indices.clear();
+                hybrid(c.take(size)?, 1, n, &mut self.indices)?;
+                v.extend(self.indices.iter().map(|v| *v as i64));
                 Some(())
             }
             5 => {
@@ -505,9 +565,9 @@ impl Decoder<'_> {
 
 // ---------------------------------------------------------------- pages
 
-fn unpacked(codec: i64, data: &[u8], size: usize) -> Result<Vec<u8>, String> {
+fn unpacked(codec: i64, data: &[u8], size: usize) -> Result<Cow<'_, [u8]>, String> {
     let out = match codec {
-        0 => Some(data.to_vec()),
+        0 => return Ok(Cow::Borrowed(data)),
         _ if size == 0 => Some(Vec::new()),
         1 => unpack::snappy(data),
         2 => unpack::gzip_block(data),
@@ -515,7 +575,7 @@ fn unpacked(codec: i64, data: &[u8], size: usize) -> Result<Vec<u8>, String> {
         5 => unpack::lz4_hadoop(data, size)
             .or_else(|| unpack::lz4_block(data, size))
             .or_else(|| unpack::lz4_frame(data, size)),
-        6 => unpack::zstd_block(data),
+        6 => zstd::block(data),
         7 => unpack::lz4_block(data, size),
         3 | 4 => {
             let name = if codec == 3 { "LZO" } else { "Brotli" };
@@ -523,52 +583,98 @@ fn unpacked(codec: i64, data: &[u8], size: usize) -> Result<Vec<u8>, String> {
         }
         _ => None,
     };
-    out.ok_or(DAMAGED.into())
+    out.map(Cow::Owned).ok_or(DAMAGED.into())
 }
 
-/// The part of a column that is in one group of rows. `data` starts with it.
-fn chunk(data: &[u8], leaf: &Leaf, codec: i64, rows: usize) -> Result<Cells, String> {
-    let mut c = Cut(data);
-    let mut d = Decoder { leaf, buffers: Vec::new() };
-    let (mut words, mut out) = (None, Raw::new(leaf));
-    let mut valid: Option<Vec<bool>> = None;
-    while out.len() < rows {
-        let head = Thrift::read(&mut c, 12, 0).ok_or(DAMAGED)?;
-        let (size, packed) = (head.size(2).ok_or(DAMAGED)?, head.size(3).ok_or(DAMAGED)?);
-        let data = c.take(packed).ok_or(DAMAGED)?;
-        let page = head.get(5).or(head.get(8));
+/// The pages of a column. Not much more than one of them is in the memory at once.
+struct Pages<'a> {
+    bytes: &'a Bytes<'a>,
+    /// Where the bytes after the buffer are.
+    at: u64,
+    buffer: Vec<u8>,
+    used: usize,
+}
+
+impl Pages<'_> {
+    /// Makes sure that the next `n` bytes are in the buffer, or all that are left.
+    fn load(&mut self, n: usize) -> Result<&[u8], String> {
+        let have = self.buffer.len() - self.used;
+        if have < n {
+            // The head of the next page comes along.
+            let more = (n - have).saturating_add(1 << 12).max(1 << 16) as u64;
+            let more = more.min(self.bytes.size().saturating_sub(self.at)) as usize;
+            self.buffer.drain(..self.used);
+            self.used = 0;
+            self.buffer.resize(have + more, 0);
+            let found = self.bytes.read_to(self.at, &mut self.buffer[have..])?;
+            self.buffer.truncate(have + found);
+            self.at += found as u64;
+        }
+        Ok(&self.buffer[self.used..])
+    }
+
+    /// The head of the next page, and its content.
+    fn next(&mut self) -> Result<(Thrift<'_>, &[u8]), String> {
+        let mut n = 1 << 12;
+        let (head, size) = loop {
+            let data = self.load(n)?;
+            let mut c = Cut(data);
+            match Thrift::read(&mut c, 12, 0) {
+                Some(head) => break (data.len() - c.0.len(), head.size(3).ok_or(DAMAGED)?),
+                None if data.len() < n || n >= 1 << 24 => return Err(DAMAGED.into()),
+                None => n *= 4,
+            }
+        };
+        let size = head.saturating_add(size);
+        self.load(size)?;
+        let page = self.buffer[self.used..].get(..size).ok_or(DAMAGED)?;
+        self.used += size;
+        let (head, content) = page.split_at(head);
+        // Again, as it may have moved.
+        Ok((Thrift::read(&mut Cut(head), 12, 0).ok_or(DAMAGED)?, content))
+    }
+}
+
+/// Passes on the part of a column that is in one group of rows.
+fn chunk(mut pages: Pages, leaf: &Leaf, codec: i64, rows: usize, each: &mut dyn FnMut(&Cells)) -> Result<(), String> {
+    let mut d = Decoder { leaf, buffers: Vec::new(), indices: Vec::new() };
+    let (mut words, mut out, mut done) = (None, Raw::new(leaf), 0);
+    while done < rows {
+        let (head, data) = pages.next()?;
+        let size = head.size(2).ok_or(DAMAGED)?;
         if let Some(h) = head.get(7) {
             let mut raw = Raw::new(leaf);
             d.plain(&unpacked(codec, data, size)?, h.size(1).ok_or(DAMAGED)?, &mut raw).ok_or(DAMAGED)?;
             words = Some(raw);
             continue;
         }
-        let Some(h) = page else { continue };
-        let n = h.size(1).filter(|n| *n <= rows - out.len()).ok_or(DAMAGED)?;
+        let Some(h) = head.get(5).or(head.get(8)) else { continue };
+        let n = h.size(1).filter(|n| *n <= rows - done).ok_or(DAMAGED)?;
         let width = leaf.optional.checked_ilog2().map_or(0, |w| w + 1);
-        let (levels, data, encoding) = if head.get(8).is_some() {
+        let mut used = 0;
+        let (here, content, encoding) = if head.get(8).is_some() {
             // The second version has the levels in front of what is compressed.
             let mut c = Cut(data);
             let sizes = (h.size(6).unwrap_or(0), h.size(5).unwrap_or(0));
             c.take(sizes.0).ok_or(DAMAGED)?;
             let levels = c.take(sizes.1).ok_or(DAMAGED)?;
-            let levels = if width > 0 { Some(hybrid(levels, width, n).ok_or(DAMAGED)?) } else { None };
+            let levels = if width > 0 { filled(levels, width, n, leaf.optional).ok_or(DAMAGED)? } else { None };
             let size = size.checked_sub(sizes.0 + sizes.1).ok_or(DAMAGED)?;
             let codec = if h.number(7) == Some(0) { 0 } else { codec };
             (levels, unpacked(codec, c.0, size)?, h.number(4))
         } else {
-            let mut data = unpacked(codec, data, size)?;
+            let data = unpacked(codec, data, size)?;
             let mut levels = None;
             if width > 0 {
                 let mut c = Cut(&data);
                 let found = if h.number(3) == Some(4) {
-                    packed_levels(c.0, width, n).and_then(|(l, size)| c.take(size).map(|_| l))
+                    let found = packed_levels(c.0, width, n);
+                    found.and_then(|(l, size)| c.take(size).map(|_| only_some(l, leaf.optional)))
                 } else {
-                    c.size().and_then(|size| hybrid(c.take(size)?, width, n))
+                    c.size().and_then(|size| filled(c.take(size)?, width, n, leaf.optional))
                 };
-                levels = Some(found.ok_or(DAMAGED)?);
-                let used = data.len() - c.0.len();
-                data.drain(..used);
+                levels = found.ok_or(DAMAGED)?;
+                used = data.len() - c.0.len();
             }
             (levels, data, h.number(2))
         };
@@ -579,35 +685,44 @@ fn chunk(data: &[u8], leaf: &Leaf, codec: i64, rows: usize) -> Result<Cells, Str
                 leaf.name
             ));
         }
-        let before = out.len();
-        let here: Option<Vec<bool>> = levels.map(|l| l.into_iter().map(|l| l == leaf.optional).collect());
         let filled = here.as_ref().map_or(n, |v| v.iter().filter(|v| **v).count());
-        d.page(encoding, &data, filled, words.as_ref(), &mut out).ok_or(DAMAGED)?;
-        if out.len() != before + filled {
+        // Those of a dictionary are needed by all pages.
+        let buffers = d.buffers.len();
+        d.page(encoding, &content[used..], filled, words.as_ref(), &mut out).ok_or(DAMAGED)?;
+        if out.len() != filled {
             return Err(DAMAGED.into());
         }
-        if filled < n
-            && let Some(here) = &here
-        {
-            out.spread(before, here).ok_or(DAMAGED)?;
-            valid.get_or_insert_with(|| vec![true; before]).extend(here);
-        } else if let Some(v) = &mut valid {
-            v.resize(before + n, true);
+        if let Some(here) = &here {
+            out.spread(here).ok_or(DAMAGED)?;
         }
+        if let Cow::Owned(content) = content {
+            spare::give(content);
+        }
+        let values = match out {
+            Raw::Whole(v) => Values::Whole(v),
+            Raw::Real(v) => Values::Real(v),
+            Raw::Text(places) => Values::Text(Texts { buffers: d.buffers.clone(), places }),
+        };
+        let cells = Cells { values, valid: here };
+        each(&cells);
+        // The same memory is for the next page.
+        out = match cells.values {
+            Values::Whole(v) => Raw::Whole(v),
+            Values::Real(v) => Raw::Real(v),
+            Values::Text(t) => Raw::Text(t.places),
+            Values::Packed(_) => Raw::new(leaf),
+        };
+        out.clear();
+        d.buffers.truncate(buffers);
+        done += n;
     }
-    let values = match out {
-        Raw::Whole(v) => Values::Whole(v),
-        Raw::Real(v) => Values::Real(v),
-        Raw::Text(places) => Values::Text(Texts { buffers: d.buffers.into_iter().map(Arc::new).collect(), places }),
-    };
-    Ok(Cells { values, valid })
+    Ok(())
 }
 
 /// A column in one group of rows, as the directory of the file has it.
 struct Place {
     codec: i64,
     at: u64,
-    size: u64,
 }
 
 struct File<'a> {
@@ -623,20 +738,10 @@ impl Groups for File<'_> {
         &self.rows
     }
 
-    fn cells(&self, group: usize, column: usize) -> Result<Cells, String> {
+    fn cells(&self, group: usize, column: usize, each: &mut dyn FnMut(&Cells)) -> Result<(), String> {
         let p = self.places[group].get(column).and_then(Option::as_ref).ok_or(DAMAGED)?;
-        let rest = self.bytes.size().saturating_sub(p.at);
-        // Some programs leave out the heads of the pages, or tell nothing at all.
-        let mut size = p.size.saturating_add(1 << 12).min(rest);
-        loop {
-            let data = self.bytes.read(p.at, usize::try_from(size).map_err(|_| DAMAGED)?)?;
-            match chunk(&data, &self.leaves[column], p.codec, self.rows[group]) {
-                Err(e) if e == DAMAGED && size < rest && size < p.size.saturating_mul(3).max(1 << 24) => {
-                    size = (size * 2).min(rest);
-                }
-                found => return found,
-            }
-        }
+        let pages = Pages { bytes: self.bytes, at: p.at, buffer: Vec::new(), used: 0 };
+        chunk(pages, &self.leaves[column], p.codec, self.rows[group], each)
     }
 }
 
@@ -664,7 +769,7 @@ pub fn load(bytes: &Bytes) -> Result<Table, String> {
         let meta = c.get(3)?;
         let positive = |id| meta.number(id).and_then(|n| u64::try_from(n).ok());
         let at = [positive(9), positive(11).filter(|n| *n > 0)].into_iter().flatten().min()?;
-        Some(Place { codec: meta.number(4).unwrap_or(0), at, size: positive(7).unwrap_or(0) })
+        Some(Place { codec: meta.number(4).unwrap_or(0), at })
     };
     let places = groups.iter().map(|g| g.list(1).iter().map(place).collect()).collect();
     let column = |l: &Leaf| {
@@ -684,6 +789,10 @@ mod tests {
     fn runs_and_packed_numbers() {
         // Four times 5, then 0 to 7 with three bits.
         let data = [4 << 1, 5, 1 << 1 | 1, 0b1000_1000, 0b1100_0110, 0b1111_1010];
+        let hybrid = |data: &[u8], width, n| {
+            let mut out = Vec::new();
+            hybrid(data, width, n, &mut out).map(|_| out)
+        };
         assert_eq!(hybrid(&data, 3, 12).unwrap(), [5, 5, 5, 5, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(hybrid(&data, 3, 6).unwrap(), [5, 5, 5, 5, 0, 1]);
         assert!(hybrid(&data, 3, 13).is_none() && hybrid(&[0], 3, 1).is_none());
@@ -692,10 +801,10 @@ mod tests {
 
     #[test]
     fn values_move_to_their_rows() {
-        let mut r = Raw::Whole(vec![9, 1, 2]);
-        r.spread(1, &[false, true, false, true, false]).unwrap();
+        let mut r = Raw::Whole(vec![1, 2]);
+        r.spread(&[false, true, false, true, false]).unwrap();
         let Raw::Whole(v) = r else { panic!() };
-        assert_eq!(v, [9, 0, 1, 0, 2, 0]);
-        assert!(Raw::Whole(vec![1]).spread(0, &[true, true]).is_none());
+        assert_eq!(v, [0, 1, 0, 2, 0]);
+        assert!(Raw::Whole(vec![1]).spread(&[true, true]).is_none());
     }
 }

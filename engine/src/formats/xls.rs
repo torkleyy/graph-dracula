@@ -278,13 +278,15 @@ pub struct Cells<'b> {
     cells: Vec<Cell>,
     texts: Strings,
     at: usize,
+    /// How many decimals the last number has.
+    places: usize,
 }
 
 impl<'b> Cells<'b> {
     /// Those of the sheet that starts at `at`.
     pub fn new(book: &'b Book<'b>, at: u64) -> Result<Self, String> {
         let (cells, texts) = sheet(book, at)?;
-        Ok(Self { book, cells, texts, at: 0 })
+        Ok(Self { book, cells, texts, at: 0, places: 0 })
     }
 }
 
@@ -302,10 +304,10 @@ fn sheet(book: &Book, at: u64) -> Result<(Vec<Cell>, Strings), String> {
     // The cell with a formula whose text comes next.
     let mut waiting = None;
     let mut depth = 0;
-    let look = |xf: u16| {
-        let id = book.formats.get(xf as usize).copied().unwrap_or(0);
-        Look::new(id, book.codes.get(&id).map(String::as_str))
-    };
+    let looks: Vec<Look> =
+        book.formats.iter().map(|id| Look::new(*id, book.codes.get(id).map(String::as_str))).collect();
+    let general = Look::new(0, book.codes.get(&0).map(String::as_str));
+    let look = |xf: u16| looks.get(xf as usize).copied().unwrap_or(general);
     let mut records = Records::new(&book.data, at)?;
     while let Some(r) = records.next()? {
         // A chart in the sheet has its own beginning and end.
@@ -380,9 +382,11 @@ impl Sheet for Cells<'_> {
         while let Some(((row, column), value)) = self.cells.get(self.at) {
             let column = *column as usize;
             match value {
-                Value::Number(v, look) => excel::number(&mut grid, column, *v, None, *look, book.from_1904),
-                Value::Shared(i) => grid.cell(column, book.strings.get(*i as usize).unwrap_or_default()),
-                Value::Text(i) => grid.cell(column, self.texts.get(*i as usize).unwrap_or_default()),
+                Value::Number(v, look) => {
+                    excel::number(&mut grid, column, *v, None, (*look, book.from_1904), &mut self.places)
+                }
+                Value::Shared(i) => grid.shared(column, &book.strings, *i as usize),
+                Value::Text(i) => grid.shared(column, &self.texts, *i as usize),
             }
             self.at += 1;
             let next = self.cells.get(self.at).map(|c| c.0.0);

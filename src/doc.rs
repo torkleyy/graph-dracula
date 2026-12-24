@@ -12,14 +12,13 @@ use crate::{
     join::Share,
     live::Lines,
     load::{self, Choice, Failure, File, Loaded, name_of},
-    numbers::Numbers,
+    numbers::{Builder, Numbers},
     par,
     series::{self, Runs, Series},
     theme::Ink,
-    time::{self, Backwards, SEC, Stamp},
+    time::{SEC, Stamp},
     timeline::{
-        Stats, Times, XSource, detect_time, detect_x, extend_statistics, go_on, median_step, plain_values, statistics,
-        times,
+        Stats, XSource, detect_time, detect_x, extend_statistics, median_step, place, plain_values, statistics, times,
     },
     watch::End,
     zone::Zone,
@@ -112,23 +111,21 @@ impl Cache {
         let values = &self.series.values;
         match c.style {
             Style::Bits => {
-                let filled = (from..values.len()).filter(|row| !values.at(*row).is_nan());
-                let used = filled.fold(0, |acc, row| acc | self.register(row));
+                let exact = self.exact.as_ref().map(|e| &e[..]);
+                let used = series::used(values, exact, from);
                 let known = |b: u8| lanes.iter().any(|l| l.bit == Some(b));
                 let wanted = |b: u8| c.bits.is_empty() || c.bits.contains_key(&b);
                 if (0..64).any(|b| used >> b & 1 == 1 && wanted(b) && !known(b)) {
                     return false;
                 }
-                for Lane { bit, runs } in &mut lanes {
-                    let map = |row, _| bit.map_or(0.0, |bit| (self.register(row) >> bit & 1) as f64);
-                    runs.grow(values, from, sparse, map);
-                }
+                let mut runs: Vec<_> = lanes.iter_mut().map(|l| (l.bit, &mut l.runs)).collect();
+                series::grow_bits(&mut runs, values, exact, from, sparse);
             }
             Style::State | Style::Events => {
                 let state = c.style == Style::State;
                 for lane in &mut lanes {
                     let before = lane.runs.value.len();
-                    lane.runs.grow(values, from, state && sparse, |_, v| v);
+                    lane.runs.grow(values, from, state && sparse);
                     for v in lane.runs.value[before..].iter().filter(|v| state && !v.is_nan()) {
                         if let Err(at) = self.states.binary_search_by(|s| s.total_cmp(v)) {
                             self.states.insert(at, *v);
@@ -345,9 +342,9 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig, zone:
         }
         XSource::DateClock(d, c) => x.name = format!("{} {}", t.columns[d].name, t.columns[c].name),
     }
-    let Some(Times { mut ns, offset, dated }) = times(t, stats, source)? else {
+    let Some(times) = times(t, stats, source)? else {
         let XSource::Column(i) = source else {
-            x.values = Arc::new((0..t.rows).map(|i| i as f64).collect());
+            x.values = Arc::new(Numbers::counting(t.rows));
             return Ok(x);
         };
         let Data::Number(v) = &t.columns[i].data else { return Err(format!("“{}” cannot be an x axis", x.name)) };
@@ -356,8 +353,7 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig, zone:
         if stats[i].filled < v.len() {
             // Rows without a finite x cannot be placed, and would hide an ordered axis.
             let keep: Vec<u32> = (0..).zip(v.iter()).filter(|(_, v)| v.is_finite()).map(|(i, _)| i).collect();
-            let kept = v.iter().filter(|v| v.is_finite()).collect();
-            (x.values, x.order) = (Arc::new(kept), Some(keep));
+            (x.values, x.order) = (Arc::new(v.pick(&keep)), Some(keep));
         }
         x.curve = (!x.values.is_sorted()).then(|| Arc::new(Series::new(x.values.clone())));
         x.step = median_step(&x.values);
@@ -366,44 +362,14 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig, zone:
     if matches!(source, XSource::Column(i) if matches!(t.columns[i].data, Data::Number(_))) {
         x.unit.clear();
     }
-    x.zoned = offset.is_some();
-    let zone = time.zone.filter(|_| dated).unwrap_or(offset.map_or(zone, Zone::Fixed));
-
-    if let Some(shift) = time.shift.filter(|_| dated) {
-        ns.iter_mut().filter(|v| **v != i64::MIN).for_each(|v| *v = v.saturating_add(shift.0));
-    }
-    // Its size is known, and there may not be room for a larger one.
-    let mut keep: Vec<u32> = Vec::with_capacity(ns.len());
-    keep.extend((0..ns.len() as u32).filter(|i| ns[*i as usize] != i64::MIN));
-    let skipped = ns.len() - keep.len();
-    x.turned = keep.windows(2).any(|w| ns[w[0] as usize] > ns[w[1] as usize]);
-    let mut ordered = !x.turned;
-    let mut jumps = Vec::new();
-    if x.turned {
-        let mut kept: Vec<i64> = keep.iter().map(|i| ns[*i as usize]).collect();
-        if time.backwards.unwrap_or_else(|| time::choose(&kept, dated)) == Backwards::Continue {
-            (jumps, x.note) = go_on(&mut kept);
-            keep.iter().zip(kept).for_each(|(i, v)| ns[*i as usize] = v);
-            ordered = true;
-        }
-    }
-    let at = |i: &u32| ns[*i as usize];
-    if !ordered {
-        keep.sort_by_key(at);
-        x.note = Some("Rows were sorted by time".into());
-    }
-    if skipped > 0 {
-        let note = format!("{skipped} rows without a valid time are left out");
-        x.note = Some(x.note.map_or(note.clone(), |n| format!("{n}; {note}")));
-    }
-    let base_ns = if dated { keep.first().map_or(0, |i| at(i).div_euclid(SEC) * SEC) } else { 0 };
-    // No time is before the base, and the distance may be too large for i64.
-    let values: Numbers = keep.iter().map(|i| at(i).abs_diff(base_ns) as f64 / SEC as f64).collect();
-    x.jumps = jumps.iter().map(|j| (values.at(j.row), j.by as f64 / SEC as f64)).collect();
-    x.kind = XKind::Time { base_ns, zone, dated };
-    x.step = median_step(&values);
-    x.values = Arc::new(values);
-    x.order = (!ordered || skipped > 0).then_some(keep);
+    let dated = times.dated;
+    x.zoned = times.offset.is_some();
+    let zone = time.zone.filter(|_| dated).unwrap_or(times.offset.map_or(zone, Zone::Fixed));
+    let placed = place(times, time.shift.filter(|_| dated).map_or(0, |s| s.0), time.backwards);
+    x.kind = XKind::Time { base_ns: placed.base_ns, zone, dated };
+    x.step = median_step(&placed.values);
+    x.values = Arc::new(placed.values);
+    (x.order, x.turned, x.jumps, x.note) = (placed.order, placed.turned, placed.jumps, placed.note);
     Ok(x)
 }
 
@@ -976,7 +942,11 @@ impl Doc {
             Some(v) => x.values = v,
             None => Arc::make_mut(&mut x.values).extend(new),
         }
-        x.step = median_step(&x.values);
+        // A hundredth more can hardly change it.
+        let part = |rows: usize| rows >> rows.max(1).ilog2().saturating_sub(6);
+        if part(from) != part(x.values.len()) {
+            x.step = median_step(&x.values);
+        }
         if let (XKind::Number, XSource::Column(i)) = (x.kind, x.source) {
             x.decimals = self.table.columns[i].decimals;
         }
@@ -1575,13 +1545,15 @@ impl Doc {
         let rows = || self.x.as_ref().map_or(0, |x| x.values.len());
         let values = match &self.table.columns[i].data {
             Data::Number(v) | Data::Text { codes: v, .. } => v.clone(),
-            Data::Time { ns, .. } => {
-                Arc::new(ns.iter().map(|v| if *v == i64::MIN { f64::NAN } else { *v as f64 / SEC as f64 }).collect())
+            Data::Time { ns, .. } => Arc::new(Numbers::seconds(ns)),
+            _ => {
+                let mut none = Builder::default();
+                none.fill(f64::NAN, rows());
+                return Arc::new(none.finish());
             }
-            _ => return Arc::new(std::iter::repeat_n(f64::NAN, rows()).collect()),
         };
         match self.order() {
-            Some(order) => Arc::new(order.iter().map(|i| values.at(*i as usize)).collect()),
+            Some(order) => Arc::new(values.pick(order)),
             None => values,
         }
     }
@@ -1624,9 +1596,8 @@ impl Doc {
         let series = &cache.series;
         match c.style {
             Style::Bits => {
-                let filled = series.values.iter().enumerate().filter(|(_, v)| !v.is_nan());
-                let bits = |(row, v)| cache.exact.as_ref().map_or_else(|| series::register(v), |e| e[row]);
-                let used = filled.fold(0, |acc, v| acc | bits(v));
+                let exact = cache.exact.as_ref().map(|e| &e[..]);
+                let used = series::used(&series.values, exact, 0);
                 // Bits that are never set would only take room.
                 let wanted = |b: &u8| match c.bits.get(b) {
                     Some(d) => d.always || used >> b & 1 == 1,
@@ -1634,10 +1605,10 @@ impl Doc {
                 };
                 let bits: Vec<Option<u8>> = (0..64u8).filter(wanted).map(Some).collect();
                 let bits = if bits.is_empty() { vec![None] } else { bits };
-                cache.lanes = par::map(bits.len(), |k| {
-                    let map = |row, _| bits[k].map_or(0.0, |bit| (cache.register(row) >> bit & 1) as f64);
-                    Lane { bit: bits[k], runs: Runs::new(&series.values, series.sparse, map) }
-                });
+                let mut lanes: Vec<Lane> = bits.into_iter().map(|bit| Lane { bit, runs: Runs::default() }).collect();
+                let mut runs: Vec<_> = lanes.iter_mut().map(|l| (l.bit, &mut l.runs)).collect();
+                series::grow_bits(&mut runs, &series.values, exact, 0, series.sparse);
+                cache.lanes = lanes;
             }
             Style::State | Style::Events => {
                 // Between single events the cells are empty in their own file, too.
@@ -1646,7 +1617,7 @@ impl Doc {
                     _ => false,
                 };
                 let bridge = if c.style == Style::State { series.sparse } else { held };
-                let runs = Runs::new(&series.values, bridge, |_, v| v);
+                let runs = Runs::new(&series.values, bridge);
                 if c.style == Style::State {
                     cache.states = runs.value.iter().copied().filter(|v| !v.is_nan()).collect();
                     cache.states.sort_by(f64::total_cmp);
@@ -1960,7 +1931,7 @@ impl Scope for Formula<'_> {
     fn channel(&mut self, name: &str) -> Result<Arc<Numbers>, String> {
         let d = self.doc;
         // Channels of different files have no rows in common, so the last value counts.
-        let column = |c: usize| if d.is_patchy(c) { Arc::new(series::hold(&d.column(c))) } else { d.column(c) };
+        let column = |c: usize| if d.is_patchy(c) { Arc::new(d.column(c).hold()) } else { d.column(c) };
         match d.resolve(name, self.stack.last().copied()) {
             Some(Err(c)) => Ok(column(c)),
             Some(Ok(i)) => match &d.channels[i].source {
@@ -2000,7 +1971,7 @@ impl Doc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::csv;
+    use crate::{csv, time::Backwards};
 
     fn doc(src: &str, config: &str) -> Doc {
         let table = csv::load(src.as_bytes(), &Default::default()).unwrap();

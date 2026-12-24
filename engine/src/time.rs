@@ -280,6 +280,128 @@ pub fn parse(cell: &[u8], stamp: Stamp) -> Option<Parsed> {
     (s.i == cell.len()).then_some(Parsed { ns, offset, has_time: true, meridiem })
 }
 
+/// Reads the cells of a column one after the other. Most have the date of the one before, and all the same length and
+/// offset.
+pub struct Like {
+    stamp: Stamp,
+    /// The text of the last date up to the clock, its length, and its days in nanoseconds.
+    date: (u128, usize, i64),
+    /// How many digits the seconds have after the separator, and what makes nanoseconds of them.
+    fraction: (usize, i64),
+    /// What stood behind the clock, how long it is, and how much it takes off.
+    offset: (u64, usize, i64),
+}
+
+impl Like {
+    pub fn new(stamp: Stamp) -> Self {
+        // Without a date, the clock comes at once.
+        let len = if stamp == Stamp::Clock { 0 } else { usize::MAX };
+        Self { stamp, date: (0, len, 0), fraction: (0, SEC), offset: (0, 0, 0) }
+    }
+
+    /// Nanoseconds, the same as those of `parse`.
+    #[inline]
+    pub fn parse(&mut self, cell: &[u8]) -> Option<i64> {
+        self.quick(cell).or_else(|| {
+            let ns = parse(cell, self.stamp)?.ns;
+            self.learn(cell);
+            Some(ns)
+        })
+    }
+
+    /// `hh:mm:ss` with a fraction and an offset like those before, behind a date that is known.
+    #[inline(always)]
+    fn quick(&self, cell: &[u8]) -> Option<i64> {
+        const fn all(b: u8) -> u64 {
+            u64::from_ne_bytes([b; 8])
+        }
+        let ((text, len, days), (digits, scale), (offset, behind, off)) = (self.date, self.fraction, self.offset);
+        let clock: &[u8; 8] = cell.get(len..)?.first_chunk()?;
+        if cell.len() != len + 8 + (digits > 0) as usize + digits + behind
+            || len > 0 && u128::from_le_bytes(*cell.first_chunk()?) & mask(len) != text
+        {
+            return None;
+        }
+        // The last bytes before a place, of which the first ones are cut off. The clock has eight, so they are there.
+        let last = |to: usize, n: usize| {
+            let bytes = cell[..to].last_chunk().map_or(0, |b| u64::from_le_bytes(*b));
+            if n == 0 { 0 } else { bytes >> (64 - n * 8) }
+        };
+        // Digits become their values, and colons 10.
+        let v = u64::from_le_bytes(*clock) ^ all(b'0');
+        const COLONS: u64 = 0x0000_ff00_00ff_0000;
+        let (clock, end) = (v & !COLONS, cell.len() - behind);
+        let part = if digits == 0 { 0 } else { (last(end, digits) ^ all(b'0')) << (64 - digits * 8) };
+        let wrong = |v: u64| (v & all(0x7f)).wrapping_add(all(0x76)) | v;
+        if v & COLONS != 0x0000_0a00_000a_0000
+            || (wrong(clock) | wrong(part)) & all(0x80) != 0
+            || last(cell.len(), behind) != offset
+            || digits > 0 && !matches!(cell[len + 8], b'.' | b',')
+        {
+            return None;
+        }
+        let two = clock.wrapping_mul(10).wrapping_add(clock >> 8);
+        let (hour, min, sec) = (two as u8 as i64, (two >> 24) as u8 as i64, (two >> 48) as u8 as i64);
+        if hour > 23 || min > 59 || sec > 59 {
+            return None;
+        }
+        Some(days + (hour * 3600 + min * 60 + sec) * SEC + eight(part) as i64 * scale - off)
+    }
+
+    /// Remembers what a cell that is a time looks like.
+    #[cold]
+    fn learn(&mut self, cell: &[u8]) {
+        let mut s = Scan { b: cell, i: 0 };
+        if let Stamp::DateTime(order) | Stamp::Date(order) = self.stamp {
+            let Some(days) = s.date(order) else { return };
+            s.eat(b"Tt_-,");
+            s.blanks();
+            // Digits at the end might go on differently in another cell.
+            if !(1..=16).contains(&s.i) || cell[s.i - 1].is_ascii_digit() {
+                return;
+            }
+            if let Some(start) = cell.first_chunk() {
+                self.date = (u128::from_le_bytes(*start) & mask(s.i), s.i, days * DAY);
+            }
+        }
+        let from = s.i + 8;
+        if from > cell.len() || !matches!(s.clock(2), Some((_, false))) || s.i < from {
+            return;
+        }
+        let digits = (s.i - from).saturating_sub(1);
+        let behind = &cell[s.i..];
+        let minutes = match self.stamp {
+            _ if behind.is_empty() => 0,
+            Stamp::DateTime(_) => match s.offset() {
+                Some(minutes) if s.i == cell.len() => minutes as i64,
+                _ => return,
+            },
+            _ => return,
+        };
+        if digits <= 8 && behind.len() <= 8 {
+            let text = behind.iter().rev().fold(0, |all, b| all << 8 | *b as u64);
+            self.fraction = (digits, 10i64.pow(9 - digits as u32));
+            self.offset = (text, behind.len(), minutes * 60 * SEC);
+        }
+    }
+}
+
+/// The number of eight digits, given by their values with the first one in the lowest byte.
+#[inline(always)]
+pub fn eight(digits: u64) -> u64 {
+    const PAIRS: u64 = 0x0000_00ff_0000_00ff;
+    // Twos, then fours and eights at once.
+    let v = digits.wrapping_mul(10).wrapping_add(digits >> 8);
+    let high = (v & PAIRS).wrapping_mul(100 + (1_000_000 << 32));
+    let low = (v >> 16 & PAIRS).wrapping_mul(1 + (10_000 << 32));
+    high.wrapping_add(low) >> 32
+}
+
+/// The first `n` bytes.
+fn mask(n: usize) -> u128 {
+    if n >= 16 { u128::MAX } else { (1 << (n * 8)) - 1 }
+}
+
 /// Finds the format shared by nearly all `cells` (given in file order), and the
 /// UTC offset if one is written out.
 pub fn detect(cells: &[&[u8]]) -> Option<(Stamp, Option<i32>)> {
@@ -432,22 +554,48 @@ pub fn choose(ns: &[i64], dated: bool) -> Backwards {
     if apart { Backwards::Sort } else { Backwards::Continue }
 }
 
+/// Whether a time is before the one that precedes it.
+pub fn falls(ns: &[i64]) -> bool {
+    // Many at once are faster than to stop at the first one.
+    let less = |now: &[i64], before: &[i64]| now.iter().zip(before).fold(false, |any, (b, a)| any | (b < a));
+    ns.get(1..).unwrap_or_default().chunks(256).zip(ns.chunks(256)).any(|(now, before)| less(now, before))
+}
+
 /// Lets time go on where the clock was set back, until it reaches the time of before. `step` is the usual distance.
 pub fn go_on(ns: &mut [i64], step: i64) -> Vec<Jump> {
+    const PART: usize = 256;
     let mut jumps = Vec::new();
-    let (mut ahead, mut last) = (0i64, i64::MIN);
-    for (row, t) in ns.iter_mut().enumerate() {
-        if *t >= last {
-            ahead = 0;
+    // What the file says about the last row, and what became of it.
+    let (mut ahead, mut before, mut last) = (0i64, i64::MIN, i64::MIN);
+    for (k, part) in ns.chunks_mut(PART).enumerate() {
+        // Mostly time goes on as before, by steps that are too small to reach the time of the first clock.
+        let small = |a: i64, b: i64| (b >= a) & (b.wrapping_sub(a) as u64 <= i64::MAX as u64);
+        let near = |a: i64, b: i64| ahead == 0 || b.wrapping_sub(a) < ahead;
+        let fine = |a: i64, b: i64| small(a, b) & near(a, b);
+        let ends = part[0] != i64::MIN && before != i64::MIN && fine(before, part[0]);
+        let room = part[part.len() - 1].checked_add(ahead).is_some();
+        if ends && room && part.array_windows().fold(true, |all, [a, b]| all & fine(*a, *b)) {
+            before = part[part.len() - 1];
+            if ahead != 0 {
+                part.iter_mut().for_each(|t| *t = t.wrapping_add(ahead));
+            }
+            last = part[part.len() - 1];
+            continue;
         }
-        let mut now = t.saturating_add(ahead);
-        if now < last {
-            let next = last.saturating_add(step);
-            jumps.push(Jump { row, by: next.saturating_sub(now) });
-            ahead = next.saturating_sub(*t);
-            now = next;
+        for (i, t) in part.iter_mut().enumerate() {
+            before = *t;
+            if *t >= last {
+                ahead = 0;
+            }
+            let mut now = t.saturating_add(ahead);
+            if now < last {
+                let next = last.saturating_add(step);
+                jumps.push(Jump { row: k * PART + i, by: next.saturating_sub(now) });
+                ahead = next.saturating_sub(*t);
+                now = next;
+            }
+            (*t, last) = (now, now);
         }
-        (*t, last) = (now, now);
     }
     jumps
 }
@@ -495,6 +643,47 @@ pub fn fields(local_ns: i64) -> Fields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cells_like_the_one_before_are_the_same() {
+        let mut seed = 5u64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for stamp in [Stamp::DateTime(Order::Ymd), Stamp::DateTime(Order::Dmy), Stamp::Clock] {
+            let mut like = Like::new(stamp);
+            let (mut days, mut digits, mut offset, mut quick) = (0, 3, "", 0);
+            for _ in 0..100_000 {
+                // Most cells have the same form as the one before.
+                match next(400) {
+                    0 => days = next(28) + 1,
+                    1 => digits = next(11) as usize,
+                    2 if stamp == Stamp::Clock => offset = ["", " PM"][next(2) as usize],
+                    2 => offset = ["", "Z", "+02:00", "-0530", " PM", "+01", " UTC", "x"][next(8) as usize],
+                    _ => {}
+                }
+                let date = match stamp {
+                    Stamp::Clock => String::new(),
+                    Stamp::DateTime(Order::Ymd) => format!("2025-06-{days:02}T"),
+                    _ => format!("{days:02}.06.2025 "),
+                };
+                let mut cell = format!("{date}{:02}:{:02}:{:02}", next(25), next(61), next(61));
+                if digits > 0 {
+                    cell += &format!(".{:0digits$}", next(10u64.pow(digits.min(9) as u32)));
+                }
+                cell += offset;
+                let mut cell = cell.into_bytes();
+                if next(20) == 0 {
+                    let i = next(cell.len() as u64) as usize;
+                    cell[i] = b"0:9-.,/ aZ"[next(10) as usize];
+                }
+                quick += like.quick(&cell).is_some() as usize;
+                assert_eq!(like.parse(&cell), parse(&cell, stamp).map(|p| p.ns), "{}", String::from_utf8_lossy(&cell));
+            }
+            assert!(quick > 30_000, "{stamp:?} {quick}");
+        }
+    }
 
     fn ns(cell: &str, stamp: Stamp) -> Option<i64> {
         parse(cell.as_bytes(), stamp).map(|p| p.ns)
@@ -555,6 +744,44 @@ mod tests {
     fn durations() {
         let of = [0.25, 4.0, 12.5, 60.0, 185.0, 7980.0, 90_000.0, 86_460.0].map(duration);
         assert_eq!(of, ["250 ms", "4 s", "12.5 s", "1 min", "3 min 5 s", "2 h 13 min", "1 d 1 h", "1 d"]);
+    }
+
+    #[test]
+    fn time_goes_on_like_row_by_row() {
+        let one_by_one = |ns: &mut [i64], step: i64| {
+            let mut jumps = Vec::new();
+            let (mut ahead, mut last) = (0i64, i64::MIN);
+            for (row, t) in ns.iter_mut().enumerate() {
+                ahead = if *t >= last { 0 } else { ahead };
+                let mut now = t.saturating_add(ahead);
+                if now < last {
+                    let next = last.saturating_add(step);
+                    jumps.push(Jump { row, by: next.saturating_sub(now) });
+                    ahead = next.saturating_sub(*t);
+                    now = next;
+                }
+                (*t, last) = (now, now);
+            }
+            jumps
+        };
+        let mut seed = 9u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) % n) as i64
+        };
+        for round in 0..200 {
+            let mut t = if round % 50 == 0 { i64::MAX - 9000 } else { 0 };
+            let ns: Vec<i64> = (0..3000)
+                .map(|_| {
+                    let step = if next(700) == 0 { next(3000) - 2000 } else { next(4) };
+                    t = i64::saturating_add(t, step);
+                    t
+                })
+                .collect();
+            let (mut a, mut b) = (ns.clone(), ns.clone());
+            assert_eq!((one_by_one(&mut a, 2), a), (go_on(&mut b, 2), b), "{round}");
+            assert_eq!(falls(&ns), !ns.is_sorted());
+        }
     }
 
     #[test]

@@ -3,15 +3,17 @@
 //! Each line segment is an instanced quad with a distance-to-segment coverage. Segments
 //! of one line overlap at every joint, so blending them directly would thicken the edges.
 //! Instead, coverage is first collected with `MAX` blending, four lines at a time in the
-//! channels of one texture, and then composited in the line colours. The finished plot
-//! stays in a texture, so frames that only move the cursor cost a single textured quad.
+//! channels of one texture, and then composited in the line colours. The finished plots
+//! stay in a texture, so frames that only move the cursor cost a textured quad for each.
+//!
+//! All plots share these textures, since each change to another one is work for the processor.
 
 use eframe::{
-    egui::PaintCallbackInfo,
+    egui::{PaintCallbackInfo, Rect},
     egui_glow::{Painter, ShaderVersion},
     glow::{self, HasContext},
 };
-use std::{collections::HashMap, ops::Range};
+use std::{ops::Range, sync::Arc};
 
 pub struct Line {
     /// Part of `Scene::points`.
@@ -41,35 +43,59 @@ pub struct Scene {
     pub blocks: Vec<Block>,
 }
 
+/// A plot on the screen.
+pub struct Placed {
+    pub id: u64,
+    /// In points.
+    pub area: Rect,
+    pub scene: Arc<Scene>,
+}
+
 struct Target {
     texture: glow::Texture,
     frame: glow::Framebuffer,
     size: [i32; 2],
 }
 
-struct Pipeline {
-    lines: glow::Program,
-    line_vao: glow::VertexArray,
-    blocks: glow::Program,
-    block_vao: glow::VertexArray,
-    mix: glow::Program,
-    copy: glow::Program,
-    empty_vao: glow::VertexArray,
-    buffer: glow::Buffer,
-    coverage: Target,
+/// A program and the places of its uniforms.
+struct Program<const N: usize> {
+    program: glow::Program,
+    uniforms: [Option<glow::UniformLocation>; N],
 }
 
+struct Pipeline {
+    /// `size`, `half_width` and `slot`.
+    lines: Program<3>,
+    line_vao: glow::VertexArray,
+    /// `size` and `radius`.
+    blocks: Program<2>,
+    block_vao: glow::VertexArray,
+    /// `coverage` and `colors`.
+    mix: Program<2>,
+    /// `sheet` and `shift`.
+    copy: Program<2>,
+    empty_vao: glow::VertexArray,
+    /// For the blocks, and for the points of each plot that changed.
+    buffers: Vec<glow::Buffer>,
+    coverage: Target,
+    /// The finished plots, one above the other.
+    sheet: Target,
+}
+
+/// The part of the sheet with a plot.
+#[derive(Clone, Copy, PartialEq)]
 struct Layer {
-    target: Target,
+    id: u64,
     key: u64,
-    last_used: u64,
+    size: [i32; 2],
+    /// Its lowest row.
+    at: i32,
 }
 
 #[derive(Default)]
 pub struct Gpu {
     pipeline: Option<Pipeline>,
-    layers: HashMap<u64, Layer>,
-    frame: u64,
+    layers: Vec<Layer>,
     pub error: Option<String>,
 }
 
@@ -167,11 +193,12 @@ void main() {
 }";
 
 const COPY_FS: &str = "
-uniform sampler2D layer;
+uniform sampler2D sheet;
+uniform ivec2 shift;
 in vec2 uv;
 out vec4 result;
 void main() {
-    result = texture(layer, uv);
+    result = texelFetch(sheet, ivec2(gl_FragCoord.xy) + shift, 0);
 }";
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -179,13 +206,14 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) }
 }
 
-unsafe fn program(
+unsafe fn program<const N: usize>(
     gl: &glow::Context,
     header: &str,
     vs: &str,
     fs: &str,
     inputs: &[&str],
-) -> Result<glow::Program, String> {
+    uniforms: [&str; N],
+) -> Result<Program<N>, String> {
     unsafe {
         let p = gl.create_program()?;
         let mut shaders = Vec::new();
@@ -207,7 +235,7 @@ unsafe fn program(
             return Err(gl.get_program_info_log(p));
         }
         shaders.into_iter().for_each(|s| gl.delete_shader(s));
-        Ok(p)
+        Ok(Program { program: p, uniforms: uniforms.map(|name| gl.get_uniform_location(p, name)) })
     }
 }
 
@@ -245,11 +273,16 @@ impl Target {
         }
     }
 
-    unsafe fn begin(&self, gl: &glow::Context, size: [i32; 2]) {
-        unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.frame));
-            gl.viewport(0, 0, size[0], size[1]);
+    /// Makes room for `size`, which may lose the content.
+    unsafe fn hold(&mut self, gl: &glow::Context, size: [i32; 2]) -> Result<(), String> {
+        let grown = [0, 1].map(|i| size[i].max(self.size[i]));
+        if grown != self.size {
+            unsafe {
+                self.free(gl);
+                *self = Self::new(gl, grown)?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -262,111 +295,163 @@ impl Pipeline {
                 }
                 _ => "#version 150\n",
             };
-            let buffer = gl.create_buffer()?;
-            let vao = |size: i32, stride: i32| -> Result<glow::VertexArray, String> {
+            let vao = || -> Result<glow::VertexArray, String> {
                 let vao = gl.create_vertex_array()?;
                 gl.bind_vertex_array(Some(vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
                 for i in 0..2 {
                     gl.enable_vertex_attrib_array(i);
-                    gl.vertex_attrib_pointer_f32(i, size, glow::FLOAT, false, stride, i as i32 * size * 4);
                     gl.vertex_attrib_divisor(i, 1);
                 }
                 Ok(vao)
             };
             Ok(Self {
-                lines: program(gl, header, LINE_VS, LINE_FS, &["a", "b"])?,
-                line_vao: vao(3, 12)?,
-                blocks: program(gl, header, BLOCK_VS, BLOCK_FS, &["rect", "color"])?,
-                block_vao: vao(4, 32)?,
-                mix: program(gl, header, QUAD_VS, MIX_FS, &[])?,
-                copy: program(gl, header, QUAD_VS, COPY_FS, &[])?,
+                lines: program(gl, header, LINE_VS, LINE_FS, &["a", "b"], ["size", "half_width", "slot"])?,
+                line_vao: vao()?,
+                blocks: program(gl, header, BLOCK_VS, BLOCK_FS, &["rect", "color"], ["size", "radius"])?,
+                block_vao: vao()?,
+                mix: program(gl, header, QUAD_VS, MIX_FS, &[], ["coverage", "colors"])?,
+                copy: program(gl, header, QUAD_VS, COPY_FS, &[], ["sheet", "shift"])?,
                 empty_vao: gl.create_vertex_array()?,
-                buffer,
+                buffers: vec![gl.create_buffer()?],
                 coverage: Target::new(gl, [16, 16])?,
+                sheet: Target::new(gl, [16, 16])?,
             })
         }
     }
 
-    unsafe fn render(&mut self, gl: &glow::Context, scene: &Scene, target: &Target) -> Result<(), String> {
-        let uniform = |p, name| unsafe { gl.get_uniform_location(p, name) };
-        let [w, h] = scene.size;
+    /// Draws some plots in their parts of the sheet. `all` if nothing else is in it.
+    unsafe fn render(&mut self, gl: &glow::Context, plots: &[(Layer, &Scene)], all: bool) -> Result<(), String> {
+        let groups = plots.iter().map(|(_, s)| s.lines.len().div_ceil(4)).max().unwrap_or(0);
         unsafe {
-            gl.disable(glow::SCISSOR_TEST);
             gl.enable(glow::BLEND);
-            target.begin(gl, scene.size);
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.buffer));
-
-            if !scene.blocks.is_empty() {
+            while self.buffers.len() <= plots.len() {
+                self.buffers.push(gl.create_buffer()?);
+            }
+            for ((_, scene), buffer) in plots.iter().zip(&self.buffers[1..]) {
+                if !scene.points.is_empty() {
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(*buffer));
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&scene.points), glow::STREAM_DRAW);
+                }
+            }
+            for n in 0..groups.max(1) {
+                if groups > 0 {
+                    self.cover(gl, plots, n);
+                }
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.sheet.frame));
                 gl.blend_equation(glow::FUNC_ADD);
                 gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&scene.blocks), glow::STREAM_DRAW);
-                gl.use_program(Some(self.blocks));
-                gl.uniform_2_f32(uniform(self.blocks, "size").as_ref(), w as f32, h as f32);
-                gl.uniform_1_f32(uniform(self.blocks, "radius").as_ref(), 4.0);
-                gl.bind_vertex_array(Some(self.block_vao));
-                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, scene.blocks.len() as i32);
+                if n == 0 {
+                    self.blocks(gl, plots, all);
+                }
+                self.mix(gl, plots, n);
             }
+        }
+        Ok(())
+    }
 
-            if scene.lines.is_empty() {
-                return Ok(());
-            }
-            if self.coverage.size[0] < w || self.coverage.size[1] < h {
-                let size = [w.max(self.coverage.size[0]), h.max(self.coverage.size[1])];
-                self.coverage.free(gl);
-                self.coverage = Target::new(gl, size)?;
-            }
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&scene.points), glow::STREAM_DRAW);
-            target.begin(gl, scene.size);
+    /// Finds out how much of each pixel the lines of group `n` cover.
+    unsafe fn cover(&self, gl: &glow::Context, plots: &[(Layer, &Scene)], n: usize) {
+        let [size, half_width, slot] = &self.lines.uniforms;
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.coverage.frame));
+            gl.disable(glow::SCISSOR_TEST);
+            gl.clear(glow::COLOR_BUFFER_BIT);
             gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(0, h - scene.line_height, w, scene.line_height);
-            for group in scene.lines.chunks(4) {
-                self.coverage.begin(gl, scene.size);
-                gl.disable(glow::SCISSOR_TEST);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-                gl.enable(glow::SCISSOR_TEST);
-                gl.scissor(0, h - scene.line_height, w, scene.line_height);
-                gl.blend_equation(glow::MAX);
-                gl.blend_func(glow::ONE, glow::ONE);
-                gl.use_program(Some(self.lines));
-                gl.uniform_2_f32(uniform(self.lines, "size").as_ref(), w as f32, h as f32);
-                gl.bind_vertex_array(Some(self.line_vao));
-                let mut colors = [0.0; 16];
+            gl.blend_equation(glow::MAX);
+            gl.blend_func(glow::ONE, glow::ONE);
+            gl.use_program(Some(self.lines.program));
+            gl.bind_vertex_array(Some(self.line_vao));
+            for ((layer, scene), buffer) in plots.iter().zip(&self.buffers[1..]) {
+                let Some(group) = scene.lines.chunks(4).nth(n) else { continue };
+                layer.begin(gl, scene.line_height);
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(*buffer));
+                gl.uniform_2_f32(size.as_ref(), layer.size[0] as f32, layer.size[1] as f32);
                 for (i, line) in group.iter().enumerate() {
                     let segments = line.points.len().saturating_sub(1) as i32;
                     let offset = line.points.start as i32 * 12;
-                    let mut slot = [0.0; 4];
-                    slot[i] = 1.0;
-                    colors[i * 4..][..4].copy_from_slice(&line.color);
-                    gl.uniform_4_f32_slice(uniform(self.lines, "slot").as_ref(), &slot);
-                    gl.uniform_1_f32(uniform(self.lines, "half_width").as_ref(), line.half_width);
+                    let mut channel = [0.0; 4];
+                    channel[i] = 1.0;
+                    gl.uniform_4_f32_slice(slot.as_ref(), &channel);
+                    gl.uniform_1_f32(half_width.as_ref(), line.half_width);
                     gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, offset);
                     gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 12, offset + 12);
                     gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, segments);
                 }
-                target.begin(gl, scene.size);
-                gl.blend_equation(glow::FUNC_ADD);
-                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                gl.use_program(Some(self.mix));
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.coverage.texture));
-                gl.uniform_1_i32(uniform(self.mix, "coverage").as_ref(), 0);
-                gl.uniform_4_f32_slice(uniform(self.mix, "colors").as_ref(), &colors);
-                gl.bind_vertex_array(Some(self.empty_vao));
+            }
+        }
+    }
+
+    /// Replaces what was in the plots by their blocks.
+    unsafe fn blocks(&self, gl: &glow::Context, plots: &[(Layer, &Scene)], all: bool) {
+        let [size, radius] = &self.blocks.uniforms;
+        unsafe {
+            if all {
+                gl.disable(glow::SCISSOR_TEST);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            gl.enable(glow::SCISSOR_TEST);
+            for (layer, scene) in plots {
+                if all && scene.blocks.is_empty() {
+                    continue;
+                }
+                layer.begin(gl, layer.size[1]);
+                if !all {
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+                if scene.blocks.is_empty() {
+                    continue;
+                }
+                gl.use_program(Some(self.blocks.program));
+                gl.uniform_2_f32(size.as_ref(), layer.size[0] as f32, layer.size[1] as f32);
+                gl.uniform_1_f32(radius.as_ref(), 4.0);
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.buffers[0]));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&scene.blocks), glow::STREAM_DRAW);
+                gl.bind_vertex_array(Some(self.block_vao));
+                gl.vertex_attrib_pointer_f32(0, 4, glow::FLOAT, false, 32, 0);
+                gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, 32, 16);
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, scene.blocks.len() as i32);
+            }
+        }
+    }
+
+    /// Adds the lines of group `n` in their colours.
+    unsafe fn mix(&self, gl: &glow::Context, plots: &[(Layer, &Scene)], n: usize) {
+        let [coverage, colors] = &self.mix.uniforms;
+        unsafe {
+            gl.use_program(Some(self.mix.program));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.coverage.texture));
+            gl.uniform_1_i32(coverage.as_ref(), 0);
+            gl.bind_vertex_array(Some(self.empty_vao));
+            for (layer, scene) in plots {
+                let Some(group) = scene.lines.chunks(4).nth(n) else { continue };
+                let mut all = [0.0; 16];
+                group.iter().zip(all.as_chunks_mut().0).for_each(|(line, color)| *color = line.color);
+                layer.begin(gl, scene.line_height);
+                gl.uniform_4_f32_slice(colors.as_ref(), &all);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
-            Ok(())
+        }
+    }
+}
+
+impl Layer {
+    /// Draws in this part of the sheet, but not below `height` rows from its top.
+    unsafe fn begin(&self, gl: &glow::Context, height: i32) {
+        let [w, h] = self.size;
+        unsafe {
+            gl.viewport(0, self.at, w, h);
+            gl.scissor(0, self.at + h - height, w, height);
         }
     }
 }
 
 impl Gpu {
-    /// Draws `scene`, reusing the texture kept under `id` if its key is unchanged.
-    pub fn paint(&mut self, painter: &Painter, info: &PaintCallbackInfo, id: u64, scene: &Scene) {
+    /// Draws the plots, and keeps those whose key is unchanged from the last time.
+    pub fn paint(&mut self, painter: &Painter, info: &PaintCallbackInfo, plots: &[Placed]) {
         if self.error.is_none()
-            && let Err(e) = unsafe { self.try_paint(painter, info, id, scene) }
+            && let Err(e) = unsafe { self.try_paint(painter, info, plots) }
         {
             eprintln!("Plot renderer: {e}");
             self.error = Some(e);
@@ -377,12 +462,19 @@ impl Gpu {
         &mut self,
         painter: &Painter,
         info: &PaintCallbackInfo,
-        id: u64,
-        scene: &Scene,
+        plots: &[Placed],
     ) -> Result<(), String> {
         let gl = painter.gl();
-        let [w, h] = scene.size;
-        if w <= 0 || h <= 0 || w.max(h) as usize > painter.max_texture_side() {
+        let most = painter.max_texture_side() as i32;
+        let mut free = most;
+        let seen = |p: &&Placed| {
+            let [w, h] = p.scene.size;
+            let fits = w > 0 && h > 0 && w <= most && h <= free && info.clip_rect.intersects(p.area);
+            free -= if fits { h } else { 0 };
+            fits
+        };
+        let plots: Vec<&Placed> = plots.iter().filter(seen).collect();
+        if plots.is_empty() {
             return Ok(());
         }
         unsafe {
@@ -390,50 +482,55 @@ impl Gpu {
                 self.pipeline = Some(Pipeline::new(gl)?);
             }
             let pipeline = self.pipeline.as_mut().unwrap();
-            self.frame += 1;
-            if self.layers.get(&id).is_none_or(|l| l.key != scene.key || l.target.size != scene.size) {
-                let layer = match self.layers.remove(&id) {
-                    Some(l) if l.target.size == scene.size => l,
-                    old => {
-                        if let Some(l) = old {
-                            l.target.free(gl);
-                        }
-                        Layer { target: Target::new(gl, scene.size)?, key: 0, last_used: 0 }
-                    }
-                };
-                pipeline.render(gl, scene, &layer.target)?;
-                self.layers.insert(id, Layer { key: scene.key, ..layer });
+            let find =
+                |layers: &[Layer], p: &Placed| layers.iter().position(|l| l.id == p.id && l.size == p.scene.size);
+            if !plots.iter().all(|p| find(&self.layers, p).is_some()) {
+                // Starts from an empty sheet.
+                self.layers.clear();
+                let mut size = [0; 2];
+                for p in &plots {
+                    let [w, h] = p.scene.size;
+                    self.layers.push(Layer { id: p.id, key: 0, size: [w, h], at: size[1] });
+                    size = [w.max(size[0]), size[1] + h];
+                }
+                pipeline.sheet.hold(gl, size)?;
+                pipeline.coverage.hold(gl, pipeline.sheet.size)?;
             }
-            let now = self.frame;
-            let layer = self.layers.get_mut(&id).unwrap();
-            layer.last_used = now;
+            let places: Vec<usize> = plots.iter().map(|p| find(&self.layers, p).unwrap()).collect();
+            let mut changed = Vec::new();
+            for (p, i) in plots.iter().zip(&places) {
+                let layer = &mut self.layers[*i];
+                if layer.key != p.scene.key {
+                    layer.key = p.scene.key;
+                    changed.push((*layer, &*p.scene));
+                }
+            }
+            if !changed.is_empty() {
+                pipeline.render(gl, &changed, changed.len() == self.layers.len())?;
+            }
 
             gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
-            // Not cut to the screen, which would squeeze a plot that is partly scrolled out of it.
-            let px = |v: f32| (v * info.pixels_per_point).round() as i32;
-            let bottom = px(info.viewport.top()) + h;
-            gl.viewport(px(info.viewport.left()), info.screen_size_px[1] as i32 - bottom, w, h);
             let c = info.clip_rect_in_pixels();
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(c.left_px, c.from_bottom_px, c.width_px, c.height_px);
             gl.enable(glow::BLEND);
             gl.blend_equation(glow::FUNC_ADD);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-            gl.use_program(Some(pipeline.copy));
+            gl.use_program(Some(pipeline.copy.program));
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(layer.target.texture));
-            gl.uniform_1_i32(gl.get_uniform_location(pipeline.copy, "layer").as_ref(), 0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(pipeline.sheet.texture));
+            let [sheet, shift] = &pipeline.copy.uniforms;
+            gl.uniform_1_i32(sheet.as_ref(), 0);
             gl.bind_vertex_array(Some(pipeline.empty_vao));
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            // Forget plots that have not been on screen for a while.
-            self.layers.retain(|_, l| {
-                let keep = now - l.last_used < 256;
-                if !keep {
-                    l.target.free(gl);
-                }
-                keep
-            });
+            for (p, i) in plots.iter().zip(&places) {
+                // Not cut to the screen, which would squeeze a plot that is partly scrolled out of it.
+                let px = |v: f32| (v * info.pixels_per_point).round() as i32;
+                let [w, h] = p.scene.size;
+                let (x, y) = (px(p.area.left()), info.screen_size_px[1] as i32 - px(p.area.top()) - h);
+                gl.viewport(x, y, w, h);
+                gl.uniform_2_i32(shift.as_ref(), -x, self.layers[*i].at - y);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
         }
         Ok(())
     }

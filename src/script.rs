@@ -3,7 +3,8 @@
 //! `GRAPH_DRACULA_SCRIPT` names a file with one command per line:
 //! `move x y`, `down left|right`, `up left|right`, `tap` (both in one frame), `scroll dx dy`, `shift on|off`, `cmd KEY`,
 //! `ctrl KEY`, `key KEY`, `text …`, `set theme NAME`, `size w h`, `wait FRAMES`, `shot file.bmp`, `bench FRAMES`
-//! (zooms in and out, prints CPU times), `quit`. Each runs in its own frame, once all files are loaded.
+//! (zooms in and out, prints CPU times; `bench FRAMES hover|pan|still` does something else meanwhile), `cpu NAME` (prints
+//! the CPU time of all threads since the last one), `quit`. Each runs in its own frame, once all files are loaded.
 //! Copying the view writes `copy.bmp` next to the settings instead of using the clipboard.
 
 use crate::config::Settings;
@@ -21,7 +22,39 @@ pub struct Script {
     settle: u32,
     pending: Arc<Mutex<bool>>,
     bench: usize,
+    act: String,
     times: Vec<f32>,
+    /// The CPU time at the last `cpu`.
+    used: [f64; 3],
+}
+
+/// The milliseconds that all threads have computed so far, and the millions of instructions and cycles. These depend less
+/// on what else the computer does.
+#[cfg(target_os = "macos")]
+fn used() -> [f64; 3] {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        fn clock_gettime_nsec_np(clock: i32) -> u64;
+    }
+    let mut info = [0u64; 64];
+    // Version 4 begins with an identifier of 16 bytes, and 12 is the clock of the process.
+    unsafe {
+        proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr());
+        [clock_gettime_nsec_np(12), info[2 + 29], info[2 + 30]].map(|n| n as f64 / 1e6)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn used() -> [f64; 3] {
+    [f64::NAN; 3]
+}
+
+/// What the threads did since `before`, for each of `n` frames.
+fn since(before: &mut [f64; 3], n: usize) -> String {
+    let now = used();
+    let [ms, instructions, cycles] = [0, 1, 2].map(|i| (now[i] - before[i]) / n as f64);
+    *before = now;
+    format!("{ms:.2} ms, {instructions:.2} M instructions, {cycles:.2} M cycles")
 }
 
 impl Script {
@@ -43,7 +76,16 @@ impl Script {
         }
         if self.bench > 0 {
             self.bench -= 1;
-            let delta = vec2(0.0, if (self.bench / 40).is_multiple_of(2) { 24.0 } else { -24.0 });
+            let by = if (self.bench / 40).is_multiple_of(2) { 24.0 } else { -24.0 };
+            let delta = match self.act.as_str() {
+                "still" => return,
+                "hover" => {
+                    let at = self.pointer + vec2(self.bench as f32 % 400.0, self.bench as f32 % 90.0);
+                    return raw.events.push(Event::PointerMoved(at));
+                }
+                "pan" => vec2(by, 0.0),
+                _ => vec2(0.0, by),
+            };
             let (unit, phase) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move);
             let source = egui::MouseWheelSource::Unknown;
             raw.events.push(Event::MouseWheel { unit, delta, phase, source, modifiers: self.modifiers });
@@ -124,7 +166,13 @@ impl Script {
                 })));
             }
             "wait" => self.settle = number(0) as u32,
-            "bench" => (self.bench, self.times) = (number(0) as usize, Vec::new()),
+            "bench" => {
+                (self.bench, self.times, self.used) = (number(0) as usize, Vec::new(), used());
+                self.act = args.get(1).copied().unwrap_or_default().to_owned();
+            }
+            "cpu" => {
+                println!("{}: {}", args.join(" "), since(&mut self.used, 1));
+            }
             "quit" => ctx.send_viewport_cmd(ViewportCommand::Close),
             other => eprintln!("Unknown script command: {other}"),
         }
@@ -137,7 +185,15 @@ impl Script {
             let mut t = std::mem::take(&mut self.times);
             t.sort_by(f32::total_cmp);
             let at = |q: f32| t[((t.len() - 1) as f32 * q) as usize];
-            println!("{} frames, CPU ms: median {:.2}, p95 {:.2}, max {:.2}", t.len(), at(0.5), at(0.95), at(1.0));
+            // The driver of the graphics card has threads of its own.
+            let (act, n) = (&self.act, t.len());
+            let all = since(&mut self.used, n);
+            println!(
+                "{n} frames {act}, CPU ms: median {:.2}, p95 {:.2}, max {:.2}, all threads {all}",
+                at(0.5),
+                at(0.95),
+                at(1.0)
+            );
         }
         if !self.commands.is_empty() || *self.pending.lock().unwrap() {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
@@ -159,6 +215,7 @@ fn bmp(image: &egui::ColorImage) -> Vec<u8> {
     for v in [54 + (w * h * 4) as u32, 0, 54, 40, w as u32, (h as u32).wrapping_neg(), 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
         out.extend(v.to_le_bytes());
     }
-    image.pixels().iter().for_each(|p| out.extend([p.b(), p.g(), p.r(), 255]));
+    let pixels: Vec<[u8; 4]> = image.pixels().iter().map(|p| [p.b(), p.g(), p.r(), 255]).collect();
+    out.extend_from_slice(pixels.as_flattened());
     out
 }

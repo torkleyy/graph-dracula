@@ -9,7 +9,7 @@ A small, fast viewer for time series in CSV, Excel, Parquet and other files. Run
   header, units, preamble lines, column types and the time format. A time column becomes the x axis, or else
   one that rises in even steps; without either, you pick the x column.
 - **And other formats**: Excel, OpenDocument, Parquet, Arrow and JSON, also compressed. See [Formats](#formats).
-- **Fast.** 3 million rows (208 MB) load in about 0.2 s, and zooming takes about 2 ms of CPU time per
+- **Fast.** 3 million rows (208 MB) load in about 0.1 s, and zooming takes about 1.4 ms of CPU time per
   frame on an Apple silicon laptop.
 - **Lines, steps, bits, states and events.** Status registers become one lane per bit, codes become
   labelled blocks, and sparse comments become markers.
@@ -288,7 +288,7 @@ Empty cells stay empty. `min` and `max` ignore them as long as one of their chan
 
 ```sh
 cargo test
-cargo build --release                               # one file, about 5 MB
+cargo build --release                               # one file, about 6 MB
 cargo run --example generate                        # rewrites the synthetic files in samples/
 cargo run --example generate -- 3000000 big.csv     # a large file for speed tests
 uv run tests/files/generate.py                      # rewrites the test files in other formats
