@@ -134,7 +134,7 @@ impl<'a> XMap<'a> {
         let (mut from, mut from_value, mut rows_per_x) = (at, value, 0.0);
         for c in 0..n {
             let end = self.grid.origin + (self.start + c as i64 + 1) as f64 / self.grid.scale;
-            let guess = from + ((end - from_value) * rows_per_x).min(1e15) as usize + 1;
+            let guess = from + ((end - from_value) * rows_per_x).min(1e9) as usize + 1;
             let guess = guess.clamp(self.first + 1, self.last - 1);
             let (mut before, mut next, mut to) = (x.at(guess - 1), x.at(guess), guess);
             if c + 1 == n {

@@ -880,9 +880,9 @@ impl Labels {
 
     fn see(&mut self, i: usize, label: &[u8]) {
         let value =
-            || label.iter().try_fold(0usize, |n, c| Some(n * 10 + c.checked_sub(b'0').filter(|c| *c < 10)? as usize));
+            || label.iter().try_fold(0u64, |n, c| Some(n * 10 + c.checked_sub(b'0').filter(|c| *c < 10)? as u64));
         let is_plain = matches!(label, [b'0'] | [b'1'..=b'9', ..]) && label.len() < 19;
-        self.count = self.count && is_plain && value() == Some(i);
+        self.count = self.count && is_plain && value() == Some(i as u64);
         self.millis = self.millis && label.len() == 13 && label.iter().all(u8::is_ascii_digit);
     }
 
@@ -1699,6 +1699,18 @@ mod tests {
             let t = open(&cut);
             assert_eq!((all(&t), t.notes.len()), (want.clone(), 1));
         }
+    }
+
+    #[test]
+    fn labels_that_count() {
+        let count = |i, label: &str| {
+            let mut labels = Labels::NONE;
+            labels.see(i, label.as_bytes());
+            labels.count
+        };
+        assert!(count(0, "0") && count(12, "12"));
+        // The second one does not fit in the 32 bits of the web version.
+        assert!(!count(1, "01") && !count(0, "4294967296") && !count(0, "9999999999999999999"));
     }
 
     #[test]

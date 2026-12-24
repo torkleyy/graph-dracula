@@ -311,7 +311,7 @@ impl<'a> Tag<'a> {
 /// A whole number, which may have blanks around it.
 pub fn whole(text: &[u8]) -> Option<usize> {
     if let [first, rest @ ..] = text
-        && rest.len() < 16
+        && rest.len() < 9
         && text.iter().all(u8::is_ascii_digit)
     {
         return Some(rest.iter().fold((first - b'0') as usize, |n, c| n * 10 + (c - b'0') as usize));

@@ -296,7 +296,7 @@ impl Sheet for Cells<'_> {
 fn quick(d: &[u8], grid: &mut Grid, book: &Book, places: &mut usize) -> Option<(usize, usize)> {
     let rest = d.strip_prefix(b"<c r=\"")?;
     let (mut at, mut column) = (0, 0);
-    while let Some(c) = rest.get(at).filter(|c| c.is_ascii_uppercase()) {
+    while let Some(c) = rest.get(at).filter(|c| at < 4 && c.is_ascii_uppercase()) {
         (column, at) = (column * 26 + (c - b'A') as usize + 1, at + 1);
     }
     let column = column.checked_sub(1).filter(|c| at < 4 && *c < 1 << 14)?;
@@ -311,7 +311,7 @@ fn quick(d: &[u8], grid: &mut Grid, book: &Book, places: &mut usize) -> Option<(
             [b'>', b'<', b'v', b'>', _] => break,
             [b' ', b's', b'=', b'"', first @ b'0'..=b'9'] => {
                 (style, at) = ((first - b'0') as usize, at + 6);
-                while let Some(c @ b'0'..=b'9') = rest.get(at) {
+                while let Some(c @ b'0'..=b'9') = rest.get(at).filter(|_| style < 1 << 16) {
                     (style, at) = (style * 10 + (c - b'0') as usize, at + 1);
                 }
             }
@@ -542,6 +542,10 @@ mod tests {
             (column(b"A1"), column(b"AB12"), column(b"XFD1"), column(b"12")),
             (Some(0), Some(27), Some(16_383), None)
         );
+        for (n, text) in [(0, "0"), (12, " 12 "), (999_999_999, "999999999"), (4_294_967_295, "4294967295")] {
+            assert_eq!(xml::whole(text.as_bytes()), Some(n));
+        }
+        assert_eq!(xml::whole(b"99999999999999999999"), None);
         // From all numbers of decimals, as the one before may have had any.
         let digits = |v: f64| {
             let one = |mut p: usize| String::from_utf8(digits(v, &mut p, &mut [0; 32]).into_owned()).unwrap();
