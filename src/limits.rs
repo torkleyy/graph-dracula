@@ -6,7 +6,8 @@ use crate::{
     doc::{Doc, Range},
     plots::{self, PlotState},
     theme::Theme,
-    time::{Backwards, Length, Zone},
+    time::{Backwards, Length},
+    zone::Zone,
 };
 use eframe::egui::{self, Id, Key, Popup, PopupCloseBehavior, Response, RichText, TextEdit, Ui};
 

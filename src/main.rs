@@ -5,31 +5,27 @@ mod app;
 mod ask;
 mod axis;
 mod config;
-mod csv;
 mod doc;
-mod draw;
 mod events;
-mod expr;
-mod formats;
 mod gpu;
 mod icon;
-mod join;
 mod layout;
 mod limits;
 mod names;
-mod par;
 mod plots;
 #[cfg(not(target_arch = "wasm32"))]
 mod report;
 #[cfg(feature = "script")]
 mod script;
-mod series;
 mod source;
 mod theme;
-mod time;
 mod watch;
 #[cfg(target_arch = "wasm32")]
 mod web;
+mod zone;
+
+// Everything that goes through all the rows, see engine/Cargo.toml. These read as if they were modules of the app.
+use engine::{csv, draw, expr, formats, join, par, series, time, timeline};
 
 #[cfg(not(target_arch = "wasm32"))]
 use eframe::egui;

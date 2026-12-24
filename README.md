@@ -235,7 +235,7 @@ trunk serve --release
 `--features script` adds scripted input, screenshots and frame timing for visual checks; see
 [`src/script.rs`](src/script.rs). `GRAPH_DRACULA_DIR` moves the settings and configs elsewhere.
 
-Drawing happens in two steps. `src/draw.rs` reduces each channel to at most four points per pixel column,
+Drawing happens in two steps. `engine/src/draw.rs` reduces each channel to at most four points per pixel column,
 using a min/max pyramid, so the cost depends on the plot width and not on the number of rows. `src/gpu.rs`
 draws the anti-aliased result into a texture that is reused until the view changes.
 

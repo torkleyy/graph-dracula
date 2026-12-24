@@ -4,7 +4,7 @@ use crate::{
     config::{Choices, Config, SourceConfig},
     source::{self, Request, Values},
     theme::Theme,
-    time::{self, Zone},
+    zone::{self, Zone},
 };
 use eframe::egui::{self, Align, Button, ComboBox, Id, Key, Layout, PopupCloseBehavior, RichText, TextEdit, Ui, vec2};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
@@ -180,7 +180,7 @@ impl Ask {
         let near = self.zone.local(source::now());
         match self.until.trim() {
             "" => Ok(None),
-            text => time::read(text, near, true, self.zone).map(Some).ok_or(()),
+            text => zone::read(text, near, true, self.zone).map(Some).ok_or(()),
         }
     }
 

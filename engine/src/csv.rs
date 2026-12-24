@@ -60,9 +60,38 @@ impl Overrides {
 
     /// The factor for a column. Its exact name wins over a pattern.
     fn factor(&self, column: &str) -> Option<f64> {
-        let pattern = || self.scale.iter().find(|(p, _)| crate::config::glob(p, column)).map(|(_, f)| f);
+        let pattern = || self.scale.iter().find(|(p, _)| glob(p, column)).map(|(_, f)| f);
         self.scale.get(column).or_else(pattern).copied()
     }
+}
+
+/// Case-insensitive match where `*` stands for any text and `?` for one character.
+pub fn glob(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut i, mut j, mut star) = (0, 0, None);
+    while j < t.len() {
+        if i < p.len() && p[i] == '*' {
+            star = Some((i, j));
+            i += 1;
+        } else if i < p.len() && (p[i] == '?' || p[i] == t[j]) {
+            (i, j) = (i + 1, j + 1);
+        } else if let Some((si, sj)) = star {
+            star = Some((si, sj + 1));
+            (i, j) = (si + 1, sj + 1);
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '*')
+}
+
+/// Columns that `pattern` refers to: an exact name wins over reading it as a pattern.
+pub fn find_columns(pattern: &str, columns: &[String]) -> Vec<usize> {
+    if let Some(i) = columns.iter().position(|c| c == pattern) {
+        return vec![i];
+    }
+    (0..columns.len()).filter(|i| glob(pattern, &columns[*i])).collect()
 }
 
 pub struct Format {
@@ -978,6 +1007,12 @@ pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
 mod tests {
     use super::*;
     use crate::time::Order;
+
+    #[test]
+    fn globs() {
+        assert!(glob("*.csv", "Log.CSV") && glob("a*b?d", "aXXbcd") && glob("*", ""));
+        assert!(!glob("a*b", "abc") && !glob("", "x") && glob("temp*", "Temp °C"));
+    }
 
     fn load_str(s: &str) -> Table {
         load(s.as_bytes(), &Overrides::default()).unwrap()

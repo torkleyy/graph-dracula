@@ -5,11 +5,12 @@
 use crate::{
     axis::{self, XKind},
     config::{BitDetails, Side, Style, Text},
-    doc::{Channel, Doc, Source, Use, XSource},
+    doc::{Channel, Doc, Source, Use},
     expr,
     layout::{Layout, medium, semibold},
     plots::{PlotRects, PlotState, describe_at},
     theme::{ACCENTS, Ink, Theme},
+    timeline::XSource,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, DragAndDrop, FontId, Galley, Id, Key, Popup, PopupCloseBehavior, Pos2,
