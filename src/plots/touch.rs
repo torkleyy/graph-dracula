@@ -51,9 +51,10 @@ impl Way {
     }
 }
 
-/// Whether a drag moves this axis. Over time, the lines would soon be out of sight, unless it was zoomed.
-fn is_loose(doc: &Doc, (p, side): (usize, Side)) -> bool {
-    !x_sorted(doc) || doc.plots[p].axes[side as usize].manual
+/// Whether a drag on `target` moves this axis. On a plot over time, the lines would soon be out of sight, unless the axis
+/// was zoomed.
+fn is_loose(doc: &Doc, target: Target, (p, side): (usize, Side)) -> bool {
+    matches!(target, Target::Y(..)) || !x_sorted(doc) || doc.plots[p].axes[side as usize].manual
 }
 
 /// To be called before `act`. The first of the `areas` below two fingers is what these zoom.
@@ -127,7 +128,7 @@ pub fn begin(
     for axis in y_axes(target) {
         // The plot may have been hidden in the meantime.
         let Some(lines) = rects.iter().find(|r| r.plot == axis.0).map(|r| r.lines) else { continue };
-        if is_loose(doc, axis) {
+        if is_loose(doc, target, axis) {
             pan_y(doc, lines, axis, by.y);
         }
         if y != 1.0 {
@@ -165,7 +166,7 @@ pub fn act(
         let way = way.unwrap_or_default();
         st.touch.drag = Some(match target {
             Target::X => Way::Along,
-            _ if axes.iter().any(|a| is_loose(doc, *a)) => Way::Free,
+            _ if axes.iter().any(|a| is_loose(doc, target, *a)) => Way::Free,
             Target::Plot(_) if way.x.abs() >= way.y.abs() || st.touch.over == 0.0 => Way::Along,
             _ => Way::Down,
         });
@@ -181,7 +182,7 @@ pub fn act(
         if way == Way::Down {
             st.touch.scroll -= by.y;
         } else if by.y != 0.0 {
-            for axis in axes.into_iter().filter(|a| is_loose(doc, *a)).collect::<Vec<_>>() {
+            for axis in axes.into_iter().filter(|a| is_loose(doc, target, *a)).collect::<Vec<_>>() {
                 pan_y(doc, rects_of(rects, axis.0).lines, axis, by.y);
             }
         }

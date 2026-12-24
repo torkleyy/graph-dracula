@@ -89,7 +89,7 @@ With a finger, on a phone or a tablet:
 | Tap | Show the values there; a tap on the line removes it |
 | Drag the time below the plots | Move the line |
 | Swipe sideways | Pan |
-| Swipe up or down | Scroll the plots; on curves, pan |
+| Swipe up or down | Scroll the plots; on a y axis or on curves, pan |
 | Pinch | Zoom x |
 | Pinch upright or on a y axis | Zoom y |
 | Double-tap | Reset the plot or axis |
