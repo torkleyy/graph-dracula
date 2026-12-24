@@ -31,6 +31,9 @@ pub struct Overrides {
     /// Column name (or pattern) → factor for its values.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub scale: BTreeMap<String, f64>,
+    /// Every line is a row, even if a quote in it is not closed.
+    #[serde(skip)]
+    pub lines: bool,
 }
 
 impl Overrides {
@@ -47,6 +50,7 @@ impl Overrides {
             decimal: self.decimal.or(base.decimal),
             header: self.header.or(base.header),
             scale,
+            lines: self.lines || base.lines,
         }
     }
 
@@ -111,6 +115,8 @@ pub struct Format {
     pub decimal: u8,
     pub header: bool,
     pub encoding: &'static str,
+    /// See `Overrides`.
+    lines: bool,
 }
 
 pub enum Data {
@@ -184,6 +190,8 @@ struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
     delimiter: u8,
+    /// Quoted text ends with its line.
+    lines: bool,
 }
 
 #[inline(always)]
@@ -240,6 +248,9 @@ impl<'a> Reader<'a> {
         let (mut i, mut lines) = (from, false);
         while *d.get(i)? != b'"' || d.get(i + 1) == Some(&b'"') {
             lines |= d[i] == b'\n';
+            if lines && self.lines {
+                return None;
+            }
             i += if d[i] == b'"' { 2 } else { 1 };
         }
         let after = || d[i + 1..].iter().find(|c| **c == self.delimiter || !matches!(c, b' ' | b'\r' | b'\t'));
@@ -277,7 +288,7 @@ fn next_line(d: &[u8], from: usize) -> usize {
     d[from.min(d.len())..].iter().position(|c| *c == b'\n').map_or(d.len(), |i| from + i + 1)
 }
 
-fn text(field: &[u8]) -> String {
+pub fn text(field: &[u8]) -> String {
     let s = match std::str::from_utf8(field) {
         Ok(s) => s.to_owned(),
         Err(_) => field.iter().map(|&b| latin1(b)).collect(),
@@ -419,14 +430,13 @@ struct Layout {
     kinds: Vec<Kind>,
     decimals: Vec<u8>,
     hex: Vec<bool>,
-    data_start: usize,
 }
 
-fn is_stamp(f: &[u8]) -> bool {
+pub fn is_stamp(f: &[u8]) -> bool {
     f.first().is_some_and(u8::is_ascii_alphanumeric) && f.len() >= 4 && time::detect(&[f]).is_some()
 }
 
-fn is_typed(f: &[u8], decimal: u8) -> bool {
+pub fn is_typed(f: &[u8], decimal: u8) -> bool {
     number(f, decimal).is_some() || is_stamp(f)
 }
 
@@ -437,8 +447,17 @@ struct Records<'a> {
     score: f64,
 }
 
-fn records(data: &[u8], delimiter: u8, limit: usize) -> Records<'_> {
-    let mut r = Reader { data, pos: 0, delimiter };
+/// The cells of a single line.
+pub fn cells(line: &[u8], delimiter: u8) -> Vec<&[u8]> {
+    let mut cells = Vec::new();
+    if !line.is_empty() {
+        Reader { data: line, pos: 0, delimiter, lines: true }.record(&mut cells);
+    }
+    cells
+}
+
+fn records(data: &[u8], delimiter: u8, lines: bool, limit: usize) -> Records<'_> {
+    let mut r = Reader { data, pos: 0, delimiter, lines };
     let mut rows = Vec::new();
     // Keep `#` lines here: they may hold the header.
     while r.pos < data.len() && rows.len() < limit {
@@ -541,7 +560,8 @@ fn decimals_of(cells: &[&[u8]], decimal: u8) -> u8 {
     cells.iter().map(places).max().unwrap_or(0).min(9) as u8
 }
 
-fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<Layout, String> {
+/// Finds out how a text is written, and where its first row is.
+fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<(usize, Layout), String> {
     let mut start = 0;
     let mut forced = overrides.delimiter.map(|c| c as u8);
     // Excel's explicit `sep=;` first line.
@@ -556,11 +576,11 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
         head = &head[..=end];
     }
     let delimiter = forced.unwrap_or_else(|| {
-        let scored = DELIMITERS.map(|d| (records(head, d, 200).score, d));
+        let scored = DELIMITERS.map(|d| (records(head, d, overrides.lines, 200).score, d));
         // The first candidate wins ties; a single column has no delimiter at all.
         scored.iter().rev().max_by(|a, b| a.0.total_cmp(&b.0)).filter(|s| s.0 > 0.2).map_or(b',', |s| s.1)
     });
-    let Records { rows, width, .. } = records(head, delimiter, 400);
+    let Records { rows, width, .. } = records(head, delimiter, overrides.lines, 400);
     if rows.is_empty() {
         return Err("The file is empty.".into());
     }
@@ -580,8 +600,6 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
         }
     }
 
-    // Sample cells from all over the file, so late surprises are rare.
-    let mut samples: Vec<Vec<&[u8]>> = vec![Vec::new(); width];
     let body = &rows[(first + 1).min(rows.len())..];
     let below = |c: usize| {
         let cells = body.iter().skip(1).filter_map(move |(_, f)| f.get(c).copied()).filter(|f| !is_null(f));
@@ -597,11 +615,15 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
     let head_row = &rows[first].1;
     let mut votes = 0i32;
     for (c, cell) in head_row.iter().enumerate() {
-        if typed_below.get(c) == Some(&true) && !cell.is_empty() {
+        // A device sends `nan` for a sensor that fails, even in the first line.
+        let missing = cell.is_empty() || overrides.lines && is_null(cell);
+        if typed_below.get(c) == Some(&true) && !missing {
             votes += if is_typed(cell, decimal) { -1 } else { 1 };
         }
     }
-    let has_header = overrides.header.unwrap_or(votes > 0 || (votes == 0 && typed_cells(head_row) == 0));
+    let nameless = overrides.lines && head_row.iter().all(|c| is_null(c));
+    let named = votes > 0 || (votes == 0 && typed_cells(head_row) == 0);
+    let has_header = overrides.header.unwrap_or(named && !nameless);
 
     let mut names = vec![String::new(); width];
     let mut body_at = first;
@@ -630,35 +652,43 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<L
         }
     }
     let data_start = start + rows.get(body_at).map_or(head.len(), |r| r.0);
+    let format = Format { delimiter, decimal, header: has_header, encoding, lines: overrides.lines };
+    Ok((data_start, Layout::new(&data[data_start.min(data.len())..], format, names, units)))
+}
 
-    let body = &data[data_start.min(data.len())..];
-    let windows = 16;
-    let mut fields = Vec::new();
-    for w in 0..windows {
-        let at = body.len() / windows * w;
-        let at = if w == 0 { 0 } else { next_line(body, at) };
-        let mut r = Reader { data: body, pos: at, delimiter };
-        for _ in 0..64 {
-            if !r.seek_record() {
-                break;
-            }
-            r.record(&mut fields);
-            for (cells, f) in samples.iter_mut().zip(&fields) {
-                if !is_null(f) {
-                    cells.push(f);
+impl Layout {
+    /// Finds out what the columns hold.
+    fn new(body: &[u8], format: Format, names: Vec<String>, units: Vec<Option<String>>) -> Self {
+        let Format { delimiter, decimal, lines, .. } = format;
+        // Sample cells from all over the file, so late surprises are rare.
+        let mut samples: Vec<Vec<&[u8]>> = vec![Vec::new(); names.len()];
+        let windows = 16;
+        let mut fields = Vec::new();
+        for w in 0..windows {
+            let at = body.len() / windows * w;
+            let at = if w == 0 { 0 } else { next_line(body, at) };
+            let mut r = Reader { data: body, pos: at, delimiter, lines };
+            for _ in 0..64 {
+                if !r.seek_record() {
+                    break;
+                }
+                r.record(&mut fields);
+                for (cells, f) in samples.iter_mut().zip(&fields) {
+                    if !is_null(f) {
+                        cells.push(f);
+                    }
                 }
             }
+            if body.len() < 1 << 16 && w == 0 && r.pos >= body.len() {
+                break;
+            }
         }
-        if body.len() < 1 << 16 && w == 0 && r.pos >= body.len() {
-            break;
-        }
-    }
 
-    let hex = samples.iter().map(|c| c.iter().any(|f| f.starts_with(b"0x") || f.starts_with(b"0X"))).collect();
-    let kinds = samples.iter().zip(&names).map(|(cells, name)| kind_of(name, cells, decimal)).collect();
-    let decimals = samples.iter().map(|cells| decimals_of(cells, decimal)).collect();
-    let format = Format { delimiter, decimal, header: has_header, encoding };
-    Ok(Layout { format, names, units, kinds, decimals, hex, data_start })
+        let hex = samples.iter().map(|c| c.iter().any(|f| f.starts_with(b"0x") || f.starts_with(b"0X"))).collect();
+        let kinds = samples.iter().zip(&names).map(|(cells, name)| kind_of(name, cells, decimal)).collect();
+        let decimals = samples.iter().map(|cells| decimals_of(cells, decimal)).collect();
+        Self { format, names, units, kinds, decimals, hex }
+    }
 }
 
 // ---------------------------------------------------------------- parsing
@@ -741,7 +771,7 @@ impl<'a> Buffer<'a> {
 
 fn parse_chunk<'a>(data: &'a [u8], format: &Format, kinds: &[Kind], rows: usize) -> Vec<Buffer<'a>> {
     let mut out: Vec<_> = kinds.iter().map(|k| Buffer::new(*k, format.decimal, rows)).collect();
-    let mut r = Reader { data, pos: 0, delimiter: format.delimiter };
+    let mut r = Reader { data, pos: 0, delimiter: format.delimiter, lines: format.lines };
     while r.seek_record() {
         let mut ended = false;
         for b in &mut out {
@@ -761,11 +791,11 @@ fn parse_chunk<'a>(data: &'a [u8], format: &Format, kinds: &[Kind], rows: usize)
 }
 
 /// Cuts the data at record boundaries, taking quoted line breaks into account.
-fn split(data: &[u8], parts: usize) -> Vec<&[u8]> {
+fn split(data: &[u8], lines: bool, parts: usize) -> Vec<&[u8]> {
     let size = data.len().div_ceil(parts.max(1)).max(1);
     let chunks: Vec<_> = data.chunks(size).collect();
     let quotes = par::map(chunks.len(), |k| count(chunks[k], b'"'));
-    let balanced = quotes.iter().sum::<usize>() % 2 == 0;
+    let balanced = !lines && quotes.iter().sum::<usize>() % 2 == 0;
     let (mut out, mut from, mut inside) = (Vec::new(), 0, false);
     for (k, n) in quotes.iter().enumerate() {
         inside ^= balanced && n % 2 == 1;
@@ -784,15 +814,15 @@ fn split(data: &[u8], parts: usize) -> Vec<&[u8]> {
 }
 
 /// One part of the data for each core.
-fn shares(data: &[u8]) -> Vec<&[u8]> {
-    split(data, (data.len() >> 19).clamp(1, par::cores()))
+fn shares(data: &[u8], lines: bool) -> Vec<&[u8]> {
+    split(data, lines, (data.len() >> 19).clamp(1, par::cores()))
 }
 
 /// Reads a column of whole numbers again, without rounding. None if it holds other numbers, too.
 fn parse_exact(data: &[u8], format: &Format, column: usize) -> Option<Vec<u64>> {
-    let parts = shares(data);
+    let parts = shares(data, format.lines);
     let chunks = par::map(parts.len(), |k| {
-        let mut r = Reader { data: parts[k], pos: 0, delimiter: format.delimiter };
+        let mut r = Reader { data: parts[k], pos: 0, delimiter: format.delimiter, lines: format.lines };
         let (mut fields, mut out) = (Vec::new(), Vec::new());
         while r.seek_record() {
             r.record(&mut fields);
@@ -809,7 +839,7 @@ fn parse_exact(data: &[u8], format: &Format, column: usize) -> Option<Vec<u64>> 
 }
 
 fn parse_columns(data: &[u8], format: &Format, kinds: &[Kind]) -> (Vec<(Data, usize)>, usize) {
-    let parts = shares(data);
+    let parts = shares(data, format.lines);
     let head = &data[..data.len().min(1 << 16)];
     let lines = head.iter().filter(|c| **c == b'\n').count().max(1);
     let line = head.len() as f64 / lines as f64;
@@ -894,12 +924,16 @@ fn join(parts: Vec<Buffer<'_>>, kind: Kind) -> (Data, usize, usize) {
     }
 }
 
-/// Gives on/off style words the values 1 and 0, whichever came first in the file.
-pub fn two_state(mut codes: Vec<f64>, mut labels: Vec<String>) -> Data {
+fn is_switch(on: &str, off: &str) -> bool {
     const OFF: [&str; 7] = ["false", "off", "no", "inactive", "closed", "low", "nein"];
     const ON: [&str; 7] = ["true", "on", "yes", "active", "open", "high", "ja"];
-    let has = |set: &[&str], s: &String| set.iter().any(|w| s.eq_ignore_ascii_case(w));
-    if labels.len() == 2 && has(&ON, &labels[0]) && has(&OFF, &labels[1]) {
+    let has = |set: &[&str], s: &str| set.iter().any(|w| s.eq_ignore_ascii_case(w));
+    has(&ON, on) && has(&OFF, off)
+}
+
+/// Gives on/off style words the values 1 and 0, whichever came first in the file.
+pub fn two_state(mut codes: Vec<f64>, mut labels: Vec<String>) -> Data {
+    if labels.len() == 2 && is_switch(&labels[0], &labels[1]) {
         labels.swap(0, 1);
         codes.iter_mut().for_each(|c| *c = 1.0 - *c);
     }
@@ -969,8 +1003,18 @@ pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
     if data[..data.len().min(4096)].contains(&0) {
         return Err("This is not a text file.".into());
     }
-    let l = sniff(&data, overrides, encoding)?;
-    let body = &data[l.data_start.min(data.len())..];
+    let (start, layout) = sniff(&data, overrides, encoding)?;
+    Ok(read(&data[start.min(data.len())..], layout, overrides))
+}
+
+/// Reads lines with commas between their cells, without a header.
+pub fn load_named(lines: &[u8], names: Vec<String>, overrides: &Overrides) -> Table {
+    let format = Format { delimiter: b',', decimal: b'.', header: true, encoding: "UTF-8", lines: true };
+    let (names, units) = headings(names);
+    read(lines, Layout::new(lines, format, names, units), overrides)
+}
+
+fn read(body: &[u8], l: Layout, overrides: &Overrides) -> Table {
     let (mut columns, rows) = parse_columns(body, &l.format, &l.kinds);
 
     // Columns whose samples were misleading get a second pass as text.
@@ -1012,7 +1056,127 @@ pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
         })
         .collect();
     overrides.scale(&mut columns);
-    Ok(Table { format: Some(l.format), source: "", columns, rows, notes: Vec::new() })
+    Table { format: Some(l.format), source: "", columns, rows, notes: Vec::new() }
+}
+
+// ---------------------------------------------------------------- further lines
+
+impl Table {
+    /// Reads lines that follow the text that this table is from, for its first `columns` columns. Of labels, the result
+    /// has only the new ones. None if a column turns out to be something else, so that all has to be read again.
+    pub fn more(&self, lines: &[u8], columns: usize, overrides: &Overrides) -> Option<Table> {
+        let format = self.format.as_ref()?;
+        // A cell with line breaks may have begun earlier or go on later.
+        if !format.lines && count(lines, b'"') % 2 == 1 {
+            return None;
+        }
+        let kind = |c: &Column| match c.data {
+            Data::Number(_) => Kind::Number,
+            Data::Time { stamp, offset, .. } => Kind::Time(stamp, offset),
+            Data::Text { .. } | Data::Empty => Kind::Text,
+            Data::Prose => Kind::Skip,
+        };
+        let kinds: Vec<Kind> = self.columns[..columns].iter().map(kind).collect();
+        let (mut out, mut rows) = (Vec::new(), None);
+        for (i, buffer) in parse_chunk(lines, format, &kinds, 16).into_iter().enumerate() {
+            let c = &self.columns[i];
+            let scaled = overrides.factor(&c.name).is_some();
+            let (mut exact, mut decimals, mut wrong) = (None, c.decimals, 0);
+            let data = match (&c.data, buffer) {
+                (Data::Number(_), Buffer::Number { v, bad, .. }) => {
+                    let large = || c.decimals == 0 && !names_time(&c.name) && v.iter().any(|v| v.abs() > EXACT);
+                    if c.exact.is_some() {
+                        exact = Some(Arc::new(parse_exact(lines, format, i)?));
+                    } else if !scaled && large() && parse_exact(lines, format, i).is_some() {
+                        return None;
+                    }
+                    if !scaled && decimals < 9 {
+                        decimals = decimals.max(crate::formats::decimals(&v, false));
+                    }
+                    (rows, wrong) = (Some(v.len()), bad);
+                    Data::Number(Arc::new(v))
+                }
+                (Data::Time { stamp, offset, .. }, Buffer::Time { v, bad, .. }) => {
+                    (rows, wrong) = (Some(v.len()), bad);
+                    Data::Time { ns: Arc::new(v), stamp: *stamp, offset: *offset }
+                }
+                (Data::Text { labels, .. }, Buffer::Text { v, words, .. }) => {
+                    let (codes, new) = codes(labels, &words);
+                    // “on” and “off” have their own order, but only by themselves. With too many they are no labels.
+                    let ordered = labels.len() < 2 || is_switch(&labels[1], &labels[0]);
+                    if !new.is_empty() && (ordered || labels.len() + new.len() > MAX_LABELS) {
+                        return None;
+                    }
+                    rows = Some(v.len());
+                    let code = |c: &u32| codes.get(*c as usize).copied().unwrap_or(f64::NAN);
+                    Data::Text { codes: Arc::new(v.iter().map(code).collect()), labels: Arc::new(new) }
+                }
+                (Data::Empty, Buffer::Text { v, words, .. }) => {
+                    if !words.iter().all(|w| is_null(w)) {
+                        return None;
+                    }
+                    rows = Some(v.len());
+                    Data::Empty
+                }
+                _ => Data::Prose,
+            };
+            if wrong > 0 && misread(&c.data, c.bad + wrong) {
+                return None;
+            }
+            out.push(Column { name: c.name.clone(), unit: None, data, decimals, bad: wrong, hex: false, exact });
+        }
+        overrides.scale(&mut out);
+        // Those of scaled columns are known already, and must not be moved again.
+        for (new, c) in out.iter_mut().zip(&self.columns).filter(|(_, c)| overrides.factor(&c.name).is_some()) {
+            new.decimals = c.decimals;
+        }
+        Some(Table { format: None, source: "", columns: out, rows: rows?, notes: Vec::new() })
+    }
+
+    /// Adds the rows that `more` has read.
+    pub fn extend(&mut self, more: Table) {
+        for (c, new) in self.columns.iter_mut().zip(more.columns) {
+            match (&mut c.data, new.data) {
+                (Data::Number(v), Data::Number(new)) => Arc::make_mut(v).extend_from_slice(&new),
+                (Data::Time { ns, .. }, Data::Time { ns: new, .. }) => Arc::make_mut(ns).extend_from_slice(&new),
+                (Data::Text { codes, labels }, Data::Text { codes: new, labels: words }) => {
+                    Arc::make_mut(codes).extend_from_slice(&new);
+                    if !words.is_empty() {
+                        Arc::make_mut(labels).extend(words.iter().cloned());
+                    }
+                }
+                _ => {}
+            }
+            if let (Some(all), Some(new)) = (&mut c.exact, new.exact) {
+                Arc::make_mut(all).extend_from_slice(&new);
+            }
+            c.decimals = c.decimals.max(new.decimals);
+            c.bad += new.bad;
+        }
+        self.rows += more.rows;
+    }
+}
+
+/// The codes of `words`, and those that are not among the labels yet.
+fn codes(labels: &[String], words: &[&[u8]]) -> (Vec<f64>, Vec<String>) {
+    // Mostly there are a few words, for which it does not pay to index all labels.
+    let index: HashMap<&str, usize> = if words.len() > 8 {
+        labels.iter().enumerate().map(|(i, l)| (l.as_str(), i)).collect()
+    } else {
+        HashMap::new()
+    };
+    let mut new = Vec::new();
+    let mut code = |word: &&[u8]| {
+        let word = text(word);
+        let known =
+            if words.len() > 8 { index.get(word.as_str()).copied() } else { labels.iter().position(|l| *l == word) };
+        known.unwrap_or_else(|| {
+            new.push(word);
+            labels.len() + new.len() - 1
+        }) as f64
+    };
+    let codes = words.iter().map(&mut code).collect();
+    (codes, new)
 }
 
 #[cfg(test)]

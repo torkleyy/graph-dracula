@@ -49,7 +49,7 @@ fn nanoseconds(v: i64, per_second: i64) -> i64 {
 }
 
 /// The most decimals that some of the numbers have.
-fn decimals(v: &[f64], single: bool) -> u8 {
+pub fn decimals(v: &[f64], single: bool) -> u8 {
     let some = v.iter().step_by((v.len() / 500).max(1)).filter(|v| v.is_finite());
     let places = |v: &f64| {
         let s = if single { (*v as f32).to_string() } else { v.to_string() };

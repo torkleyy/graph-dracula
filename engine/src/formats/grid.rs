@@ -166,6 +166,7 @@ impl Grid {
             decimal: self.points.then_some('.'),
             header: if self.names.is_some() { Some(true) } else { overrides.header },
             scale: overrides.scale.clone(),
+            lines: false,
         };
         let (text, remarks) = self.write();
         let mut table = csv::load(&text, &format)?;

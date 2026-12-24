@@ -13,6 +13,9 @@ pub struct Series {
     pub values: Arc<Vec<f64>>,
     levels: Vec<Vec<MinMax>>,
     pub range: MinMax,
+    /// How many values there are, and how many of them stand between empty cells.
+    valid: usize,
+    alone: usize,
     /// Most samples stand alone between empty cells, as in logs that write each
     /// channel at its own rate. Lines then bridge the empty cells.
     pub sparse: bool,
@@ -37,7 +40,7 @@ impl Series {
         }
         let range = join(levels.last().unwrap());
         let valid = values.iter().filter(|v| !v.is_nan()).count();
-        let mut alone = 0;
+        let mut alone = (valid == 1) as usize;
         if valid < values.len() {
             let empty = |i: usize| values.get(i).is_none_or(|v| v.is_nan());
             let edges =
@@ -45,7 +48,42 @@ impl Series {
             let inner = values.windows(3).filter(|w| !w[1].is_nan() & w[0].is_nan() & w[2].is_nan());
             alone = inner.count() + edges.count();
         }
-        Self { sparse: valid > 1 && alone * 2 > valid, values, levels, range }
+        Self { sparse: valid > 1 && alone * 2 > valid, values, levels, range, valid, alone }
+    }
+
+    /// Goes on with `values`, of which the first `from` are those from before.
+    pub fn grow(&mut self, values: Arc<Vec<f64>>, from: usize) {
+        let empty = |i: usize| values.get(i).is_none_or(|v| v.is_nan());
+        let alone = |i: usize| !empty(i) && empty(i.wrapping_sub(1)) && empty(i + 1);
+        // What was the last value may have a neighbour now.
+        if from > 0 && !empty(from - 1) && empty((from - 1).wrapping_sub(1)) {
+            self.alone -= 1;
+        }
+        self.alone += (from.saturating_sub(1)..values.len()).filter(|i| alone(*i)).count();
+        self.valid += values[from..].iter().filter(|v| !v.is_nan()).count();
+        self.sparse = self.valid > 1 && self.alone * 2 > self.valid;
+
+        let mut keep = from / BLOCK;
+        self.levels[0].truncate(keep);
+        self.levels[0].extend(values[keep * BLOCK..].chunks(BLOCK).map(fold));
+        for i in 1.. {
+            let (below, above) = self.levels.split_at_mut(i);
+            let below = &below[i - 1];
+            keep /= FANOUT;
+            match above.first_mut() {
+                Some(level) => {
+                    level.truncate(keep);
+                    level.extend(below[keep * FANOUT..].chunks(FANOUT).map(join));
+                }
+                None if below.len() > FANOUT => {
+                    let next = below.chunks(FANOUT).map(join).collect();
+                    self.levels.push(next);
+                }
+                None => break,
+            }
+        }
+        self.range = join(self.levels.last().unwrap());
+        self.values = values;
     }
 
     /// Min and max of the finite values in `lo..hi`, or `(inf, -inf)`.
@@ -163,6 +201,7 @@ pub fn register(v: f64) -> u64 {
 }
 
 /// Run-length encoding for lanes (bits and states).
+#[derive(Default)]
 pub struct Runs {
     pub start: Vec<u32>,
     pub value: Vec<f64>,
@@ -171,18 +210,23 @@ pub struct Runs {
 impl Runs {
     /// `map` turns a row and its value into what the lane shows.
     pub fn new(values: &[f64], sparse: bool, map: impl Fn(usize, f64) -> f64) -> Self {
-        let mut runs = Self { start: Vec::new(), value: Vec::new() };
-        let mut last = f64::INFINITY;
-        for (i, &raw) in values.iter().enumerate() {
+        let mut runs = Self::default();
+        runs.grow(values, 0, sparse, map);
+        runs
+    }
+
+    /// Goes on with the values from row `from` on.
+    pub fn grow(&mut self, values: &[f64], from: usize, sparse: bool, map: impl Fn(usize, f64) -> f64) {
+        let mut last = self.value.last().copied().unwrap_or(f64::INFINITY);
+        for (i, &raw) in values.iter().enumerate().skip(from) {
             let v = if raw.is_nan() { raw } else { map(i, raw) };
             if v == last || (v.is_nan() && (last.is_nan() || sparse)) {
                 continue;
             }
-            runs.start.push(i as u32);
-            runs.value.push(v);
+            self.start.push(i as u32);
+            self.value.push(v);
             last = v;
         }
-        runs
     }
 }
 
@@ -214,6 +258,33 @@ mod tests {
             let want = fold(&values[lo.min(20_011)..hi.min(20_011)]);
             assert_eq!(s.min_max(lo, hi), want, "{lo}..{hi}");
         }
+    }
+
+    #[test]
+    fn growing_is_like_starting_over() {
+        let value = |i: usize| match i {
+            _ if i % 7 == 3 || (900..1000).contains(&i) => f64::NAN,
+            1500..1700 if i.is_multiple_of(2) => f64::NAN,
+            _ => (i * 7919 % 1000) as f64,
+        };
+        let all: Vec<f64> = (0..9000).map(value).collect();
+        let mut s = Series::new(Arc::new(all[..1].to_vec()));
+        let mut runs = Runs::new(&all[..1], false, |_, v| (v / 300.0).floor());
+        let mut from = 1;
+        for step in [1, 1, 2, 28, 1, 30, 400, 48, 1, 511, 513, 3000, 5, 4458].into_iter().cycle() {
+            let to = (from + step).min(all.len());
+            s.grow(Arc::new(all[..to].to_vec()), from);
+            runs.grow(&all[..to], from, false, |_, v| (v / 300.0).floor());
+            let new = Series::new(Arc::new(all[..to].to_vec()));
+            assert_eq!((&s.levels, s.range), (&new.levels, new.range), "{to}");
+            assert_eq!((s.valid, s.alone, s.sparse), (new.valid, new.alone, new.sparse), "{to}");
+            from = to;
+            if to == all.len() {
+                break;
+            }
+        }
+        let new = Runs::new(&all, false, |_, v| (v / 300.0).floor());
+        assert_eq!(runs.start, new.start);
     }
 
     #[test]

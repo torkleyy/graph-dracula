@@ -256,8 +256,14 @@ fn pan_y(doc: &mut Doc, lines: Rect, (p, side): (usize, Side), by: f32) {
     a.manual = true;
 }
 
-/// What is `at` this point of the screen stays there.
+/// What is `at` this point of the screen stays there. But the latest rows of a stream stay in view, or it would no longer
+/// go along with them.
 fn zoom_x(doc: &mut Doc, x_axis: Rect, at: f32, factor: f64) {
+    if doc.live && x_sorted(doc) && doc.follows() {
+        let (end, (from, to)) = (doc.full_view().1, doc.view);
+        doc.view = limit_x(doc, (end - (end - from) * factor, end + (to - end) * factor));
+        return;
+    }
     let at = unlerp((x_axis.left() as f64, x_axis.right() as f64), at as f64);
     doc.view = limit_x(doc, zoom(doc.view, at, factor));
 }

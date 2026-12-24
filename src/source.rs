@@ -7,6 +7,7 @@ use crate::{
     config::{self, Choices, Config, SourceConfig},
     doc::{Doc, Failure, Input, Open, Range},
     par,
+    stream::Address,
     time::{self, DAY, SEC},
 };
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -75,8 +76,22 @@ pub fn order(source: &SourceConfig) -> Result<Vec<&String>, String> {
     Ok(out)
 }
 
+/// The live stream that a source is, if it is no server that answers with tables.
+pub fn stream(source: &SourceConfig) -> Option<Result<Address, String>> {
+    let found = source.url.iter().find_map(|u| Address::parse(u))?;
+    let plain = SourceConfig { url: source.url.clone(), ..Default::default() };
+    Some(match found {
+        Ok(Address::Input) => Err("the standard input goes on the command line".into()),
+        Ok(_) if source.url.len() > 1 || *source != plain => Err("a live stream has one `url` and nothing else".into()),
+        found => found,
+    })
+}
+
 /// Finds mistakes, so that they do not surface only when something is asked of the server.
 pub fn check(source: &SourceConfig) -> Result<(), String> {
+    if let Some(found) = stream(source) {
+        return found.map(|_| ());
+    }
     let lists =
         source.choices.values().filter_map(|c| if let Choices::Fetched { url, .. } = c { Some(url) } else { None });
     let asked = source.url.iter().chain(&source.latest);
@@ -608,6 +623,10 @@ mod tests {
         for urls in ["['https://a.b/x', 'https://c.d/x']", "'https://{secret:x}.b/x'", "'https://a.b@c.d/x'"] {
             assert!(wrong(&format!("url = {urls}")).contains("same server"), "{urls}");
         }
+        assert!(config("[source]\nurl = 'udp://:9000'").is_ok());
+        assert!(wrong("url = 'udp://9000'").contains("needs a port"));
+        assert!(wrong("url = ['udp://:9000', 'udp://:9001']").contains("one `url`"));
+        assert!(wrong("url = 'udp://:9000'\nspan = '1h'").contains("nothing else"));
         let lists =
             "url = 'https://a.b'\n[source.choices]\na = { url = 'https://a.b/{b}' }\nb = { url = 'https://a.b/{a}' }";
         assert!(wrong(lists).contains("depend on each other"));

@@ -10,11 +10,16 @@ use crate::{
     expr::{self, Expr, Scope},
     formats,
     join::{self, Share},
+    live::Lines,
     par,
     series::{self, Runs, Series},
     theme::Ink,
-    time::{self, Backwards, SEC},
-    timeline::{Stats, Times, XSource, detect_x, go_on, median_step, plain_values, statistics, times},
+    time::{self, Backwards, SEC, Stamp},
+    timeline::{
+        Stats, Times, XSource, detect_time, detect_x, extend_statistics, go_on, median_step, plain_values, statistics,
+        times,
+    },
+    watch::End,
     zone::Zone,
 };
 use std::{
@@ -88,6 +93,49 @@ impl Cache {
     #[inline(always)]
     fn register(&self, row: usize) -> u64 {
         self.exact.as_ref().map_or_else(|| series::register(self.series.values[row]), |e| e[row])
+    }
+
+    /// Goes on with the values of a column, of which those from row `from` on are new. False if that needs other
+    /// lanes, so that all has to be computed again.
+    fn grow(&mut self, c: &Channel, values: Arc<Vec<f64>>, exact: Option<Arc<Vec<u64>>>, from: usize) -> bool {
+        let sparse = self.series.sparse;
+        self.series.grow(values, from);
+        self.exact = exact;
+        if self.series.sparse != sparse {
+            return false;
+        }
+        let mut lanes = std::mem::take(&mut self.lanes);
+        let values = &self.series.values;
+        match c.style {
+            Style::Bits => {
+                let filled = (from..values.len()).filter(|row| !values[*row].is_nan());
+                let used = filled.fold(0, |acc, row| acc | self.register(row));
+                let known = |b: u8| lanes.iter().any(|l| l.bit == Some(b));
+                let wanted = |b: u8| c.bits.is_empty() || c.bits.contains_key(&b);
+                if (0..64).any(|b| used >> b & 1 == 1 && wanted(b) && !known(b)) {
+                    return false;
+                }
+                for Lane { bit, runs } in &mut lanes {
+                    let map = |row, _| bit.map_or(0.0, |bit| (self.register(row) >> bit & 1) as f64);
+                    runs.grow(values, from, sparse, map);
+                }
+            }
+            Style::State | Style::Events => {
+                let state = c.style == Style::State;
+                for lane in &mut lanes {
+                    let before = lane.runs.value.len();
+                    lane.runs.grow(values, from, state && sparse, |_, v| v);
+                    for v in lane.runs.value[before..].iter().filter(|v| state && !v.is_nan()) {
+                        if let Err(at) = self.states.binary_search_by(|s| s.total_cmp(v)) {
+                            self.states.insert(at, *v);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.lanes = lanes;
+        true
     }
 }
 
@@ -243,6 +291,16 @@ pub struct Doc {
     pub config: Config,
     /// The server that the rows are from, if it was no file.
     pub feed: Option<Box<crate::source::Feed>>,
+    /// The rows are still arriving, and the last column has the times at which they did.
+    pub live: bool,
+    /// Where the file ended, if rows that are added to it can be read on their own.
+    pub end: Option<End>,
+    /// The user has chosen the x axis.
+    chose_x: bool,
+    /// The user has chosen the config, or none.
+    chose_config: bool,
+    /// How many rows there were when the plots were laid out, and what each column looked like.
+    laid_out: (usize, Vec<Look>),
     pub messages: Vec<String>,
     /// What is good to know, but no problem.
     pub remarks: Vec<String>,
@@ -256,7 +314,8 @@ pub struct Doc {
 
 // ---------------------------------------------------------------- x axis
 
-fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Result<XAxis, String> {
+/// `zone` is that of times which do not tell it.
+fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig, zone: Zone) -> Result<XAxis, String> {
     let mut x = XAxis {
         source,
         name: "Row".into(),
@@ -302,7 +361,7 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Re
         x.unit.clear();
     }
     x.zoned = offset.is_some();
-    let offset = offset.unwrap_or(0);
+    let zone = time.zone.filter(|_| dated).unwrap_or(offset.map_or(zone, Zone::Fixed));
 
     if let Some(shift) = time.shift.filter(|_| dated) {
         ns.iter_mut().filter(|v| **v != i64::MIN).for_each(|v| *v = v.saturating_add(shift.0));
@@ -333,7 +392,6 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig) -> Re
     // No time is before the base, and the distance may be too large for i64.
     let values: Vec<f64> = keep.iter().map(|i| at(i).abs_diff(base_ns) as f64 / SEC as f64).collect();
     x.jumps = jumps.iter().map(|j| (values[j.row], j.by as f64 / SEC as f64)).collect();
-    let zone = time.zone.filter(|_| dated).unwrap_or(Zone::Fixed(offset));
     x.kind = XKind::Time { base_ns, zone, dated };
     x.step = median_step(&values);
     x.values = Arc::new(values);
@@ -426,12 +484,41 @@ fn merge(groups: &mut Vec<Group>, most: usize, limit: f64) {
 type NamedChannel = (Option<String>, Channel);
 
 /// How the user arranged the channels of a file.
+/// What decides how a column is shown: whether its value has changed yet, and 0 for states, 1 for bits, 2 for steps and
+/// 3 for lines.
+type Look = (bool, u8);
+
 pub struct Arrangement {
     config: Config,
     /// The channels and plots, if they differ from what `config` says.
     edited: Option<(Vec<NamedChannel>, Vec<Plot>)>,
     x: Option<Vec<String>>,
     time: TimeConfig,
+}
+
+impl Arrangement {
+    /// Follows columns that had only numbers, and have names now.
+    fn rename(&mut self, old: &[String], new: &[String]) {
+        let numbered = |(i, name): (usize, &String)| name == &format!("Column {}", i + 1) || name == &new[i];
+        if old == new || old.len() != new.len() || !old.iter().enumerate().all(numbered) {
+            return;
+        }
+        let renamed = |name: &String| old.iter().position(|o| o == name).map_or(name, |i| &new[i]).clone();
+        for name in self.x.iter_mut().flatten() {
+            *name = renamed(name);
+        }
+        for (column, c) in self.edited.iter_mut().flat_map(|e| &mut e.0) {
+            if let Some(name) = column {
+                *name = renamed(name);
+                c.name = renamed(&c.name);
+            }
+            if let Source::Formula(f) = &mut c.source {
+                for (old, new) in old.iter().zip(new) {
+                    *f = f.replace(&format!("\"{old}\""), &format!("\"{new}\""));
+                }
+            }
+        }
+    }
 }
 
 /// Why a file did not open.
@@ -567,11 +654,13 @@ impl Doc {
             if !config.csv.is_empty() {
                 table = part.load(&config.csv)?;
             }
+            let end = End::of(&bytes).filter(|_| part.is_plain() && table.format.is_some());
             if table.rows == 0 {
                 return Err("The file has a header, but no rows.".to_owned().into());
             }
-            let mut doc = Self::new(input.path.clone(), part.file, table, config, configs.clone(), (1, Vec::new()));
-            (doc.part, doc.several) = (part.name, several);
+            let files = (1, Vec::new());
+            let mut doc = Self::new(input.path.clone(), part.file, table, config, configs.clone(), files, false);
+            (doc.part, doc.several, doc.end) = (part.name, several, end);
             if let Open::Again(a) = how {
                 doc.restore(a);
             }
@@ -644,7 +733,7 @@ impl Doc {
         let joined = all - j.without;
         notes.append(&mut j.notes);
         j.table.notes = notes;
-        let mut doc = Self::new(path, file, j.table, config, configs, (joined, j.shares));
+        let mut doc = Self::new(path, file, j.table, config, configs, (joined, j.shares), false);
         doc.several = several;
         if let Open::Again(a) = how {
             doc.restore(a);
@@ -652,6 +741,42 @@ impl Doc {
         doc.messages.append(&mut messages);
         doc.load_time = start.elapsed();
         Ok(doc)
+    }
+
+    /// Makes a document of all that a stream has sent so far; none if there are no rows yet. It takes over what the
+    /// user changed in the `old` one.
+    pub fn stream(lines: &mut Lines, path: &Path, how: &Open, old: Option<&Self>) -> Result<Option<Self>, String> {
+        let Some(mut table) = lines.table() else { return Ok(None) };
+        let (configs, messages) = config::available(Some(path));
+        let file = name_of(path);
+        let names: Vec<_> = table.columns.iter().map(|c| c.name.clone()).collect();
+        let mut kept = old.map(Self::arrangement);
+        let config = match (&kept, old) {
+            // With other columns, another config may match.
+            (Some(a), Some(d))
+                if a.edited.is_some() || a.config != Config::default() || d.chose_config || d.columns == names =>
+            {
+                a.config.clone()
+            }
+            _ => how.config(&configs, &file, &names)?,
+        };
+        if lines.set(&config.csv) {
+            match lines.table() {
+                Some(t) => table = t,
+                None => return Ok(None),
+            }
+        }
+        let mut doc = Self::new(path.to_owned(), file, table, config, configs, (1, Vec::new()), true);
+        if let (Some(a), Some(old)) = (&mut kept, old) {
+            // With more rows, another column may turn out to be the time.
+            a.x = a.x.take().filter(|_| old.chose_x);
+            a.rename(&old.columns, &names);
+            doc.restore(a);
+            doc.resume(old);
+            (doc.chose_x, doc.chose_config) = (old.chose_x, old.chose_config);
+        }
+        doc.messages.extend(messages);
+        Ok(Some(doc))
     }
 
     /// `files` is how many files the table is from, and what its columns have of it.
@@ -662,6 +787,7 @@ impl Doc {
         config: Config,
         configs: Vec<Config>,
         files: (usize, Vec<Share>),
+        live: bool,
     ) -> Self {
         let stats = statistics(&table);
         let mut doc = Self {
@@ -682,6 +808,11 @@ impl Doc {
             config: Config::default(),
             time: TimeConfig::default(),
             feed: None,
+            live,
+            end: None,
+            chose_x: false,
+            chose_config: false,
+            laid_out: Default::default(),
             messages: Vec::new(),
             remarks: Vec::new(),
             load_time: Duration::ZERO,
@@ -712,9 +843,10 @@ impl Doc {
         if let (Some(x), None) = (&config.x, wanted) {
             self.messages.push(format!("The config wants “{x}” as x axis, but the file has no such column"));
         }
-        let source = wanted.map(XSource::Column).or_else(|| detect_x(&self.table, &self.stats));
+        let source = wanted.map(XSource::Column).or_else(|| self.detect_x());
         self.time = config.time.clone();
-        self.x = source.and_then(|s| build_x(&self.table, &self.stats, s, &self.time).ok());
+        self.x = source.and_then(|s| self.build_x(s).ok());
+        self.chose_x = false;
         self.lookups = config
             .lookups
             .iter()
@@ -727,6 +859,141 @@ impl Doc {
         self.layout();
         self.refresh();
         self.view = self.full_view();
+    }
+
+    fn detect_x(&self) -> Option<XSource> {
+        if !self.live {
+            return detect_x(&self.table, &self.stats);
+        }
+        // The time of arrival says more than a clock without a date.
+        let is_clock = |s: &XSource| match s {
+            XSource::Column(i) => matches!(self.table.columns[*i].data, Data::Time { stamp: Stamp::Clock, .. }),
+            _ => false,
+        };
+        let received = self.table.columns.len() - 1;
+        let own = detect_time(&self.table, &self.stats, received).filter(|s| !is_clock(s));
+        Some(own.unwrap_or(XSource::Column(received)))
+    }
+
+    fn build_x(&self, source: XSource) -> Result<XAxis, String> {
+        let received = self.live && source == XSource::Column(self.table.columns.len() - 1);
+        build_x(&self.table, &self.stats, source, &self.time, if received { Zone::Local } else { Zone::UTC })
+    }
+
+    fn looks(&self) -> Vec<Look> {
+        let kind = |style: Style| match style {
+            Style::State | Style::Events => 0,
+            Style::Bits => 1,
+            Style::Step => 2,
+            Style::Line => 3,
+        };
+        (0..self.columns.len()).map(|i| (self.stats[i].changes > 0, kind(self.auto_style(i)))).collect()
+    }
+
+    /// Whether a column would be shown in another way now: it is not constant any more, or has more values than before.
+    pub fn looks_different(&self) -> bool {
+        let now = self.looks();
+        now.iter().zip(&self.laid_out.1).any(|(now, was)| now.0 && !was.0 && !self.live || now.1 > was.1)
+    }
+
+    /// Takes over a config that the user has chosen.
+    pub fn choose(&mut self, config: Config) {
+        self.apply(config);
+        self.chose_config = true;
+    }
+
+    /// Adds the rows that were appended to the file. False if it has to be read as a whole.
+    pub fn append(&mut self, lines: &[u8], end: End) -> bool {
+        let more = self.table.more(lines, self.table.columns.len(), &self.config.csv);
+        // The messages count the cells that do not fit. And with twice as many rows, all may look different.
+        let few = |m: &Table| self.table.rows + m.rows >= 2 * self.laid_out.0;
+        let good = more.filter(|m| m.columns.iter().all(|c| c.bad == 0) && !few(m));
+        let done = good.is_some_and(|m| m.rows == 0 || self.grow(m) && !self.looks_different());
+        self.end = done.then_some(end);
+        done
+    }
+
+    /// Adds rows at the end, for which only what is new is computed. A view that reaches the end goes along. False if
+    /// they do not simply go on where the others end; nothing has changed then.
+    pub fn grow(&mut self, more: Table) -> bool {
+        let Some(x) = &self.x else { return false };
+        if self.joined > 1 || x.order.is_some() || x.turned || !x.sorted() {
+            return false;
+        }
+        let from = self.table.rows;
+        let shared = matches!((x.kind, x.source), (XKind::Number, XSource::Column(_)));
+        let new: Vec<f64> = match (x.kind, x.source) {
+            (_, XSource::Row) => (from..from + more.rows).map(|i| i as f64).collect(),
+            (XKind::Number, XSource::Column(i)) => match &more.columns[i].data {
+                Data::Number(v) => v.to_vec(),
+                _ => return false,
+            },
+            (XKind::Time { base_ns, .. }, source) => {
+                let Ok(Some(t)) = times(&more, &self.stats, source) else { return false };
+                if t.ns.contains(&i64::MIN) {
+                    return false;
+                }
+                let shift = self.time.shift.filter(|_| t.dated).map_or(0, |s| s.0);
+                let at = |ns: &i64| ns.saturating_add(shift).saturating_sub(base_ns) as f64 / SEC as f64;
+                t.ns.iter().map(at).collect()
+            }
+            _ => return false,
+        };
+        let last = x.values.last().copied().unwrap_or(f64::NEG_INFINITY);
+        if !new.iter().all(|v| v.is_finite()) || !new.is_sorted() || new.first().is_some_and(|v| *v < last) {
+            return false;
+        }
+        let was = self.full_view();
+
+        // The table shares its values with the channels. It can only go on with them, instead of making a copy, once it
+        // is the only one that has them.
+        let take = |c: &mut Channel| {
+            let cache = c.cache.take().filter(|_| c.visible && matches!(c.source, Source::Column(_)));
+            let mut cache = Arc::into_inner(cache?.ok()?)?;
+            (cache.series.values, cache.exact) = (Arc::default(), None);
+            Some(cache)
+        };
+        let caches: Vec<Option<Cache>> = self.channels.iter_mut().map(take).collect();
+        if shared {
+            self.x.as_mut().unwrap().values = Arc::default();
+        }
+        self.table.extend(more);
+        extend_statistics(&mut self.stats, &self.table, from);
+        let values = match self.x.as_ref().unwrap().source {
+            XSource::Column(i) if shared => Some(self.column(i)),
+            _ => None,
+        };
+        let x = self.x.as_mut().unwrap();
+        match values {
+            Some(v) => x.values = v,
+            None => Arc::make_mut(&mut x.values).extend(new),
+        }
+        x.step = median_step(&x.values);
+        if let (XKind::Number, XSource::Column(i)) = (x.kind, x.source) {
+            x.decimals = self.table.columns[i].decimals;
+        }
+        for (i, cache) in caches.into_iter().enumerate() {
+            let (Some(mut cache), Some(column)) = (cache, self.channels[i].column()) else { continue };
+            let exact = self.exact(column).filter(|_| self.channels[i].style == Style::Bits);
+            if cache.grow(&self.channels[i], self.column(column), exact, from) {
+                self.channels[i].cache = Some(Ok(Arc::new(cache)));
+            }
+        }
+        self.refresh();
+        let full = self.full_view();
+        if self.view == was {
+            self.view = full;
+        } else if self.view.1 >= was.1 {
+            // Rounding must not leave the end just out of view.
+            let by = full.1 - was.1;
+            self.view = (self.view.0 + by, (self.view.1 + by).max(full.1));
+        }
+        true
+    }
+
+    /// Whether the view goes along with new rows.
+    pub fn follows(&self) -> bool {
+        self.view.1 >= self.full_view().1
     }
 
     /// What to restore when the file is read again. Columns go by their names, since they may move.
@@ -834,9 +1101,10 @@ impl Doc {
 
     /// Chooses the x axis by hand and lays out the plots again.
     pub fn set_x(&mut self, source: XSource) {
-        match build_x(&self.table, &self.stats, source, &self.time) {
+        match self.build_x(source) {
             Ok(x) => {
                 let automatic = self.x.is_none();
+                self.chose_x |= self.x.as_ref().is_none_or(|x| x.source != source);
                 self.x = Some(x);
                 if automatic {
                     self.layout();
@@ -918,6 +1186,7 @@ impl Doc {
     fn layout(&mut self) {
         self.arrange_plots();
         self.untouched = (self.channels.iter().map(Channel::without_values).collect(), self.plots.clone());
+        self.laid_out = (self.table.rows, self.looks());
     }
 
     fn arrange_plots(&mut self) {
@@ -1097,7 +1366,9 @@ impl Doc {
             }
             let ch = self.channel(i, &shorts[i]);
             let s = self.stats[i];
-            let varies = s.changes > 0 && !(s.counter && s.integer);
+            // In a stream, what is constant may still change, and a few numbers in a row are no index yet.
+            let counts = s.counter && s.integer && (s.changes > 8 || !self.live);
+            let varies = !counts && (s.changes > 0 || self.live);
             let index = self.channels.len();
             if ch.style == Style::Events {
                 // A single text is news, the same one again and again is not.
@@ -1120,7 +1391,12 @@ impl Doc {
             let stats = || members().filter_map(|c| c.column()).map(|i| &self.stats[i]);
             let steps = members().all(|c| c.style == Style::Step) && stats().all(|s| s.distinct <= 32);
             g.kind = if steps { "steps" } else { "" }.into();
-            g.range = stats().fold((f64::INFINITY, f64::NEG_INFINITY), |r, s| (r.0.min(s.min), r.1.max(s.max)));
+            let range = stats().fold((f64::INFINITY, f64::NEG_INFINITY), |r, s| (r.0.min(s.min), r.1.max(s.max)));
+            if range.0 == range.1 {
+                // Without changes, only the size of the values tells what they go with.
+                continue;
+            }
+            g.range = range;
             g.least = g.range.1 - g.range.0;
         }
         merge(&mut groups, 0, READABLE);
@@ -1616,7 +1892,7 @@ impl Doc {
             rule.columns = used;
         }
         let x = self.x.as_ref().and_then(|x| match x.source {
-            XSource::Column(i) if detect_x(&self.table, &self.stats) != Some(x.source) => Some(self.columns[i].clone()),
+            XSource::Column(i) if self.detect_x() != Some(x.source) => Some(self.columns[i].clone()),
             _ => None,
         });
         let axis = |a: &Axis| {
@@ -1706,7 +1982,7 @@ impl Scope for Formula<'_> {
 #[cfg(test)]
 impl Doc {
     pub fn for_tests(table: Table, config: Config) -> Self {
-        Self::new("test.csv".into(), "test.csv".into(), table, config, Vec::new(), (1, Vec::new()))
+        Self::new("test.csv".into(), "test.csv".into(), table, config, Vec::new(), (1, Vec::new()), false)
     }
 }
 
@@ -1718,7 +1994,7 @@ mod tests {
     fn doc(src: &str, config: &str) -> Doc {
         let table = csv::load(src.as_bytes(), &Default::default()).unwrap();
         let config = if config.is_empty() { Config::default() } else { Config::parse(config).unwrap() };
-        Doc::new("x.csv".into(), "x.csv".into(), table, config, Vec::new(), (1, Vec::new()))
+        Doc::new("x.csv".into(), "x.csv".into(), table, config, Vec::new(), (1, Vec::new()), false)
     }
 
     #[test]
@@ -1746,6 +2022,8 @@ mod tests {
         let c = examples.next().unwrap();
         assert_eq!((c.plots.len(), c.channels.len(), c.lookups.len()), (1, 4, 1));
         assert_eq!(examples.next().unwrap().source.unwrap().choices.len(), 1);
+        let live = crate::source::stream(&examples.next().unwrap().source.unwrap());
+        assert_eq!(live, Some(Ok(crate::stream::Address::Udp(9000))));
     }
 
     fn find<'a>(d: &'a Doc, name: &str) -> &'a Channel {
@@ -1754,6 +2032,213 @@ mod tests {
 
     fn x(d: &Doc) -> &XAxis {
         d.x.as_ref().unwrap()
+    }
+
+    /// Feeds lines in portions, and returns the document and how often it was made anew.
+    fn streamed(lines: &[String], portion: usize, how: &Open, mut each: impl FnMut(&mut Doc)) -> (Doc, Lines, usize) {
+        let (mut l, mut doc, mut whole) = (Lines::default(), None::<Doc>, 0);
+        for (i, part) in lines.chunks(portion).enumerate() {
+            l.push(1_766_000_000 * SEC + i as i64 * 1_003_700_001, part.concat().as_bytes());
+            if let Some(d) = &mut doc
+                && let Some(more) = l.more(&d.table)
+                && !d.grow(more)
+            {
+                l.start_over();
+            }
+            if l.is_stale()
+                && let Some(new) = Doc::stream(&mut l, Path::new("UDP port 9000"), how, doc.as_ref()).unwrap()
+            {
+                (doc, whole) = (Some(new), whole + 1);
+            }
+            doc.iter_mut().for_each(&mut each);
+        }
+        (doc.unwrap(), l, whole)
+    }
+
+    #[test]
+    fn a_stream_looks_like_a_file() {
+        let line = |i: usize| {
+            let status = [1, 3, 3, 9, 8][i / 700 % 5] | if i > 6000 { 32 } else { 0 };
+            let mode = ["off", "heat", "cool"][i / 500 % 3];
+            let rare = if i.is_multiple_of(10) { (i % 77).to_string() } else { String::new() };
+            format!("{:.1},{status},{mode},{rare}\n", (i as f64 / 50.0).sin() * 20.0)
+        };
+        let lines: Vec<String> = std::iter::once("temp,flags,mode,rare\n".into()).chain((0..8000).map(line)).collect();
+        let config = |d: &mut Doc| {
+            if d.table.rows > 5000 && !d.channels.iter().any(|c| matches!(c.source, Source::Formula(_))) {
+                let i = d.add_computed();
+                d.channels[i].source = Source::Formula("integral(temp) + rare".into());
+                d.refresh();
+            }
+        };
+        for portion in [7, 250] {
+            let (doc, mut l, whole) = streamed(&lines, portion, &Open::Automatic, config);
+            assert!(whole < 16, "{whole}");
+            l.start_over();
+            let new = Doc::stream(&mut l, Path::new("x"), &Open::Automatic, Some(&doc)).unwrap().unwrap();
+            assert_eq!((x(&doc).name.as_str(), &x(&doc).values), ("Received", &x(&new).values));
+            assert_eq!((doc.table.rows, doc.channels.len(), doc.view), (8000, 5, new.full_view()));
+            for (a, b) in doc.channels.iter().zip(&new.channels) {
+                let (Some(ca), Some(cb)) = (a.shown(), b.shown()) else { panic!("{} is hidden", a.name) };
+                let same = ca.series.values.iter().zip(&**cb.series.values).all(|(a, b)| a == b || a.is_nan());
+                assert!(same && ca.series.range == cb.series.range && ca.series.sparse == cb.series.sparse);
+                assert_eq!((a.style, &ca.states, ca.lanes.len()), (b.style, &cb.states, cb.lanes.len()), "{}", a.name);
+                for (a, b) in ca.lanes.iter().zip(&cb.lanes) {
+                    assert_eq!(
+                        (a.bit, &a.runs.start, &a.runs.value.len()),
+                        (b.bit, &b.runs.start, &b.runs.value.len())
+                    );
+                }
+            }
+            let bits: Vec<_> = find(&doc, "flags").shown().unwrap().lanes.iter().map(|l| l.bit.unwrap()).collect();
+            assert_eq!(bits, [0, 1, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn the_view_goes_along_with_new_rows() {
+        let lines: Vec<String> = (0..9000).map(|i| format!("v:{}\n", i % 50)).collect();
+        // One of the last ten seconds follows, one from before stays, and one of everything grows.
+        for (back, want) in [(0.0, 10.0), (5.0, 0.0), (f64::NAN, f64::NAN)] {
+            let mut set = None;
+            let (doc, ..) = streamed(&lines, 100, &Open::Automatic, |d| {
+                if set.is_none() && d.full_view().1 > 60.0 && !back.is_nan() {
+                    d.view = (d.full_view().1 - back - 10.0, d.full_view().1 - back);
+                    set = Some(d.view);
+                }
+            });
+            let end = doc.full_view().1;
+            match set {
+                None => assert!(doc.view == doc.full_view() && doc.follows()),
+                Some(_) if want > 0.0 => assert!(doc.follows() && (doc.view.0 - (end - want)).abs() < 1e-9),
+                Some(view) => assert!(doc.view == view && !doc.follows()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_header_keeps_the_changes() {
+        let row = |i: usize| format!("{},{}\n", 21 + i % 3, 40 + i % 5);
+        let lines: Vec<String> = (0..20).map(row).chain(["temp,hum\n".into()]).chain((0..20).map(row)).collect();
+        let mut n = 0;
+        let (doc, ..) = streamed(&lines, 1, &Open::Automatic, |d| {
+            n += 1;
+            if n == 10 {
+                d.channels[0].unit = "°C".into();
+                d.channels[1].name = "Humidity".into();
+                let i = d.add_computed();
+                d.channels[i].source = Source::Formula("\"Column 1\" * 2".into());
+                d.refresh();
+            }
+        });
+        let shown: Vec<_> = doc.channels.iter().filter(|c| c.shown().is_some()).collect();
+        let names: Vec<_> = shown.iter().map(|c| (c.name.as_str(), c.unit.as_str())).collect();
+        assert_eq!((names[0], names[1].0, shown.len()), (("temp", "°C"), "Humidity", 3));
+        assert_eq!(shown[2].at(39), 2.0 * shown[0].at(39));
+    }
+
+    #[test]
+    fn choices_outlast_a_new_layout() {
+        let dir = std::env::temp_dir().join(format!("graph-dracula-choices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("c.toml");
+        std::fs::write(&config, "name = \"C\"\n[[channel]]\ncolumn = \"a\"\nname = \"A\"").unwrap();
+        let line = |i: usize| format!("{{\"a\":{i}{}}}\n", if i < 5 { "" } else { ",\"b\":1" });
+        let lines: Vec<String> = (0..10).map(line).collect();
+        let mut n = 0;
+        let (doc, ..) = streamed(&lines, 1, &Open::Config(config), |d| {
+            n += 1;
+            if n == 3 {
+                assert_eq!(d.config.name, "C");
+                d.choose(Config::default());
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(doc.config == Config::default() && doc.columns.len() == 3);
+
+        let lines: Vec<String> = (0..20).map(|i| format!("millis:{},temp:{}\n", i % 12 * 100, i % 5)).collect();
+        let mut n = 0;
+        let (doc, ..) = streamed(&lines, 1, &Open::Automatic, |d| {
+            n += 1;
+            if n == 1 {
+                d.set_x(XSource::Column(0));
+            }
+        });
+        assert_eq!(x(&doc).name, "millis");
+    }
+
+    #[test]
+    fn a_file_that_grows_looks_like_a_whole_one() {
+        let row = |i: usize| {
+            let late = if i < 6000 { 0 } else { i % 90 };
+            format!("{}.{},{},{},{late}\n", i / 4, i % 4 * 25, if i < 5 { 0 } else { i * 37 % 500 }, i / 300)
+        };
+        let text = |rows: usize| "s,power,soc,fan\n".to_owned() + &(0..rows).map(row).collect::<String>();
+        let (mut grown, mut whole) = (doc(&text(5), ""), 0);
+        for at in (5..9000).step_by(5) {
+            let lines: String = (at..at + 5).map(row).collect();
+            let end = End::of(lines.as_bytes()).unwrap();
+            if !grown.append(lines.as_bytes(), end) {
+                (grown, whole) = (doc(&text(at + 5), ""), whole + 1);
+            }
+        }
+        let new = doc(&text(9000), "");
+        let look = |d: &Doc| -> Vec<_> {
+            d.channels.iter().map(|c| (c.name.clone(), c.style, c.visible, d.file_decimals(c))).collect()
+        };
+        assert_eq!((look(&grown), x(&grown).decimals), (look(&new), x(&new).decimals));
+        assert!(whole < 16, "{whole}");
+    }
+
+    #[test]
+    fn scaled_columns_keep_their_decimals() {
+        let mut d = doc("n,temp_FP10\n1,215\n2,216\n3,214\n4,219\n", "csv = { scale = { \"*_FP10\" = 0.1 } }");
+        let was = d.table.columns[1].decimals;
+        for i in 5..12 {
+            let more = d.table.more(format!("{i},21{}\n", i % 7).as_bytes(), 2, &d.config.csv.clone()).unwrap();
+            assert!(d.grow(more));
+        }
+        assert_eq!((d.table.columns[1].decimals, d.table.rows), (was, 11));
+    }
+
+    #[test]
+    fn a_stream_shows_what_does_not_change_yet() {
+        let lines: Vec<String> = (0..30).map(|i| format!("temp:21.5,error:0,door:open,n:{i}\n")).collect();
+        for (rows, want) in [(1, vec!["temp", "error", "door", "n"]), (30, vec!["temp", "error", "door"])] {
+            let (doc, ..) = streamed(&lines[..rows], 1, &Open::Automatic, |_| {});
+            let shown: Vec<_> = doc.channels.iter().filter(|c| c.shown().is_some()).map(|c| c.name.as_str()).collect();
+            assert_eq!(shown, want);
+        }
+    }
+
+    #[test]
+    fn the_time_of_a_stream() {
+        let of = |line: &dyn Fn(usize) -> String| {
+            let lines: Vec<String> = (0..40).map(line).collect();
+            streamed(&lines, 1, &Open::Automatic, |_| {}).0
+        };
+        // Its own time, unless that starts over or has no date. A value that happens to rise is no time.
+        let own = of(&|i| format!("millis:{},temp:{i}\n", i * 100));
+        assert_eq!((x(&own).name.as_str(), x(&own).values.len()), ("millis", 40));
+        assert_eq!(x(&of(&|i| format!("millis:{},temp:5\n", i % 30 * 100))).name, "Received");
+        assert_eq!(x(&of(&|i| format!("12:00:{:02},{i}\n", i % 60))).name, "Received");
+        let received = of(&|i| format!("{i}\n"));
+        assert_eq!(x(&received).name, "Received");
+        assert!(matches!(x(&received).kind, XKind::Time { zone: Zone::Local, dated: true, .. }));
+    }
+
+    #[test]
+    fn a_stream_keeps_what_the_user_changed() {
+        let dir = std::env::temp_dir().join(format!("graph-dracula-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("scaled.toml");
+        std::fs::write(&config, "csv = { scale = { a = 0.1 } }\n[[channel]]\ncolumn = \"a\"\nname = \"A\"").unwrap();
+        let lines: Vec<String> =
+            (0..50).map(|i| format!("{{\"a\":{i}{}}}\n", if i > 20 { ",\"b\":1" } else { "" })).collect();
+        let (doc, ..) = streamed(&lines, 1, &Open::Config(config), |d| d.channels[0].unit = "V".into());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let a = find(&doc, "A");
+        assert_eq!((a.unit.as_str(), a.at(49), doc.columns.len()), ("V", 4.9, 3));
     }
 
     #[test]

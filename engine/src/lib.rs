@@ -5,6 +5,7 @@ pub mod draw;
 pub mod expr;
 pub mod formats;
 pub mod join;
+pub mod live;
 pub mod par;
 pub mod series;
 pub mod time;

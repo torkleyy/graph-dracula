@@ -169,6 +169,38 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Passes the values of an object and their names to `each`. False if the line is none.
+pub fn fields(line: &[u8], each: &mut impl FnMut(&[u8], &[u8])) -> bool {
+    fn walk(path: &mut Vec<u8>, v: &Value, each: &mut impl FnMut(&[u8], &[u8])) {
+        let end = path.len();
+        match v {
+            Value::Object(fields) => {
+                for (name, v) in fields {
+                    if end > 0 {
+                        path.push(b'.');
+                    }
+                    path.extend_from_slice(name);
+                    walk(path, v, each);
+                    path.truncate(end);
+                }
+            }
+            Value::List(items) if items.len() > LONGEST => {}
+            Value::List(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    path.extend_from_slice(format!("[{i}]").as_bytes());
+                    walk(path, v, each);
+                    path.truncate(end);
+                }
+            }
+            v => each(path, v.cell()),
+        }
+    }
+    let mut p = Parser { data: line, at: 0 };
+    let Some(v @ Value::Object(_)) = p.value(0).filter(|_| p.peek().is_none()) else { return false };
+    walk(&mut Vec::new(), &v, each);
+    true
+}
+
 // ---------------------------------------------------------------- records
 
 /// Collects records as the rows of a table.
