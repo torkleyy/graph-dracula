@@ -17,7 +17,7 @@ A small, fast viewer for time series in CSV, Excel, Parquet and other files. Run
 - **A list of events**: when each error, state or bit began and how long it lasted. A click goes there.
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
-- **Two layouts**: Tracks with names and values beside each plot, and Instrument with large readouts.
+- **Names and values next to the lines**: in a column beside the plots or, to make these wider, in a row above each.
 - **Loads from servers, too**, if a config names an address that answers with CSV.
 - **Follows the file.** When it changes, the plots update and keep your zoom and arrangement.
 - **Copies the view as an image**, ready to paste into a chat or a report.
@@ -64,6 +64,7 @@ go by name. Rows with the same time become one, so it also works for devices tha
 | ⌘/Ctrl + S, C | Save the view as a config, copy it as an image |
 | ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
 | ⌘/Ctrl + E | List the events |
+| ⌘/Ctrl + B | Names beside or above the plots |
 | Ctrl + Tab | Next file, with Shift the previous one |
 | Right-click an axis | Type exact limits; ignore outliers; time zone and clock of the x axis |
 | Right-click a plot | Hide it |
@@ -77,8 +78,8 @@ Over time, scrolling and dragging move x only, so that the lines stay in view; z
 box. On curves, such as force over displacement, they move both. There, right drag and Shift +
 left drag zoom to a box as well; a flat or narrow one selects a range.
 
-**View** has the layouts and themes. Hidden channels and new formulas are under **+ more** below the names in
-Tracks, and under **Channels** in the top bar in Instrument.
+**View** has the themes. Hidden channels and new formulas are under **+ more** below the names or, if these stand
+above the plots, under **Channels** in the top bar.
 
 ## Formats
 

@@ -186,7 +186,7 @@ impl Ask {
 
     pub fn show(&mut self, ui: &mut Ui, theme: &Theme, open: Button) -> Option<Answer> {
         ui.set_width(400.0);
-        ui.label(RichText::new(&self.name).font(crate::layout::semibold(16.0)).color(theme.text));
+        ui.label(RichText::new(&self.name).font(crate::theme::semibold(16.0)).color(theme.text));
         ui.add_space(10.0);
         let mut chosen = true;
         egui::Grid::new("source").num_columns(2).min_col_width(90.0).spacing(vec2(14.0, 8.0)).show(ui, |ui| {
