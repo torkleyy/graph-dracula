@@ -6,6 +6,7 @@ pub mod expr;
 pub mod formats;
 pub mod join;
 pub mod live;
+pub mod numbers;
 pub mod par;
 pub mod series;
 pub mod time;

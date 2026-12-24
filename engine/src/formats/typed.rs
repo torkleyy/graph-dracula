@@ -83,8 +83,8 @@ fn column(name: String, unit: Option<String>, meaning: Meaning, cells: Cells) ->
             Data::Time { ns: times(&v, &|v| nanoseconds(v, per_second)), stamp: Stamp::Clock, offset: None }
         }
         (Values::Whole(v), Meaning::Flag) => {
-            let codes = v.iter().enumerate().map(|(i, v)| if empty(i) { f64::NAN } else { *v as f64 }).collect();
-            Data::Text { codes: Arc::new(codes), labels: Arc::new(vec!["false".into(), "true".into()]) }
+            let codes = v.iter().enumerate().map(|(i, v)| if empty(i) { f64::NAN } else { *v as f64 });
+            Data::Text { codes: Arc::new(codes.collect()), labels: Arc::new(vec!["false".into(), "true".into()]) }
         }
         (values, _) => {
             let scale = match meaning {
@@ -119,7 +119,7 @@ fn column(name: String, unit: Option<String>, meaning: Meaning, cells: Cells) ->
             if matches!(meaning, Meaning::Duration(_)) {
                 c.unit = c.unit.or(Some("s".into()));
             }
-            if out.iter().all(|v| v.is_nan()) { Data::Empty } else { Data::Number(Arc::new(out)) }
+            if out.iter().all(|v| v.is_nan()) { Data::Empty } else { Data::Number(Arc::new(out.into())) }
         }
     };
     c

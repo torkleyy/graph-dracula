@@ -292,24 +292,24 @@ mod tests {
         let start = (days_from_civil(2025, 6, 14) * 86_400 + 86_370) * SEC;
         let time: Vec<i64> = match &column("time").data {
             Data::Time { ns, .. } => ns.to_vec(),
-            Data::Number(ms) => ms.iter().map(|v| *v as i64 * 1_000_000).collect(),
+            Data::Number(ms) => ms.iter().map(|v| v as i64 * 1_000_000).collect(),
             _ => panic!("{what} has no times"),
         };
         assert!(time.iter().enumerate().all(|(i, t)| *t == start + i as i64 * SEC / 2), "{what}: {:?}", &time[..5]);
         let Data::Number(speed) = &column("speed").data else { panic!("{what}") };
         for (i, v) in speed.iter().enumerate() {
             let want = 20.0 + (i * 37 % 100) as f64 / 8.0;
-            assert!(if i % 10 == 3 { v.is_nan() } else { *v == want }, "{what}: speed {i} is {v}");
+            assert!(if i % 10 == 3 { v.is_nan() } else { v == want }, "{what}: speed {i} is {v}");
         }
         assert_eq!((column("speed").unit.as_deref(), column("speed").decimals), (Some("km/h"), 3), "{what}");
         let Data::Number(gear) = &column("gear").data else { panic!("{what}") };
-        assert!(gear.iter().enumerate().all(|(i, v)| *v == (1 + i / 30) as f64), "{what}");
+        assert!(gear.iter().enumerate().all(|(i, v)| v == (1 + i / 30) as f64), "{what}");
         let Data::Text { codes, labels } = &column("light").data else { panic!("{what}") };
         assert!(labels.iter().map(|l| l.to_lowercase()).eq(["false", "true"]), "{what}: {labels:?}");
-        assert!(codes.iter().enumerate().all(|(i, v)| *v == (i % 40 < 20) as i32 as f64), "{what}");
+        assert!(codes.iter().enumerate().all(|(i, v)| v == (i % 40 < 20) as i32 as f64), "{what}");
         let Data::Text { codes, labels } = &column("note").data else { panic!("{what}") };
         assert_eq!(**labels, ["start", "brücke, \"old\"", "end"], "{what}");
-        assert!([(0, 0.0), (50, 1.0), (119, 2.0)].iter().all(|(i, v)| codes[*i] == *v), "{what}");
+        assert!([(0, 0.0), (50, 1.0), (119, 2.0)].iter().all(|(i, v)| codes.at(*i) == *v), "{what}");
         assert_eq!(codes.iter().filter(|v| !v.is_nan()).count(), 3, "{what}");
     }
 
@@ -362,7 +362,7 @@ mod tests {
                 v.clone()
             };
             let (a, b) = (values(&before), values(&after));
-            assert!(a.iter().zip(b.iter()).all(|(a, b)| a.is_nan() && b.is_nan() || a / 10.0 == *b), "{file}");
+            assert!(a.iter().zip(b.iter()).all(|(a, b)| a.is_nan() && b.is_nan() || a / 10.0 == b), "{file}");
         }
     }
 

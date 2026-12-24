@@ -27,7 +27,7 @@ mod web;
 mod zone;
 
 // Everything that goes through all the rows, see engine/Cargo.toml. These read as if they were modules of the app.
-use engine::{csv, draw, expr, formats, join, live, par, series, time, timeline};
+use engine::{csv, draw, expr, formats, join, live, numbers, par, series, time, timeline};
 
 #[cfg(not(target_arch = "wasm32"))]
 use eframe::egui;

@@ -284,7 +284,7 @@ fn x_row(doc: &mut Doc, st: &PlotState, ui: &Ui, theme: &Theme, row: Rect, rest:
         painter.add(egui::Shape::line(ends, Stroke::new(1.3, theme.text)));
         right -= 16.0;
     } else if let Some(at) = st.row.or(rest) {
-        let mut text = axis::x_value(x.kind, x.values[at], x.step, x.decimals);
+        let mut text = axis::x_value(x.kind, x.values.at(at), x.step, x.decimals);
         if x.kind == XKind::Number && !x.unit.is_empty() {
             text += &format!("\u{a0}{}", x.unit);
         }

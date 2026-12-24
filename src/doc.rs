@@ -11,6 +11,7 @@ use crate::{
     formats,
     join::{self, Share},
     live::Lines,
+    numbers::Numbers,
     par,
     series::{self, Runs, Series},
     theme::Ink,
@@ -38,7 +39,7 @@ pub struct XAxis {
     pub name: String,
     pub unit: String,
     pub kind: XKind,
-    pub values: Arc<Vec<f64>>,
+    pub values: Arc<Numbers>,
     /// Row numbers in x order, if that differs from the file order.
     order: Option<Vec<u32>>,
     /// The values once more if they decrease somewhere. The lines are drawn as free curves then.
@@ -92,12 +93,12 @@ impl Cache {
     /// The bits of the value at a row.
     #[inline(always)]
     fn register(&self, row: usize) -> u64 {
-        self.exact.as_ref().map_or_else(|| series::register(self.series.values[row]), |e| e[row])
+        self.exact.as_ref().map_or_else(|| series::register(self.series.values.at(row)), |e| e[row])
     }
 
     /// Goes on with the values of a column, of which those from row `from` on are new. False if that needs other
     /// lanes, so that all has to be computed again.
-    fn grow(&mut self, c: &Channel, values: Arc<Vec<f64>>, exact: Option<Arc<Vec<u64>>>, from: usize) -> bool {
+    fn grow(&mut self, c: &Channel, values: Arc<Numbers>, exact: Option<Arc<Vec<u64>>>, from: usize) -> bool {
         let sparse = self.series.sparse;
         self.series.grow(values, from);
         self.exact = exact;
@@ -108,7 +109,7 @@ impl Cache {
         let values = &self.series.values;
         match c.style {
             Style::Bits => {
-                let filled = (from..values.len()).filter(|row| !values[*row].is_nan());
+                let filled = (from..values.len()).filter(|row| !values.at(*row).is_nan());
                 let used = filled.fold(0, |acc, row| acc | self.register(row));
                 let known = |b: u8| lanes.iter().any(|l| l.bit == Some(b));
                 let wanted = |b: u8| c.bits.is_empty() || c.bits.contains_key(&b);
@@ -193,7 +194,7 @@ impl Channel {
     /// The value to show at a row. Events only count where they happen.
     pub fn at(&self, row: usize) -> f64 {
         match self.shown() {
-            Some(c) if self.style == Style::Events => c.series.values.get(row).copied().unwrap_or(f64::NAN),
+            Some(c) if self.style == Style::Events => c.series.values.get(row).unwrap_or(f64::NAN),
             Some(c) => c.series.at(row),
             None => f64::NAN,
         }
@@ -349,8 +350,8 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig, zone:
         x.values = v.clone();
         if stats[i].filled < v.len() {
             // Rows without a finite x cannot be placed, and would hide an ordered axis.
-            let keep: Vec<u32> = (0..v.len() as u32).filter(|i| v[*i as usize].is_finite()).collect();
-            let kept: Vec<f64> = keep.iter().map(|i| v[*i as usize]).collect();
+            let keep: Vec<u32> = (0..).zip(v.iter()).filter(|(_, v)| v.is_finite()).map(|(i, _)| i).collect();
+            let kept = v.iter().filter(|v| v.is_finite()).collect();
             (x.values, x.order) = (Arc::new(kept), Some(keep));
         }
         x.curve = (!x.values.is_sorted()).then(|| Arc::new(Series::new(x.values.clone())));
@@ -390,8 +391,8 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig, zone:
     }
     let base_ns = if dated { keep.first().map_or(0, |i| at(i).div_euclid(SEC) * SEC) } else { 0 };
     // No time is before the base, and the distance may be too large for i64.
-    let values: Vec<f64> = keep.iter().map(|i| at(i).abs_diff(base_ns) as f64 / SEC as f64).collect();
-    x.jumps = jumps.iter().map(|j| (values[j.row], j.by as f64 / SEC as f64)).collect();
+    let values: Numbers = keep.iter().map(|i| at(i).abs_diff(base_ns) as f64 / SEC as f64).collect();
+    x.jumps = jumps.iter().map(|j| (values.at(j.row), j.by as f64 / SEC as f64)).collect();
     x.kind = XKind::Time { base_ns, zone, dated };
     x.step = median_step(&values);
     x.values = Arc::new(values);
@@ -939,7 +940,7 @@ impl Doc {
             }
             _ => return false,
         };
-        let last = x.values.last().copied().unwrap_or(f64::NEG_INFINITY);
+        let last = x.values.last().unwrap_or(f64::NEG_INFINITY);
         if !new.iter().all(|v| v.is_finite()) || !new.is_sorted() || new.first().is_some_and(|v| *v < last) {
             return false;
         }
@@ -1563,28 +1564,32 @@ impl Doc {
     // ------------------------------------------------------------ values
 
     /// Column values in x order.
-    fn column(&self, i: usize) -> Arc<Vec<f64>> {
+    fn column(&self, i: usize) -> Arc<Numbers> {
         let rows = || self.x.as_ref().map_or(0, |x| x.values.len());
         let values = match &self.table.columns[i].data {
             Data::Number(v) | Data::Text { codes: v, .. } => v.clone(),
             Data::Time { ns, .. } => {
                 Arc::new(ns.iter().map(|v| if *v == i64::MIN { f64::NAN } else { *v as f64 / SEC as f64 }).collect())
             }
-            _ => return Arc::new(vec![f64::NAN; rows()]),
+            _ => return Arc::new(std::iter::repeat_n(f64::NAN, rows()).collect()),
         };
-        self.ordered(&values)
+        match self.order() {
+            Some(order) => Arc::new(order.iter().map(|i| values.at(*i as usize)).collect()),
+            None => values,
+        }
     }
 
     /// Every bit of a column's values in x order, if they are too large for `column`.
     fn exact(&self, i: usize) -> Option<Arc<Vec<u64>>> {
-        self.table.columns[i].exact.as_ref().map(|e| self.ordered(e))
-    }
-
-    fn ordered<T: Copy>(&self, values: &Arc<Vec<T>>) -> Arc<Vec<T>> {
-        match self.x.as_ref().and_then(|x| x.order.as_ref()) {
+        let values = self.table.columns[i].exact.as_ref()?;
+        Some(match self.order() {
             Some(order) => Arc::new(order.iter().map(|i| values[*i as usize]).collect()),
             None => values.clone(),
-        }
+        })
+    }
+
+    fn order(&self) -> Option<&Vec<u32>> {
+        self.x.as_ref()?.order.as_ref()
     }
 
     /// The rows of the files that have a column.
@@ -1612,8 +1617,9 @@ impl Doc {
         let series = &cache.series;
         match c.style {
             Style::Bits => {
-                let filled = (0..series.values.len()).filter(|row| !series.values[*row].is_nan());
-                let used = filled.fold(0, |acc, row| acc | cache.register(row));
+                let filled = series.values.iter().enumerate().filter(|(_, v)| !v.is_nan());
+                let bits = |(row, v)| cache.exact.as_ref().map_or_else(|| series::register(v), |e| e[row]);
+                let used = filled.fold(0, |acc, v| acc | bits(v));
                 // Bits that are never set would only take room.
                 let wanted = |b: &u8| match c.bits.get(b) {
                     Some(d) => d.always || used >> b & 1 == 1,
@@ -1744,7 +1750,7 @@ impl Doc {
 
     pub fn full_view(&self) -> Range {
         let Some(x) = &self.x else { return (0.0, 1.0) };
-        let ends = || (x.values.first().copied().unwrap_or(0.0), x.values.last().copied().unwrap_or(1.0));
+        let ends = || (x.values.first().unwrap_or(0.0), x.values.last().unwrap_or(1.0));
         let (lo, hi) = x.curve.as_ref().map_or_else(ends, |c| c.range);
         match hi - lo {
             d if d > 0.0 && x.sorted() => (lo, hi),
@@ -1942,11 +1948,11 @@ struct Formula<'a> {
 }
 
 impl Scope for Formula<'_> {
-    fn x(&self) -> Arc<Vec<f64>> {
+    fn x(&self) -> Arc<Numbers> {
         self.doc.x.as_ref().map(|x| x.values.clone()).unwrap_or_default()
     }
 
-    fn channel(&mut self, name: &str) -> Result<Arc<Vec<f64>>, String> {
+    fn channel(&mut self, name: &str) -> Result<Arc<Numbers>, String> {
         let d = self.doc;
         // Channels of different files have no rows in common, so the last value counts.
         let column = |c: usize| if d.is_patchy(c) { Arc::new(series::hold(&d.column(c))) } else { d.column(c) };
@@ -2080,7 +2086,7 @@ mod tests {
             assert_eq!((doc.table.rows, doc.channels.len(), doc.view), (8000, 5, new.full_view()));
             for (a, b) in doc.channels.iter().zip(&new.channels) {
                 let (Some(ca), Some(cb)) = (a.shown(), b.shown()) else { panic!("{} is hidden", a.name) };
-                let same = ca.series.values.iter().zip(&**cb.series.values).all(|(a, b)| a == b || a.is_nan());
+                let same = ca.series.values.iter().zip(cb.series.values.iter()).all(|(a, b)| a == b || a.is_nan());
                 assert!(same && ca.series.range == cb.series.range && ca.series.sparse == cb.series.sparse);
                 assert_eq!((a.style, &ca.states, ca.lanes.len()), (b.style, &cb.states, cb.lanes.len()), "{}", a.name);
                 for (a, b) in ca.lanes.iter().zip(&cb.lanes) {
@@ -2244,14 +2250,14 @@ mod tests {
     #[test]
     fn finds_the_time_axis() {
         let d = doc("id,when,v\n1,2025-01-01 00:00:00,5\n2,2025-01-01 00:00:02,6\n", "");
-        assert_eq!((x(&d).name.as_str(), &x(&d).values[..]), ("when", &[0.0, 2.0][..]));
+        assert_eq!((x(&d).name.as_str(), x(&d).values.to_vec()), ("when", vec![0.0, 2.0]));
         let d = doc("Datum;Zeit;v\n1.2.2025;23:59:59;1\n2.2.2025;00:00:01;2\n", "");
-        assert_eq!((x(&d).source, &x(&d).values[..]), (XSource::DateClock(0, 1), &[0.0, 2.0][..]));
+        assert_eq!((x(&d).source, x(&d).values.to_vec()), (XSource::DateClock(0, 1), vec![0.0, 2.0]));
         let d = doc("Zeit;v\n23:59:59;1\n00:00:01;2\n", "");
-        assert_eq!(x(&d).values[1] - x(&d).values[0], 2.0);
+        assert_eq!(x(&d).values.at(1) - x(&d).values.at(0), 2.0);
         let d = doc("timestamp,v\n1735689600000,1\n1735689600500,2\n", "");
         assert!(matches!(x(&d).kind, XKind::Time { base_ns: 1_735_689_600_000_000_000, dated: true, .. }));
-        assert_eq!(x(&d).values[1], 0.5);
+        assert_eq!(x(&d).values.at(1), 0.5);
         let d = doc("Time (ms),v\n0,1\n10,2\n", "");
         assert_eq!((x(&d).kind, x(&d).unit.as_str()), (XKind::Number, "ms"));
         // No time: the user has to choose.
@@ -2282,7 +2288,7 @@ mod tests {
         d.channels[i].source = Source::Formula("u + i".into());
         d.refresh();
         let sum = d.channels[i].shown().unwrap().series.values.clone();
-        assert_eq!((sum[0].is_nan(), sum[1], sum[2], sum[109]), (true, 0.0, 2.0, 198.0 + 90.0));
+        assert_eq!((sum.at(0).is_nan(), sum.at(1), sum.at(2), sum.at(109)), (true, 0.0, 2.0, 198.0 + 90.0));
         assert!(join(files(&[("c.csv", "")])).is_err());
     }
 
@@ -2291,13 +2297,13 @@ mod tests {
         let d = doc("when,v\n1680-01-01 00:00:00,1\n1980-01-01 00:00:00,2\n2260-12-31 00:00:00,3\n", "");
         let days = |y, m, d| crate::time::days_from_civil(y, m, d) as f64 * 86_400.0;
         let first = days(1680, 1, 1);
-        assert_eq!(x(&d).values[..], [0.0, days(1980, 1, 1) - first, days(2260, 12, 31) - first]);
+        assert_eq!(x(&d).values.to_vec(), [0.0, days(1980, 1, 1) - first, days(2260, 12, 31) - first]);
         // A sum that cannot be stored is not a valid time.
         let d = doc("Datum;Zeit;v\n2260-12-30;00:00:01;1\n2260-12-31;99999:00:00;2\n", "");
         assert_eq!(x(&d).values.len(), 1);
         // Neither is one without a date or a time.
         let d = doc("Datum;Zeit;v\n1.2.2025;10:00:00;1\n;10:00:01;2\n1.2.2025;;3\n1.2.2025;10:00:03;4\n", "");
-        assert_eq!((x(&d).source, &x(&d).values[..]), (XSource::DateClock(0, 1), &[0.0, 3.0][..]));
+        assert_eq!((x(&d).source, x(&d).values.to_vec()), (XSource::DateClock(0, 1), vec![0.0, 3.0]));
         // The base may move as far when the file is read again.
         let mut old = doc("time,v\n2260-12-31 00:00:00,1\n2260-12-31 00:00:10,1\n", "");
         let mut new = doc("time,v\n1680-01-01 00:00:00,1\n2260-12-31 00:00:00,1\n2260-12-31 00:00:10,1\n", "");
@@ -2319,7 +2325,7 @@ mod tests {
         assert!(d.channels[i].shown().unwrap().series.range == (0.0, 1.0));
         // As x, they have no place.
         let mut d = doc("a,v\n0,5\n1,9\n1e999,7\n", "x = \"a\"");
-        assert!(x(&d).sorted() && x(&d).values[..] == [0.0, 1.0] && d.view == (0.0, 1.0));
+        assert!(x(&d).sorted() && x(&d).values.to_vec() == [0.0, 1.0] && d.view == (0.0, 1.0));
         assert_eq!(find(&d, "v").shown().unwrap().series.values.len(), 2);
         d.set_x(XSource::Row);
         assert_eq!(d.view, (0.0, 2.0));
@@ -2338,7 +2344,7 @@ mod tests {
         let c = find(&d, "flags");
         let lanes = &c.shown().unwrap().lanes;
         assert_eq!(lanes.iter().map(|l| l.bit.unwrap()).collect::<Vec<_>>(), [0, 1, 63]);
-        let row = |t: f64| d.x.as_ref().unwrap().values.iter().position(|v| *v == t).unwrap();
+        let row = |t: f64| d.x.as_ref().unwrap().values.iter().position(|v| v == t).unwrap();
         assert_eq!(
             [0.0, 1.0, 2.0, 3.0].map(|t| c.register(row(t))),
             [Some(1 << 63 | 1), None, Some(3), Some(1 << 63 | 1)]
@@ -2377,8 +2383,8 @@ mod tests {
     fn sorts_rows_and_skips_invalid_times() {
         let d =
             doc("t,time,v\n0,2025-01-01 00:00:05,50\n1,,99\n2,2025-01-01 00:00:01,10\n3,2025-01-01 00:00:03,30\n", "");
-        assert_eq!(**x(&d).values, [0.0, 2.0, 4.0]);
-        assert_eq!(**d.column(2), [10.0, 30.0, 50.0]);
+        assert_eq!(x(&d).values.to_vec(), [0.0, 2.0, 4.0]);
+        assert_eq!(d.column(2).to_vec(), [10.0, 30.0, 50.0]);
         assert!(x(&d).note.as_ref().unwrap().contains("sorted"));
     }
 
@@ -2389,10 +2395,10 @@ mod tests {
         let src = "time,v\n".to_owned() + &(0..1200).map(|i| format!("{},{i}\n", at(i))).collect::<String>();
         let mut d = doc(&src, "");
         assert_eq!((x(&d).jumps.as_slice(), x(&d).turned), (&[(600.0, 600.0)][..], true));
-        assert_eq!((d.view, d.column(1)[600]), ((0.0, 1199.0), 600.0));
+        assert_eq!((d.view, d.column(1).at(600)), ((0.0, 1199.0), 600.0));
         assert!(x(&d).note.as_ref().unwrap().contains("set back by 10 min"));
         d.set_time(TimeConfig { backwards: Some(Backwards::Sort), ..Default::default() });
-        assert_eq!((x(&d).jumps.len(), d.column(1)[1]), (0, 600.0));
+        assert_eq!((x(&d).jumps.len(), d.column(1).at(1)), (0, 600.0));
         // It is saved, too.
         assert!(toml::to_string(&d.to_config("x")).unwrap().contains("backwards = \"sort\""));
     }
@@ -2582,7 +2588,7 @@ mod tests {
     fn configured_channels_and_formulas() {
         let d = doc(SOURCE, CONFIG);
         let half = find(&d, "Half").shown().unwrap();
-        assert_eq!(**half.series.values, [3.0, 10.0, 10.0]);
+        assert_eq!(half.series.values.to_vec(), [3.0, 10.0, 10.0]);
         assert_eq!(d.plots.len(), 2, "the unused plot 2 is dropped");
         assert_eq!(d.label(find(&d, "err"), 7.0), Some("Overheat"));
         let bits = find(&d, "flags").shown().unwrap();
@@ -2630,7 +2636,7 @@ mod tests {
             name = "Sum"
         "#;
         let mut d = doc(SOURCE, config);
-        assert_eq!(**find(&d, "Sum").shown().unwrap().series.values, [6.0, 12.0, 12.0]);
+        assert_eq!(find(&d, "Sum").shown().unwrap().series.values.to_vec(), [6.0, 12.0, 12.0]);
         assert!(toml::to_string(&d.to_config("x")).unwrap().contains("Spannung"));
         let uses = d.uses(0);
         d.rename(0, "U".into(), &uses);

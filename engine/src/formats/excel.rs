@@ -372,7 +372,7 @@ mod tests {
         let t = sheet(xml.as_bytes(), &book).table("Test", &Default::default()).unwrap();
         let csv::Data::Number(v) = &t.columns[1].data else { panic!() };
         assert_eq!((t.rows, t.columns.len()), (60_000, 2));
-        assert!(v.iter().enumerate().all(|(i, v)| *v == i as f64 + 0.5));
+        assert!(v.iter().enumerate().all(|(i, v)| v == i as f64 + 0.5));
     }
 
     #[test]

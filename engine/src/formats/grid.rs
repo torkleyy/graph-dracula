@@ -247,7 +247,7 @@ mod tests {
         }
         let t = g.table("Test", &Default::default()).unwrap();
         let csv::Data::Number(v) = &t.columns[1].data else { panic!() };
-        assert!((v[4].is_nan(), v[5].is_nan(), v[6], v[7]) == (true, true, 2.5, 1.5));
+        assert!((v.at(4).is_nan(), v.at(5).is_nan(), v.at(6), v.at(7)) == (true, true, 2.5, 1.5));
         assert_eq!((t.rows, t.columns[1].bad), (20, 1));
     }
 

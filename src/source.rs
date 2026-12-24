@@ -472,7 +472,7 @@ impl Feed {
         let Some(answer) = answers.into_iter().find(|a| has_rows(a)) else { return Ok(None) };
         let docs = Doc::read(&self.path.clone().into(), answer, &Open::Matching, Instant::now()).map_err(|f| f.text)?;
         let Some(doc) = docs.first() else { return Ok(None) };
-        let last = doc.x.as_ref().and_then(|x| x.values.iter().copied().reduce(f64::max));
+        let last = doc.x.as_ref().and_then(|x| x.values.iter().reduce(f64::max));
         Ok(last.and_then(|x| doc.moments((x, x))).map(|t| t.1 + 1))
     }
 
@@ -524,7 +524,7 @@ impl Feed {
             [one] => Doc::read(&input, one.to_vec(), how, start)?.swap_remove(0),
             all => Doc::join(all.iter().map(|a| (input.clone(), Ok(a.to_vec()))).collect(), how, start)?,
         };
-        let last = doc.x.as_ref().and_then(|x| x.values.iter().copied().reduce(f64::max));
+        let last = doc.x.as_ref().and_then(|x| x.values.iter().reduce(f64::max));
         if let (Some(part), Some((_, last))) = (self.fresh, last.and_then(|x| doc.moments((x, x)))) {
             // Rows that arrive late are still to come, so the next part begins right after the last one.
             self.loaded.1 = last.saturating_add(1).clamp(part.0, part.1);

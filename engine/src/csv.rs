@@ -1,6 +1,7 @@
 //! CSV loading: sniff the format from samples, then parse all columns in parallel.
 
 use crate::{
+    numbers::Numbers,
     par,
     time::{self, Stamp},
 };
@@ -123,7 +124,7 @@ pub enum Data {
     Empty,
     /// Text with too many distinct values to plot.
     Prose,
-    Number(Arc<Vec<f64>>),
+    Number(Arc<Numbers>),
     /// Nanoseconds since the epoch (or midnight); `i64::MIN` where empty.
     Time {
         ns: Arc<Vec<i64>>,
@@ -132,7 +133,7 @@ pub enum Data {
     },
     /// Indices into `labels`, NaN where empty.
     Text {
-        codes: Arc<Vec<f64>>,
+        codes: Arc<Numbers>,
         labels: Arc<Vec<String>>,
     },
 }
@@ -157,8 +158,7 @@ impl Column {
         // Dividing by 10 is exact where multiplying by 0.1 is not.
         let inverse = (1.0 / factor).round();
         let exact = (1.0 / factor - inverse).abs() < 1e-9 * inverse.abs();
-        let scaled = |v: &f64| if exact { v / inverse } else { v * factor };
-        *values = Arc::new(values.iter().map(scaled).collect());
+        *values = Arc::new(values.map(|v| if exact { v / inverse } else { v * factor }));
         self.decimals = (self.decimals as f64 - factor.abs().log10().floor()).clamp(0.0, 9.0) as u8;
         self.exact = None;
     }
@@ -883,7 +883,7 @@ fn join(parts: Vec<Buffer<'_>>, kind: Kind) -> (Data, usize, usize) {
                 }
             }
             let empty = out.iter().all(|v| v.is_nan());
-            (if empty && bad == 0 { Data::Empty } else { Data::Number(Arc::new(out)) }, bad, total)
+            (if empty && bad == 0 { Data::Empty } else { Data::Number(Arc::new(out.into())) }, bad, total)
         }
         Kind::Time(stamp, offset) => {
             let (mut out, mut bad) = (Vec::with_capacity(total), 0);
@@ -918,7 +918,7 @@ fn join(parts: Vec<Buffer<'_>>, kind: Kind) -> (Data, usize, usize) {
                 (Data::Prose, 0, total)
             } else {
                 let labels: Vec<String> = all.iter().map(|w| text(w)).collect();
-                (two_state(out, labels), 0, total)
+                (two_state(out.into(), labels), 0, total)
             }
         }
     }
@@ -932,10 +932,10 @@ fn is_switch(on: &str, off: &str) -> bool {
 }
 
 /// Gives on/off style words the values 1 and 0, whichever came first in the file.
-pub fn two_state(mut codes: Vec<f64>, mut labels: Vec<String>) -> Data {
+pub fn two_state(mut codes: Numbers, mut labels: Vec<String>) -> Data {
     if labels.len() == 2 && is_switch(&labels[0], &labels[1]) {
         labels.swap(0, 1);
-        codes.iter_mut().for_each(|c| *c = 1.0 - *c);
+        codes = codes.map(|c| 1.0 - c);
     }
     Data::Text { codes: Arc::new(codes), labels: Arc::new(labels) }
 }
@@ -1094,7 +1094,7 @@ impl Table {
                         decimals = decimals.max(crate::formats::decimals(&v, false));
                     }
                     (rows, wrong) = (Some(v.len()), bad);
-                    Data::Number(Arc::new(v))
+                    Data::Number(Arc::new(v.into()))
                 }
                 (Data::Time { stamp, offset, .. }, Buffer::Time { v, bad, .. }) => {
                     (rows, wrong) = (Some(v.len()), bad);
@@ -1137,10 +1137,10 @@ impl Table {
     pub fn extend(&mut self, more: Table) {
         for (c, new) in self.columns.iter_mut().zip(more.columns) {
             match (&mut c.data, new.data) {
-                (Data::Number(v), Data::Number(new)) => Arc::make_mut(v).extend_from_slice(&new),
+                (Data::Number(v), Data::Number(new)) => Arc::make_mut(v).extend(new.iter()),
                 (Data::Time { ns, .. }, Data::Time { ns: new, .. }) => Arc::make_mut(ns).extend_from_slice(&new),
                 (Data::Text { codes, labels }, Data::Text { codes: new, labels: words }) => {
-                    Arc::make_mut(codes).extend_from_slice(&new);
+                    Arc::make_mut(codes).extend(new.iter());
                     if !words.is_empty() {
                         Arc::make_mut(labels).extend(words.iter().cloned());
                     }

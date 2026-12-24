@@ -543,7 +543,7 @@ mod tests {
     fn all(t: &Table) -> Vec<(String, Vec<f64>)> {
         let values = |d: &Data| match d {
             Data::Number(v) | Data::Text { codes: v, .. } => {
-                v.iter().map(|v| if v.is_nan() { -1.0 } else { *v }).collect()
+                v.iter().map(|v| if v.is_nan() { -1.0 } else { v }).collect()
             }
             Data::Time { ns, .. } => ns.iter().map(|v| (*v / crate::time::SEC) as f64).collect(),
             _ => vec![],

@@ -416,7 +416,7 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     if env.touch {
         // It may be from before the file changed.
         st.touch.pin = st.touch.pin.filter(|row| *row < map.x.len());
-        let at = |row: usize| x0 + map.px(map.x[row]) as f32 / ppp;
+        let at = |row: usize| x0 + map.px(map.x.at(row)) as f32 / ppp;
         touch::place(st, at, |pos| nearest_row(doc, &map, &rects, pos, x0, ppp));
         st.row = st.touch.pin.filter(|_| !env.clean);
     }
@@ -431,8 +431,8 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let focus = st.focus.take();
     // A pill with the time covers labels of the x axis.
     let pill = st.row.zip(doc.x.as_ref()).map(|(row, x)| {
-        let half = pill_size(&time_text(ui.painter(), x, map.x[row], Color32::WHITE), env).x / 2.0;
-        (x0 + map.px(map.x[row]) as f32 / ppp, half)
+        let half = pill_size(&time_text(ui.painter(), x, map.x.at(row), Color32::WHITE), env).x / 2.0;
+        (x0 + map.px(map.x.at(row)) as f32 / ppp, half)
     });
     let pill = pill.map(|(x, half)| (pill_center(x, half, full, env), half));
     paint_x_axis(doc, ui, env, &rects, x_axis, full, pill);
@@ -854,7 +854,7 @@ fn nearest_row(doc: &Doc, map: &XMap, rects: &[PlotRects], pos: Pos2, x0: f32, p
                 continue;
             }
             for i in rows {
-                let (dx, dy) = away(map.x[i], cache.series.values[i]);
+                let (dx, dy) = away(map.x.at(i), cache.series.values.at(i));
                 if dx.hypot(dy) < best.0 {
                     best = (dx.hypot(dy), Some(i));
                 }
@@ -1325,7 +1325,7 @@ fn paint_cursor(
     let (row, x, last) = (st.row?, doc.x.as_ref()?, rects.last()?);
     let theme = env.theme;
     let painter = inner.painter();
-    let at = map.x[row];
+    let at = map.x.at(row);
     let sx = last.area.left() + map.px(at) as f32 / ppp;
     if !last.area.x_range().expand(1.0).contains(sx) {
         return None;
