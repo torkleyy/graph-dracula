@@ -1626,6 +1626,21 @@ mod tests {
     }
 
     #[test]
+    fn a_swipe_on_a_y_axis_moves_only_that_axis() {
+        // With plots to scroll and without.
+        for plots in [8, 1] {
+            let mut r = Rig::phone(plots);
+            let (view, y) = (r.doc.view, r.y());
+            r.swipe(pos2(20.0, SPOT.y), vec2(10.0, 40.0));
+            r.frames(60);
+            let moved = r.y();
+            assert!(moved.0 > y.0 && near((moved.0 - y.0, moved.1 - y.0), (moved.1 - y.1, moved.1 - y.0)), "{moved:?}");
+            assert!(r.doc.view == view && r.st.touch.scroll == 0.0);
+            assert!(r.doc.plots.iter().skip(1).all(|p| !p.axes[0].manual));
+        }
+    }
+
+    #[test]
     fn two_fingers_zoom_x_or_y_around_them() {
         let mut r = Rig::phone(2);
         let (full, y) = (r.doc.full_view(), r.y());
