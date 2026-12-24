@@ -463,10 +463,11 @@ impl App {
                 && let Some(more) = stream.lines.more(&doc.table)
             {
                 tab.plots.land(doc);
-                if !doc.grow(more) {
+                if !doc.grow(more) || doc.looks_different() {
                     stream.lines.start_over();
                 }
             }
+            let whole = stream.lines.is_stale();
             if stream.lines.is_stale() {
                 // The channels must not change under an open editor or a dragged name.
                 stream.behind = !tab.plots.names.is_idle();
@@ -484,7 +485,8 @@ impl App {
                     Err(e) => tab.body = Body::Failed(e),
                 }
             }
-            stream.shown(start.elapsed(), on);
+            // If all has to be read each time, that should not happen as often.
+            stream.shown(start.elapsed() * if whole { 3 } else { 1 }, on);
         }
     }
 
@@ -707,6 +709,7 @@ impl App {
         let precious = |t: &Tab| t.stream.as_ref().is_some_and(|s| s.lines.unsaved() > PRECIOUS);
         // Nobody is there to answer a scripted run.
         let asks = !cfg!(feature = "script") && self.tabs.iter().any(precious);
+        crate::quit::ask_first(asks);
         if asks && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leaving = Some(Leaving::App);
@@ -1243,11 +1246,14 @@ impl App {
         if let Some(c) = apply {
             // The format may be part of the config, so read the file again if it differs.
             if c.csv == doc.config.csv {
-                doc.apply(c);
+                doc.choose(c);
             } else {
                 let how = c.path.map_or(Open::Automatic, Open::Config);
                 if tab.stream.is_some() {
                     tab.read_stream(&how);
+                    if let Body::Ready(doc) = &mut tab.body {
+                        doc.choose(doc.config.clone());
+                    }
                 } else {
                     tab.body = Body::Loading(Instant::now(), tab.load(ui.ctx(), how, false));
                 }

@@ -178,8 +178,12 @@ impl Link {
         if lines.is_empty() || self.stopped() {
             return;
         }
-        self.queue.lock().unwrap().push_back((now(), lines));
-        if !self.told.swap(true, Relaxed) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.push_back((now(), lines));
+        // This changes along with the queue, or a wake-up could get lost.
+        let told = self.told.swap(true, Relaxed);
+        drop(queue);
+        if !told {
             self.ctx.request_repaint();
         }
     }
@@ -197,7 +201,8 @@ impl Link {
                     self.bytes.fetch_add(n as u64, Relaxed);
                     self.deliver(lines.feed(&buffer[..n]));
                 }
-                Err(e) if is_pause(&e) => {}
+                // With TCP, this also is how the system says that the other side is gone. Windows has another way.
+                Err(e) if is_pause(&e) && (lines.serial || cfg!(windows) || e.kind() != ErrorKind::TimedOut) => {}
                 Err(e) => return explain(&e),
             }
         }
@@ -210,7 +215,7 @@ impl Link {
         for address in to.to_socket_addrs().into_iter().flatten() {
             match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
                 Ok(s) => {
-                    let _ = s.set_read_timeout(Some(PATIENCE));
+                    watch_over(&s);
                     self.set(State::Open(format!("Connected to {to}")));
                     return self.pump(s, Cutter::default());
                 }
@@ -235,7 +240,7 @@ impl Link {
             });
             for (client, _) in sockets.iter().filter_map(|s| s.accept().ok()) {
                 let _ = client.set_nonblocking(false);
-                let _ = client.set_read_timeout(Some(PATIENCE));
+                watch_over(&client);
                 let (link, count) = (self.clone(), count.clone());
                 count.fetch_add(1, Relaxed);
                 thread::spawn(move || {
@@ -297,7 +302,7 @@ impl Link {
         match port {
             Ok(port) => {
                 self.set(State::Open(format!("Connected to {} at {baud} baud", short(name))));
-                let why = self.pump(port, Cutter { cut: true, ..Default::default() });
+                let why = self.pump(port, Cutter { serial: true, cut: true, ..Default::default() });
                 if why.is_empty() { why } else { format!("{} is gone", short(name)) }
             }
             Err(e) if matches!(e.kind(), serialport::ErrorKind::Io(ErrorKind::NotFound)) => {
@@ -326,6 +331,16 @@ impl Link {
                 thread::sleep(Duration::from_millis(50));
             }
         }
+    }
+}
+
+/// Makes a connection end when the other side is gone without a word, as after a power cut.
+fn watch_over(socket: &TcpStream) {
+    let _ = socket.set_read_timeout(Some(PATIENCE));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let often = socket2::TcpKeepalive::new().with_time(PATIENCE * 30).with_interval(PATIENCE * 10);
+        let _ = socket2::SockRef::from(socket).set_tcp_keepalive(&often);
     }
 }
 
@@ -365,6 +380,7 @@ fn without_number(error: &str) -> String {
 #[derive(Default)]
 struct Cutter {
     rest: Vec<u8>,
+    serial: bool,
     /// The first line may lack its beginning.
     cut: bool,
 }
@@ -392,6 +408,10 @@ impl Cutter {
     /// The last line, if it has no line break.
     fn end(&mut self) -> Vec<u8> {
         let mut last = std::mem::take(&mut self.rest);
+        if self.serial {
+            // The plug was pulled in the middle of a number.
+            last.clear();
+        }
         if !last.is_empty() {
             last.push(b'\n');
         }
@@ -448,7 +468,6 @@ impl Stream {
     }
 
     fn take(&mut self, most: usize) -> bool {
-        self.link.told.store(false, Relaxed);
         let (mut some, mut size) = (Vec::new(), 0);
         let mut queue = self.link.queue.lock().unwrap();
         while size < most
@@ -458,10 +477,10 @@ impl Stream {
             some.push(lines);
         }
         let more = !queue.is_empty();
+        self.link.told.store(more, Relaxed);
         drop(queue);
         some.iter().for_each(|(at, lines)| self.lines.push(*at, lines));
         if more {
-            self.link.told.store(true, Relaxed);
             self.link.ctx.request_repaint();
         }
         !some.is_empty()
@@ -557,6 +576,7 @@ mod tests {
 
     #[test]
     fn lines_are_put_together() {
+        assert!(Cutter { rest: b"21.5,4".to_vec(), serial: true, cut: false }.end().is_empty());
         let mut c = Cutter { cut: true, ..Default::default() };
         let mut fed = |s: &str| String::from_utf8(c.feed(s.as_bytes())).unwrap();
         assert_eq!([fed("3.5"), fed(",4\r"), fed("\n21."), fed("5,4\n2")], ["", "", "\n", "21.5,4\n"]);
@@ -582,6 +602,36 @@ mod tests {
 
     fn free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Whenever something waits, the window has been told to come and get it.
+    #[test]
+    fn no_wake_up_gets_lost() {
+        let mut s = Stream::open(Address::Udp(free_port()), String::new(), &egui::Context::default());
+        s.stop();
+        let link = Arc::new(Link {
+            ctx: egui::Context::default(),
+            queue: Mutex::default(),
+            state: Mutex::new(State::Open(String::new())),
+            bytes: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            told: AtomicBool::new(false),
+        });
+        s.link = link.clone();
+        let (sender, done) = (link.clone(), Arc::new(AtomicBool::new(false)));
+        let ended = done.clone();
+        let sending = thread::spawn(move || {
+            (0..50_000).for_each(|_| sender.deliver(b"1\n".to_vec()));
+            ended.store(true, Relaxed);
+        });
+        while !done.load(Relaxed) {
+            s.take(4);
+            let queue = link.queue.lock().unwrap();
+            assert_eq!(link.told.load(Relaxed), !queue.is_empty());
+        }
+        sending.join().unwrap();
+        s.take(usize::MAX);
+        assert_eq!(s.lines.table().unwrap().rows, 50_000);
     }
 
     #[test]

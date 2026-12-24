@@ -128,8 +128,9 @@ The x axis is the time in the rows, if there is one with a date or that only ris
 arrived. The view goes along with the latest rows until you move away from them; **Latest** in the top bar goes back.
 Zooming keeps them in view.
 
-All rows stay in memory until you close the tab. **Live › Save the rows as CSV …** in the top bar writes them to a file.
-Lines without values, such as a greeting, are left out. A lost connection is opened again as soon as possible.
+All rows stay in memory until you close the tab, which asks first if more than a minute of them is not saved.
+**Live › Save the rows as CSV …** in the top bar writes them to a file. Lines without values, such as a greeting, are left
+out. A lost connection is opened again as soon as possible.
 
 Anyone in your network can send to a port that waits for TCP or UDP, as long as the tab is open.
 

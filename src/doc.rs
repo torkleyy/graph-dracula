@@ -297,6 +297,10 @@ pub struct Doc {
     pub end: Option<End>,
     /// The user has chosen the x axis.
     chose_x: bool,
+    /// The user has chosen the config, or none.
+    chose_config: bool,
+    /// How many rows there were when the plots were laid out, and what each column looked like.
+    laid_out: (usize, Vec<Look>),
     pub messages: Vec<String>,
     /// What is good to know, but no problem.
     pub remarks: Vec<String>,
@@ -480,12 +484,41 @@ fn merge(groups: &mut Vec<Group>, most: usize, limit: f64) {
 type NamedChannel = (Option<String>, Channel);
 
 /// How the user arranged the channels of a file.
+/// What decides how a column is shown: whether its value has changed yet, and 0 for states, 1 for bits, 2 for steps and
+/// 3 for lines.
+type Look = (bool, u8);
+
 pub struct Arrangement {
     config: Config,
     /// The channels and plots, if they differ from what `config` says.
     edited: Option<(Vec<NamedChannel>, Vec<Plot>)>,
     x: Option<Vec<String>>,
     time: TimeConfig,
+}
+
+impl Arrangement {
+    /// Follows columns that had only numbers, and have names now.
+    fn rename(&mut self, old: &[String], new: &[String]) {
+        let numbered = |(i, name): (usize, &String)| name == &format!("Column {}", i + 1) || name == &new[i];
+        if old == new || old.len() != new.len() || !old.iter().enumerate().all(numbered) {
+            return;
+        }
+        let renamed = |name: &String| old.iter().position(|o| o == name).map_or(name, |i| &new[i]).clone();
+        for name in self.x.iter_mut().flatten() {
+            *name = renamed(name);
+        }
+        for (column, c) in self.edited.iter_mut().flat_map(|e| &mut e.0) {
+            if let Some(name) = column {
+                *name = renamed(name);
+                c.name = renamed(&c.name);
+            }
+            if let Source::Formula(f) = &mut c.source {
+                for (old, new) in old.iter().zip(new) {
+                    *f = f.replace(&format!("\"{old}\""), &format!("\"{new}\""));
+                }
+            }
+        }
+    }
 }
 
 /// Why a file did not open.
@@ -720,7 +753,9 @@ impl Doc {
         let mut kept = old.map(Self::arrangement);
         let config = match (&kept, old) {
             // With other columns, another config may match.
-            (Some(a), Some(d)) if a.edited.is_some() || a.config != Config::default() || d.columns == names => {
+            (Some(a), Some(d))
+                if a.edited.is_some() || a.config != Config::default() || d.chose_config || d.columns == names =>
+            {
                 a.config.clone()
             }
             _ => how.config(&configs, &file, &names)?,
@@ -735,8 +770,10 @@ impl Doc {
         if let (Some(a), Some(old)) = (&mut kept, old) {
             // With more rows, another column may turn out to be the time.
             a.x = a.x.take().filter(|_| old.chose_x);
+            a.rename(&old.columns, &names);
             doc.restore(a);
             doc.resume(old);
+            (doc.chose_x, doc.chose_config) = (old.chose_x, old.chose_config);
         }
         doc.messages.extend(messages);
         Ok(Some(doc))
@@ -774,6 +811,8 @@ impl Doc {
             live,
             end: None,
             chose_x: false,
+            chose_config: false,
+            laid_out: Default::default(),
             messages: Vec::new(),
             remarks: Vec::new(),
             load_time: Duration::ZERO,
@@ -841,12 +880,35 @@ impl Doc {
         build_x(&self.table, &self.stats, source, &self.time, if received { Zone::Local } else { Zone::UTC })
     }
 
+    fn looks(&self) -> Vec<Look> {
+        let kind = |style: Style| match style {
+            Style::State | Style::Events => 0,
+            Style::Bits => 1,
+            Style::Step => 2,
+            Style::Line => 3,
+        };
+        (0..self.columns.len()).map(|i| (self.stats[i].changes > 0, kind(self.auto_style(i)))).collect()
+    }
+
+    /// Whether a column would be shown in another way now: it is not constant any more, or has more values than before.
+    pub fn looks_different(&self) -> bool {
+        let now = self.looks();
+        now.iter().zip(&self.laid_out.1).any(|(now, was)| now.0 && !was.0 && !self.live || now.1 > was.1)
+    }
+
+    /// Takes over a config that the user has chosen.
+    pub fn choose(&mut self, config: Config) {
+        self.apply(config);
+        self.chose_config = true;
+    }
+
     /// Adds the rows that were appended to the file. False if it has to be read as a whole.
     pub fn append(&mut self, lines: &[u8], end: End) -> bool {
         let more = self.table.more(lines, self.table.columns.len(), &self.config.csv);
-        // The messages count the cells that do not fit.
-        let good = more.filter(|m| m.columns.iter().all(|c| c.bad == 0));
-        let done = good.is_some_and(|m| m.rows == 0 || self.grow(m));
+        // The messages count the cells that do not fit. And with twice as many rows, all may look different.
+        let few = |m: &Table| self.table.rows + m.rows >= 2 * self.laid_out.0;
+        let good = more.filter(|m| m.columns.iter().all(|c| c.bad == 0) && !few(m));
+        let done = good.is_some_and(|m| m.rows == 0 || self.grow(m) && !self.looks_different());
         self.end = done.then_some(end);
         done
     }
@@ -907,6 +969,9 @@ impl Doc {
             None => Arc::make_mut(&mut x.values).extend(new),
         }
         x.step = median_step(&x.values);
+        if let (XKind::Number, XSource::Column(i)) = (x.kind, x.source) {
+            x.decimals = self.table.columns[i].decimals;
+        }
         for (i, cache) in caches.into_iter().enumerate() {
             let (Some(mut cache), Some(column)) = (cache, self.channels[i].column()) else { continue };
             let exact = self.exact(column).filter(|_| self.channels[i].style == Style::Bits);
@@ -1121,6 +1186,7 @@ impl Doc {
     fn layout(&mut self) {
         self.arrange_plots();
         self.untouched = (self.channels.iter().map(Channel::without_values).collect(), self.plots.clone());
+        self.laid_out = (self.table.rows, self.looks());
     }
 
     fn arrange_plots(&mut self) {
@@ -2048,6 +2114,91 @@ mod tests {
                 Some(view) => assert!(doc.view == view && !doc.follows()),
             }
         }
+    }
+
+    #[test]
+    fn a_late_header_keeps_the_changes() {
+        let row = |i: usize| format!("{},{}\n", 21 + i % 3, 40 + i % 5);
+        let lines: Vec<String> = (0..20).map(row).chain(["temp,hum\n".into()]).chain((0..20).map(row)).collect();
+        let mut n = 0;
+        let (doc, ..) = streamed(&lines, 1, &Open::Automatic, |d| {
+            n += 1;
+            if n == 10 {
+                d.channels[0].unit = "°C".into();
+                d.channels[1].name = "Humidity".into();
+                let i = d.add_computed();
+                d.channels[i].source = Source::Formula("\"Column 1\" * 2".into());
+                d.refresh();
+            }
+        });
+        let shown: Vec<_> = doc.channels.iter().filter(|c| c.shown().is_some()).collect();
+        let names: Vec<_> = shown.iter().map(|c| (c.name.as_str(), c.unit.as_str())).collect();
+        assert_eq!((names[0], names[1].0, shown.len()), (("temp", "°C"), "Humidity", 3));
+        assert_eq!(shown[2].at(39), 2.0 * shown[0].at(39));
+    }
+
+    #[test]
+    fn choices_outlast_a_new_layout() {
+        let dir = std::env::temp_dir().join(format!("graph-dracula-choices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("c.toml");
+        std::fs::write(&config, "name = \"C\"\n[[channel]]\ncolumn = \"a\"\nname = \"A\"").unwrap();
+        let line = |i: usize| format!("{{\"a\":{i}{}}}\n", if i < 5 { "" } else { ",\"b\":1" });
+        let lines: Vec<String> = (0..10).map(line).collect();
+        let mut n = 0;
+        let (doc, ..) = streamed(&lines, 1, &Open::Config(config), |d| {
+            n += 1;
+            if n == 3 {
+                assert_eq!(d.config.name, "C");
+                d.choose(Config::default());
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(doc.config == Config::default() && doc.columns.len() == 3);
+
+        let lines: Vec<String> = (0..20).map(|i| format!("millis:{},temp:{}\n", i % 12 * 100, i % 5)).collect();
+        let mut n = 0;
+        let (doc, ..) = streamed(&lines, 1, &Open::Automatic, |d| {
+            n += 1;
+            if n == 1 {
+                d.set_x(XSource::Column(0));
+            }
+        });
+        assert_eq!(x(&doc).name, "millis");
+    }
+
+    #[test]
+    fn a_file_that_grows_looks_like_a_whole_one() {
+        let row = |i: usize| {
+            let late = if i < 6000 { 0 } else { i % 90 };
+            format!("{}.{},{},{},{late}\n", i / 4, i % 4 * 25, if i < 5 { 0 } else { i * 37 % 500 }, i / 300)
+        };
+        let text = |rows: usize| "s,power,soc,fan\n".to_owned() + &(0..rows).map(row).collect::<String>();
+        let (mut grown, mut whole) = (doc(&text(5), ""), 0);
+        for at in (5..9000).step_by(5) {
+            let lines: String = (at..at + 5).map(row).collect();
+            let end = End::of(lines.as_bytes()).unwrap();
+            if !grown.append(lines.as_bytes(), end) {
+                (grown, whole) = (doc(&text(at + 5), ""), whole + 1);
+            }
+        }
+        let new = doc(&text(9000), "");
+        let look = |d: &Doc| -> Vec<_> {
+            d.channels.iter().map(|c| (c.name.clone(), c.style, c.visible, d.file_decimals(c))).collect()
+        };
+        assert_eq!((look(&grown), x(&grown).decimals), (look(&new), x(&new).decimals));
+        assert!(whole < 16, "{whole}");
+    }
+
+    #[test]
+    fn scaled_columns_keep_their_decimals() {
+        let mut d = doc("n,temp_FP10\n1,215\n2,216\n3,214\n4,219\n", "csv = { scale = { \"*_FP10\" = 0.1 } }");
+        let was = d.table.columns[1].decimals;
+        for i in 5..12 {
+            let more = d.table.more(format!("{i},21{}\n", i % 7).as_bytes(), 2, &d.config.csv.clone()).unwrap();
+            assert!(d.grow(more));
+        }
+        assert_eq!((d.table.columns[1].decimals, d.table.rows), (was, 11));
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod icon;
 mod limits;
 mod names;
 mod plots;
+mod quit;
 #[cfg(not(target_arch = "wasm32"))]
 mod report;
 #[cfg(feature = "script")]

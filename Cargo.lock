@@ -1002,11 +1002,14 @@ dependencies = [
  "eframe",
  "engine",
  "js-sys",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "rfd",
  "rustls",
  "rustls-native-certs",
  "serde",
  "serialport",
+ "socket2",
  "sys-locale",
  "toml",
  "ureq",
@@ -2591,6 +2594,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

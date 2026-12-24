@@ -432,7 +432,7 @@ struct Layout {
     hex: Vec<bool>,
 }
 
-fn is_stamp(f: &[u8]) -> bool {
+pub fn is_stamp(f: &[u8]) -> bool {
     f.first().is_some_and(u8::is_ascii_alphanumeric) && f.len() >= 4 && time::detect(&[f]).is_some()
 }
 
@@ -445,6 +445,15 @@ struct Records<'a> {
     rows: Vec<(usize, Vec<&'a [u8]>)>,
     width: usize,
     score: f64,
+}
+
+/// The cells of a single line.
+pub fn cells(line: &[u8], delimiter: u8) -> Vec<&[u8]> {
+    let mut cells = Vec::new();
+    if !line.is_empty() {
+        Reader { data: line, pos: 0, delimiter, lines: true }.record(&mut cells);
+    }
+    cells
 }
 
 fn records(data: &[u8], delimiter: u8, lines: bool, limit: usize) -> Records<'_> {
@@ -606,11 +615,15 @@ fn sniff(data: &[u8], overrides: &Overrides, encoding: &'static str) -> Result<(
     let head_row = &rows[first].1;
     let mut votes = 0i32;
     for (c, cell) in head_row.iter().enumerate() {
-        if typed_below.get(c) == Some(&true) && !cell.is_empty() {
+        // A device sends `nan` for a sensor that fails, even in the first line.
+        let missing = cell.is_empty() || overrides.lines && is_null(cell);
+        if typed_below.get(c) == Some(&true) && !missing {
             votes += if is_typed(cell, decimal) { -1 } else { 1 };
         }
     }
-    let has_header = overrides.header.unwrap_or(votes > 0 || (votes == 0 && typed_cells(head_row) == 0));
+    let nameless = overrides.lines && head_row.iter().all(|c| is_null(c));
+    let named = votes > 0 || (votes == 0 && typed_cells(head_row) == 0);
+    let has_header = overrides.header.unwrap_or(named && !nameless);
 
     let mut names = vec![String::new(); width];
     let mut body_at = first;
@@ -911,12 +924,16 @@ fn join(parts: Vec<Buffer<'_>>, kind: Kind) -> (Data, usize, usize) {
     }
 }
 
-/// Gives on/off style words the values 1 and 0, whichever came first in the file.
-pub fn two_state(mut codes: Vec<f64>, mut labels: Vec<String>) -> Data {
+fn is_switch(on: &str, off: &str) -> bool {
     const OFF: [&str; 7] = ["false", "off", "no", "inactive", "closed", "low", "nein"];
     const ON: [&str; 7] = ["true", "on", "yes", "active", "open", "high", "ja"];
-    let has = |set: &[&str], s: &String| set.iter().any(|w| s.eq_ignore_ascii_case(w));
-    if labels.len() == 2 && has(&ON, &labels[0]) && has(&OFF, &labels[1]) {
+    let has = |set: &[&str], s: &str| set.iter().any(|w| s.eq_ignore_ascii_case(w));
+    has(&ON, on) && has(&OFF, off)
+}
+
+/// Gives on/off style words the values 1 and 0, whichever came first in the file.
+pub fn two_state(mut codes: Vec<f64>, mut labels: Vec<String>) -> Data {
+    if labels.len() == 2 && is_switch(&labels[0], &labels[1]) {
         labels.swap(0, 1);
         codes.iter_mut().for_each(|c| *c = 1.0 - *c);
     }
@@ -1085,8 +1102,9 @@ impl Table {
                 }
                 (Data::Text { labels, .. }, Buffer::Text { v, words, .. }) => {
                     let (codes, new) = codes(labels, &words);
-                    // The second label may be the “on” of an “off”, and with too many they are no labels.
-                    if !new.is_empty() && (labels.len() < 2 || labels.len() + new.len() > MAX_LABELS) {
+                    // “on” and “off” have their own order, but only by themselves. With too many they are no labels.
+                    let ordered = labels.len() < 2 || is_switch(&labels[1], &labels[0]);
+                    if !new.is_empty() && (ordered || labels.len() + new.len() > MAX_LABELS) {
                         return None;
                     }
                     rows = Some(v.len());
@@ -1108,6 +1126,10 @@ impl Table {
             out.push(Column { name: c.name.clone(), unit: None, data, decimals, bad: wrong, hex: false, exact });
         }
         overrides.scale(&mut out);
+        // Those of scaled columns are known already, and must not be moved again.
+        for (new, c) in out.iter_mut().zip(&self.columns).filter(|(_, c)| overrides.factor(&c.name).is_some()) {
+            new.decimals = c.decimals;
+        }
         Some(Table { format: None, source: "", columns: out, rows: rows?, notes: Vec::new() })
     }
 

@@ -4,7 +4,7 @@
 //! the table, and whenever they show that it looks different, the text is read as a whole again.
 
 use crate::{
-    csv::{self, Column, Data, Overrides, Table, is_null, is_typed, number},
+    csv::{self, Column, Data, Overrides, Table, cells, is_null, is_stamp, is_typed, number},
     formats,
     time::{Order, SEC, Stamp, fields},
 };
@@ -12,13 +12,30 @@ use std::{collections::HashMap, io, sync::Arc};
 
 /// The column with the times at which the rows arrived, which is the last one of the table.
 const RECEIVED: &str = "Received";
-/// After this many rows, what the columns are is settled unless a value does not fit. Before, it is looked at again
-/// each time that there are twice as many.
-const SETTLED: usize = 4096;
 /// After this many lines with values it is settled whether they come with names.
 const DECIDED: usize = 64;
-/// More names than this are no columns.
+/// A line with more values than this is none, and neither is something longer than the other the name of a column.
 const MOST_COLUMNS: usize = 1000;
+const LONGEST_NAME: usize = 200;
+/// The lines that are kept to look at them again, as long as it is not settled whether they come with names.
+const RECENT: usize = 1000;
+/// How the lines begin that each ESP32 and ESP8266 sends when it starts. Some look like values with names.
+const BOOT: [&[u8]; 14] = [
+    b"ets ",
+    b"ESP-ROM:",
+    b"rst:0x",
+    b"configsip:",
+    b"SPIWP:",
+    b"clk_drv:",
+    b"mode:DIO",
+    b"mode:QIO",
+    b"mode:DOUT",
+    b"mode:QOUT",
+    b"load:0x",
+    b"load 0x",
+    b"entry 0x",
+    b"Saved PC:",
+];
 /// Lines that arrive together are spread over the time since the last ones, if that is no more than this.
 const TOGETHER: i64 = SEC / 10;
 
@@ -31,11 +48,75 @@ enum Form {
     Named,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Values {
+    Numbers,
+    Times,
+    Others,
+}
+
+/// What the rows have in common, to tell them from messages.
+struct Shape {
+    delimiter: u8,
+    decimal: u8,
+    header: bool,
+    /// What each column has.
+    columns: Vec<Values>,
+}
+
+impl Shape {
+    fn has_values(&self) -> bool {
+        self.columns.iter().any(|c| *c != Values::Others)
+    }
+
+    /// Whether a line has a name for each column.
+    fn names(&self, line: &[u8]) -> bool {
+        let is_name = |c: &&[u8]| !is_null(c) && !is_typed(c, b'.') && !is_typed(c, b',');
+        let cells = if self.columns.len() == 1 { vec![line.trim_ascii()] } else { cells(line, self.delimiter) };
+        cells.len() == self.columns.len() && cells.iter().all(is_name)
+    }
+
+    /// Whether a line is a row: not every number in it may be something else.
+    fn fits(&self, line: &[u8]) -> bool {
+        let columns = self.columns.len();
+        let values = |cells: &mut dyn Iterator<Item = &[u8]>| {
+            let mut empty = true;
+            for (cell, column) in cells.zip(&self.columns) {
+                let fits = match column {
+                    Values::Numbers => number(cell, self.decimal).is_some(),
+                    Values::Times => is_stamp(cell),
+                    Values::Others => continue,
+                };
+                if fits {
+                    return true;
+                }
+                empty &= is_null(cell);
+            }
+            empty
+        };
+        if self.delimiter == b' ' && columns > 1 {
+            // Messages are separated by spaces, too, but hardly into as many pieces.
+            let cells = cells(line, b' ');
+            return cells.len() == columns && values(&mut cells.into_iter());
+        }
+        if columns > 1 && !line.contains(&self.delimiter) {
+            return false;
+        }
+        if columns == 1 || line.contains(&b'"') {
+            let cells = if columns == 1 { vec![line.trim_ascii()] } else { cells(line, self.delimiter) };
+            return values(&mut cells.into_iter());
+        }
+        values(&mut line.split(|b| *b == self.delimiter).map(<[u8]>::trim_ascii))
+    }
+}
+
 pub struct Lines {
     how: Overrides,
     form: Form,
     /// Lines that had values with names and without, as long as that is not decided.
     votes: (usize, usize),
+    /// The last lines for just as long.
+    recent: Vec<(i64, Vec<u8>)>,
     text: Vec<u8>,
     /// When each line arrived, in nanoseconds of UTC.
     received: Vec<i64>,
@@ -46,8 +127,16 @@ pub struct Lines {
     columns: HashMap<Vec<u8>, usize>,
     /// The lines above the first row. A device that restarts sends them again.
     head: Vec<Vec<u8>>,
-    /// The separator and number of columns, and the decimal separator if there is only one column, of numbers.
-    shape: Option<(u8, usize, Option<u8>)>,
+    shape: Option<Shape>,
+    /// There are rows from before the shape was known.
+    unchecked: bool,
+    /// Lines that do not have the shape, how many of them have values, and how many of those it takes to doubt the shape
+    /// instead of them.
+    misfits: Vec<(i64, Vec<u8>)>,
+    strange: usize,
+    doubt: usize,
+    /// What looked like a header is a value, as it came again and again.
+    headless: bool,
     /// There are numbers, but no line has said yet what they are.
     unnamed: bool,
     /// The bytes and lines that the table has.
@@ -57,6 +146,8 @@ pub struct Lines {
     look: usize,
     /// How many lines were left out as they are no rows, and the last one of them.
     pub odd: (usize, String),
+    /// How many of them were no text.
+    garbled: usize,
     /// How many lines there were when they were saved.
     saved: usize,
 }
@@ -67,6 +158,7 @@ impl Default for Lines {
             how: Overrides { lines: true, ..Default::default() },
             form: Form::Unknown,
             votes: (0, 0),
+            recent: Vec::new(),
             text: Vec::new(),
             received: Vec::new(),
             last: i64::MIN,
@@ -74,11 +166,17 @@ impl Default for Lines {
             columns: HashMap::new(),
             head: Vec::new(),
             shape: None,
+            unchecked: false,
+            misfits: Vec::new(),
+            strange: 0,
+            doubt: 0,
+            headless: false,
             unnamed: false,
             read: (0, 0),
             anew: true,
             look: 0,
             odd: Default::default(),
+            garbled: 0,
             saved: 0,
         }
     }
@@ -108,14 +206,15 @@ impl Lines {
     }
 
     fn line(&mut self, at: i64, line: &[u8]) {
-        if is_garbled(line) {
+        let wide = || b",;\t |".iter().any(|d| line.iter().filter(|b| *b == d).count() >= MOST_COLUMNS);
+        if is_garbled(line) || BOOT.iter().any(|b| line.starts_with(b)) || line.len() > MOST_COLUMNS && wide() {
+            self.garbled += 1;
             return self.leave_out(line);
         }
-        let mut values = Vec::new();
         let open = self.votes.0 + self.votes.1 < DECIDED;
-        let named = (open || self.form == Form::Named)
-            && named(line, &mut |name, value| values.push((name.to_vec(), value.to_vec())));
+        let values = if open || self.form == Form::Named { values(line) } else { None };
         if open {
+            let named = values.is_some();
             self.votes.0 += named as usize;
             self.votes.1 += (!named && is_row(line)) as usize;
             let form = match self.votes {
@@ -124,15 +223,30 @@ impl Lines {
                 _ => self.form,
             };
             if form != self.form {
-                // What came before was only a greeting.
-                self.clear();
                 self.form = form;
+                self.clear();
+                self.odd.0 = self.garbled;
+                for (at, line) in std::mem::take(&mut self.recent) {
+                    self.add(at, &line, self::values(&line));
+                    self.recent.push((at, line));
+                }
             }
+            if self.recent.len() == RECENT {
+                self.recent.drain(..RECENT / 2);
+            }
+            self.recent.push((at, line.to_vec()));
+        } else {
+            self.recent = Vec::new();
         }
-        match self.form {
-            Form::Named if named => self.add_named(at, values),
-            Form::Named if line.starts_with(b"#") => {}
-            Form::Named => self.leave_out(line),
+        self.add(at, line, values);
+    }
+
+    /// Adds a line, of which `values` are those with names.
+    fn add(&mut self, at: i64, line: &[u8], values: Option<Vec<Named>>) {
+        match (self.form, values) {
+            (Form::Named, Some(values)) => self.add_named(at, values),
+            (Form::Named, None) if line.starts_with(b"#") => {}
+            (Form::Named, None) | (_, Some(_)) => self.leave_out(line),
             _ => self.add_cells(at, line),
         }
     }
@@ -143,7 +257,9 @@ impl Lines {
         self.names.clear();
         self.columns.clear();
         self.head.clear();
-        (self.shape, self.unnamed) = (None, false);
+        self.misfits.clear();
+        self.strange = 0;
+        (self.shape, self.unchecked, self.unnamed, self.headless) = (None, false, false, false);
         (self.read, self.anew, self.saved) = ((0, 0), true, 0);
     }
 
@@ -152,7 +268,7 @@ impl Lines {
         self.odd.1 = csv::text(&line[..line.len().min(400)]).chars().filter(|c| !c.is_control()).take(80).collect();
     }
 
-    fn add_named(&mut self, at: i64, values: Vec<(Vec<u8>, Vec<u8>)>) {
+    fn add_named(&mut self, at: i64, values: Vec<Named>) {
         let mut row: Vec<Vec<u8>> = Vec::new();
         for (name, value) in values {
             let new = self.names.len();
@@ -184,32 +300,103 @@ impl Lines {
     fn add_cells(&mut self, at: i64, line: &[u8]) {
         // A header may look like a comment, but only above everything else.
         let comment = line.starts_with(b"#") && !self.text.split(|b| *b == b'\n').all(|l| matches!(l, [] | [b'#', ..]));
-        if comment || self.head.iter().any(|h| h == line) {
+        if comment {
             return;
         }
-        let odd = match self.shape {
-            Some((b' ', ..)) | None => false,
-            Some((delimiter, 2.., _)) => !line.contains(&delimiter),
-            Some((_, _, Some(decimal))) => number(line.trim_ascii(), decimal).is_none() && !is_null(line.trim_ascii()),
-            _ => false,
-        };
-        if odd {
-            return self.leave_out(line);
-        }
-        if let Some((delimiter, columns, _)) = self.shape
-            && self.unnamed
-            && is_header(line, delimiter, columns)
+        if self.head.iter().any(|h| h == line) {
+            // A device that restarts sends its header again. But if there are no numbers, it may be `on` once more.
+            if self.how.header.is_some() || self.shape.as_ref().is_none_or(|s| s.has_values() || !s.header) {
+                return;
+            }
+            (self.headless, self.anew) = (true, true);
+        } else if let Some(shape) = &self.shape
+            && !shape.fits(line)
         {
-            // The device was running already. Now it has started again, and says what it sends.
-            self.text.splice(0..0, [line, b"\n"].concat());
-            self.received.insert(0, self.received[0]);
-            self.saved += (self.saved > 0) as usize;
-            (self.unnamed, self.anew) = (false, true);
+            if self.unnamed
+                && !matches!((shape.delimiter, shape.columns.len()), (b' ', _) | (_, 1))
+                && shape.names(line)
+            {
+                // The device was running already. Now it has started again, and says what it sends.
+                self.text.splice(0..0, [line, b"\n"].concat());
+                self.received.insert(0, self.received[0]);
+                self.saved += (self.saved > 0) as usize;
+                (self.unnamed, self.anew) = (false, true);
+                return;
+            }
+            self.set_aside(at, line.to_vec());
+            self.look_again();
             return;
         }
+        self.unchecked |= self.shape.as_ref().is_none_or(|s| !s.has_values());
         self.text.extend_from_slice(line);
         self.text.push(b'\n');
         self.received.push(at);
+    }
+
+    /// Leaves out a line, but keeps it in case that the others are wrong.
+    fn set_aside(&mut self, at: i64, line: Vec<u8>) {
+        self.leave_out(&line);
+        let row = is_row(&line);
+        self.strange += row as usize;
+        // Of messages, a few are enough: one of the first may be the header.
+        if row || self.misfits.len() < RECENT {
+            self.misfits.push((at, line));
+        }
+    }
+
+    /// If most lines do not fit, the first ones were misleading. Then this puts all back in order, to find out from all
+    /// of them what the rows are. Returns whether it did.
+    fn look_again(&mut self) -> bool {
+        let rows = self.received.len().saturating_sub(self.head.len());
+        if self.strange <= self.doubt.max(2 * rows + 2) {
+            return false;
+        }
+        // If that does not help, there is no use in trying it with every line.
+        self.doubt = 2 * self.strange;
+        let lines = self.text.split(|b| *b == b'\n').map(<[u8]>::to_vec);
+        let mut all: Vec<(i64, Vec<u8>)> = self.received.iter().copied().zip(lines).collect();
+        self.odd.0 -= self.misfits.len();
+        all.append(&mut self.misfits);
+        all.sort_by_key(|l| l.0);
+        self.clear();
+        all.iter().for_each(|(at, line)| self.add_cells(*at, line));
+        true
+    }
+
+    /// Leaves out the lines that are no rows, now that it is known what these look like. Returns whether there were any.
+    fn check(&mut self) -> bool {
+        let Some(shape) = self.shape.as_ref().filter(|_| self.unchecked) else { return false };
+        let lines: Vec<&[u8]> = self.text.split(|b| *b == b'\n').take(self.received.len()).collect();
+        let head = self.head.len();
+        let is_head = |line: &[u8]| self.head.iter().any(|h| h == line);
+        if !shape.has_values() {
+            // See `add_cells`.
+            let again = shape.header && self.how.header.is_none() && lines[head..].iter().any(|l| is_head(l));
+            self.headless |= again;
+            return again;
+        }
+        self.unchecked = false;
+        let mut keep: Vec<bool> = lines.iter().enumerate().map(|(i, l)| i < head || shape.fits(l)).collect();
+        // Of several lines that may be the header, it is the one right above the rows.
+        let first = (head..lines.len()).find(|i| keep[*i]).unwrap_or(head);
+        if self.how.header.is_none()
+            && let Some(header) = (head..first).rev().find(|i| shape.names(lines[*i]))
+        {
+            keep[..head].fill(false);
+            keep[header] = true;
+        }
+        if keep.iter().all(|k| *k) {
+            return false;
+        }
+        // A header that came again is no message.
+        let out = (0..lines.len()).filter(|i| !keep[*i] && (*i < head || !is_head(lines[*i])));
+        let out: Vec<(i64, Vec<u8>)> = out.map(|i| (self.received[i], lines[i].to_vec())).collect();
+        let text: Vec<u8> = (0..lines.len()).filter(|i| keep[*i]).flat_map(|i| [lines[i], b"\n"].concat()).collect();
+        let mut kept = keep.iter();
+        self.received.retain(|_| *kept.next().unwrap());
+        (self.text, self.saved) = (text, 0);
+        out.into_iter().for_each(|(at, line)| self.set_aside(at, line));
+        true
     }
 
     /// Whether the table is not only shorter than it should be, but has to be read again with `table`.
@@ -228,25 +415,46 @@ impl Lines {
 
     /// All rows so far, or none as long as there are only headings.
     pub fn table(&mut self) -> Option<Table> {
-        let mut t = match self.form {
-            Form::Named => csv::load_named(&self.text, self.names.clone(), &self.how),
-            _ => csv::load(&self.text, &self.how).ok()?,
-        };
-        let lines = self.received.len();
-        let head = lines.checked_sub(t.rows).filter(|_| t.rows > 0)?;
-        self.head = self.text.split(|b| *b == b'\n').take(head).map(<[u8]>::to_vec).collect();
-        self.shape = t.format.as_ref().map(|f| {
-            let number = matches!(t.columns[..], [Column { data: Data::Number(_), .. }]).then_some(f.decimal);
-            (f.delimiter, t.columns.len(), number)
-        });
+        let mut t = self.read()?;
+        if self.check() {
+            let again = self.look_again();
+            t = self.read()?;
+            if again && self.check() {
+                t = self.read()?;
+            }
+        }
+        let (lines, head) = (self.received.len(), self.head.len());
         let numbers = t.columns.iter().any(|c| matches!(c.data, Data::Number(_)));
         self.unnamed = numbers && self.how.header.is_none() && t.format.as_ref().is_some_and(|f| !f.header);
         (self.read, self.anew) = ((self.text.len(), lines), false);
-        self.look = if t.rows < SETTLED { t.rows * 2 } else { usize::MAX };
+        self.look = t.rows * 2;
         let taken = |n: &str| t.columns.iter().any(|c| c.name == n);
         let names = (2..).map(|i| format!("{RECEIVED} ({i})"));
         let name = std::iter::once(RECEIVED.to_owned()).chain(names).find(|n| !taken(n)).unwrap();
         t.columns.push(received(name, self.received[head..].to_vec()));
+        Some(t)
+    }
+
+    fn read(&mut self) -> Option<Table> {
+        let mut how = self.how.clone();
+        how.header = how.header.or(self.headless.then_some(false));
+        let t = match self.form {
+            Form::Named => csv::load_named(&self.text, self.names.clone(), &how),
+            _ => csv::load(&self.text, &how).ok()?,
+        };
+        let head = self.received.len().checked_sub(t.rows).filter(|_| t.rows > 0)?;
+        self.head = self.text.split(|b| *b == b'\n').take(head).map(<[u8]>::to_vec).collect();
+        let values = |c: &Column| match c.data {
+            Data::Number(_) => Values::Numbers,
+            Data::Time { .. } => Values::Times,
+            _ => Values::Others,
+        };
+        self.shape = t.format.as_ref().map(|f| Shape {
+            delimiter: f.delimiter,
+            decimal: f.decimal,
+            header: f.header,
+            columns: t.columns.iter().map(values).collect(),
+        });
         Some(t)
     }
 
@@ -290,7 +498,7 @@ impl Lines {
         out: &mut impl io::Write,
         mut offset: impl FnMut(i64) -> i32,
     ) -> io::Result<()> {
-        let Some((delimiter, ..)) = self.shape else { return Ok(()) };
+        let Some(Shape { delimiter, .. }) = self.shape else { return Ok(()) };
         let mut line = Vec::new();
         let (last, columns) = table.columns.split_last().expect("the column with the times");
         write_cell(&mut line, last.name.as_bytes(), delimiter, true);
@@ -359,15 +567,23 @@ fn is_row(line: &[u8]) -> bool {
     typed > 0 && typed * 2 >= all
 }
 
-/// Whether a line has a name for each column.
-fn is_header(line: &[u8], delimiter: u8, columns: usize) -> bool {
-    let is_name = |c: &[u8]| !c.trim_ascii().is_empty() && !is_typed(c, b'.') && !is_typed(c, b',');
-    delimiter != b' ' && line.split(|b| *b == delimiter).filter(|c| is_name(c)).count() == columns
-}
-
 /// Whether a line has values, and not only names or a message.
 pub fn is_data(line: &[u8]) -> bool {
     is_row(line) || named(line, &mut |_, _| {})
+}
+
+/// The name of a value, and the value.
+type Named = (Vec<u8>, Vec<u8>);
+
+/// The values of a line that comes with their names.
+fn values(line: &[u8]) -> Option<Vec<Named>> {
+    let mut values = Vec::new();
+    let mut add = |name: &[u8], value: &[u8]| {
+        if values.len() < MOST_COLUMNS && name.len() <= LONGEST_NAME {
+            values.push((name.to_vec(), value.to_vec()));
+        }
+    };
+    named(line, &mut add).then_some(values)
 }
 
 /// Passes the values of a line and their names to `each`. False if it is no such line.
@@ -497,6 +713,97 @@ mod tests {
         let mut l = Lines::default();
         (0..150).for_each(|i| l.push(i * SEC / 100, b"1"));
         assert!((l.rate(SEC * 3 / 2) - 100.0).abs() < 1.0);
+    }
+
+    /// The rows and names, whether the lines arrive one by one or all at once.
+    fn both(text: &str) -> (usize, Vec<String>, usize) {
+        let one = |(l, t): (Lines, Table)| {
+            let names = t.columns[..t.columns.len() - 1].iter().map(|c| c.name.clone()).collect();
+            (t.rows, names, l.odd.0)
+        };
+        let mut l = Lines::default();
+        l.push(SEC, text.as_bytes());
+        let t = l.table().unwrap();
+        let (single, whole) = (one(fed(text)), one((l, t)));
+        assert_eq!(single, whole, "{text}");
+        single
+    }
+
+    #[test]
+    fn a_misleading_start() {
+        let rows = |row: &dyn Fn(usize) -> String| (0..200).map(|i| row(i) + "\n").collect::<String>();
+        let forms: [&dyn Fn(usize) -> String; 5] = [
+            &|i| format!("{},{}.5", i * 10, 20 + i % 5),
+            &|i| format!("{};{},5", i * 10, 20 + i % 5),
+            &|i| format!("{}\t{}.5", i * 10, 20 + i % 5),
+            &|i| format!("{} {}.5", i * 10, 20 + i % 5),
+            &|i| format!("{}.5", 20 + i % 5),
+        ];
+        let greetings = [
+            "Ready\n",
+            "Booting\nReady\n",
+            "Booting\nWiFi connected\nReady\n",
+            "Booting\nWiFi connected\nIP address 192.168.1.7\nReady\n",
+            "Compiled Dec 24 2025, 12:30:05\n",
+        ];
+        for (form, row) in forms.iter().enumerate() {
+            for greeting in greetings {
+                let (found, names, _) = both(&format!("{greeting}{}", rows(row)));
+                assert_eq!((found, names.len()), (200, if form == 4 { 1 } else { 2 }), "{greeting:?} {}", row(0));
+            }
+            for header in ["ms,temp", "ms;temp", "ms\ttemp", "ms temp"].iter().skip(form).take(1) {
+                for greeting in greetings {
+                    let (found, names, _) = both(&format!("{greeting}{header}\n{}", rows(row)));
+                    assert_eq!((found, names.last().unwrap().as_str()), (200, "temp"), "{greeting:?} {header}");
+                }
+            }
+        }
+        // The rest of a line that was cut in two has values, too.
+        assert_eq!(both(&format!("40\n{}", rows(forms[0]))).0, 200);
+        assert_eq!(both(&format!("40\n{}", rows(forms[3]))).0, 200);
+    }
+
+    #[test]
+    fn the_start_of_an_esp32() {
+        let boot = "ets Jul 29 2019 12:21:46\n\nrst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)\n\
+            configsip: 0, SPIWP:0xee\nclk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00\n\
+            mode:DIO, clock div:2\nload:0x3fff0030,len:1184\nload:0x40078000,len:13232\nentry 0x400805e4\n";
+        let rows: String = (0..30).map(|i| format!("{},{:.1}\n", 1000 + i, 21.0 + i as f64 / 10.0)).collect();
+        let named: String = (0..30).map(|i| format!("temp:{i},hum:4{}\n", i % 10)).collect();
+        for again in ["", boot] {
+            let text = format!("{boot}ms,temp\n{rows}{again}ms,temp\n{rows}");
+            assert_eq!(both(&text).0, 60);
+            assert_eq!(both(&text).1, ["ms", "temp"]);
+            assert_eq!(both(&format!("{boot}{named}{again}{named}")).1, ["temp", "hum"]);
+        }
+        // Other lines that look like values with names do not cost the header.
+        let text = format!("wifi: 3, rssi: -60\nheap: 2000\nms,temp\n{rows}");
+        assert_eq!(both(&text), (30, vec!["ms".into(), "temp".into()], 2));
+    }
+
+    #[test]
+    fn missing_values_are_no_header() {
+        let rows = "21,40\n22,41\n23,42\n";
+        for text in [format!("{rows}nan,nan\n{rows}nan,nan\n"), format!("nan,nan\n{rows}nan,nan\n{rows}")] {
+            assert_eq!(both(&text), (8, vec!["Column 1".into(), "Column 2".into()], 0));
+        }
+        assert_eq!(both("20\n21\nnan\n22\nnan\n").0, 5);
+    }
+
+    #[test]
+    fn texts_without_numbers() {
+        assert_eq!(both("open\nclosed\nopen\nclosed\nopen\nclosed\nopen\n").0, 7);
+        assert_eq!(both("door\nopen\nclosed\nopen\n"), (3, vec!["door".into()], 0));
+        // The codes are those of a file, even if a third word comes later.
+        let (_, t) = fed("fan\non\noff\non\nauto\noff");
+        assert_eq!(numbers(&t, 0), [0.0, 1.0, 0.0, 2.0, 1.0].map(Some));
+    }
+
+    #[test]
+    fn a_wide_line() {
+        let wide = vec!["1"; 5000].join(",");
+        let named = format!("{{\"{}\":{{{}}}}}", "x".repeat(50_000), vec!["\"a\":1"; 5000].join(","));
+        assert_eq!(both(&format!("{wide}\n1,2\n{named}\n3,4\n")).0, 2);
     }
 
     #[test]
