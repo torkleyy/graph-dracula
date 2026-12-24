@@ -30,6 +30,8 @@ pub struct State {
     fresh: Option<usize>,
     /// The editor opens beside names left of this and below others.
     pub beside: f32,
+    /// The pointer is a finger, which needs more room and scrolls instead of dragging names.
+    pub touch: bool,
     /// Closed by the current press, which must not open it again.
     dismissed: Option<usize>,
     /// The formulas that use the channel being renamed, from before the first change.
@@ -94,12 +96,14 @@ pub fn react(
     i: usize,
 ) -> bool {
     let id = Id::unique(("name", key));
-    let r = ui.interact(name, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+    let sense = if st.names.touch { Sense::click() } else { Sense::click_and_drag() };
+    let r = ui.interact(name, id, sense).on_hover_cursor(CursorIcon::PointingHand);
     r.dnd_set_drag_payload(i);
     let mut hovered = r.hovered();
     let clicked = r.clicked();
     if let Some(at) = swatch {
-        let r = ui.interact(Rect::from_center_size(at, vec2(18.0, 18.0)), id.with("swatch"), Sense::click());
+        let size = if st.names.touch { vec2(26.0, name.height()) } else { vec2(18.0, 18.0) };
+        let r = ui.interact(Rect::from_center_size(at, size), id.with("swatch"), Sense::click());
         let r = r.on_hover_cursor(CursorIcon::PointingHand);
         hovered |= r.hovered();
         if r.clicked() {
@@ -156,7 +160,8 @@ pub fn track(
     let space = Rect::from_x_y_ranges(x, r.area.top() - 2.0..=r.lines.bottom().max(r.area.top() - 2.0));
     if !list.is_empty() && space.height() > 12.0 {
         // Rows move closer before they need to scroll.
-        let height = (space.height() / list.len() as f32).clamp(18.0, ROW);
+        let (low, high) = if st.names.touch { (26.0, 32.0) } else { (18.0, ROW) };
+        let height = (space.height() / list.len() as f32).clamp(low, high);
         ui.scope_builder(UiBuilder::new().max_rect(space).id_salt(("track", p)), |ui| {
             let scroll = egui::ScrollArea::vertical().auto_shrink(false).min_scrolled_height(0.0);
             scroll.show(ui, |ui| {
@@ -401,6 +406,80 @@ pub fn readouts(
     }
 }
 
+// ---------------------------------------------------------------- the same on a narrow screen
+
+/// A line with the names and values of two channels, and how many of them there can be above a plot.
+const LINE: f32 = 27.0;
+const LINES: usize = 4;
+
+fn grid_lines(channels: usize) -> usize {
+    channels.div_ceil(2).min(LINES)
+}
+
+/// Height of what `grid` paints above a plot.
+pub fn grid_height(doc: &Doc, p: usize) -> f32 {
+    let on = |c: &&Channel| c.on(p) && c.visible && c.style.on_axis();
+    grid_lines(doc.channels.iter().filter(on).count()) as f32 * LINE + 10.0
+}
+
+/// Names and values above the plot, two in a line. The values stay in their places when they change.
+/// `rest` is the row to show without a cursor.
+pub fn grid(doc: &mut Doc, st: &mut PlotState, ui: &Ui, theme: &Theme, p: usize, r: &PlotRects, rest: Option<usize>) {
+    const BETWEEN: f32 = 18.0;
+    let mut list = [Side::Left, Side::Right].map(|side| lines_on(doc, p, side)).concat();
+    list.retain(|i| doc.channels[*i].visible);
+    let painter = ui.painter().clone();
+    let cells = 2 * grid_lines(list.len());
+    let missing = if list.len() > cells { list.len() + 1 - cells } else { 0 };
+    let width = (r.header.width() - 24.0 - BETWEEN) / 2.0;
+    let cell = |n: usize| {
+        let at = vec2(12.0 + (n % 2) as f32 * (width + BETWEEN), 6.0 + (n / 2) as f32 * LINE);
+        Rect::from_min_size(r.header.min + at, vec2(width, LINE))
+    };
+    list.truncate(cells - missing.min(1));
+    for (n, i) in list.iter().copied().enumerate() {
+        let cell = cell(n);
+        // Without a swatch to tap, since a channel that is hidden by accident would be gone from here.
+        if react(doc, st, ui, cell, None, ("cell", i), i) {
+            painter.rect_filled(cell.expand2(vec2(5.0, 0.0)), 6.0, theme.edge().gamma_multiply(0.7));
+        }
+        let c = &doc.channels[i];
+        swatch(ui, theme, c, pos2(cell.left() + 5.0, cell.center().y), 9.0, st.names.fresh == Some(i) && c.is_blank());
+        let color = if st.row.is_some() { theme.text } else { theme.overlay };
+        let value = st.row.or(rest).map_or(String::new(), |row| describe_at(doc, c, Some(row)));
+        let value = cut(ui, value, semibold(13.0), color, width * 0.62);
+        let left = cell.left() + 16.0;
+        let name = cut(ui, c.name.clone(), medium(12.5), theme.subtext, cell.right() - left - value.size().x - 6.0);
+        painter.galley(pos2(left, cell.center().y - name.size().y / 2.0), name, theme.subtext);
+        let at = pos2(cell.right() - value.size().x, cell.center().y - value.size().y / 2.0);
+        painter.galley(at, value, color);
+    }
+    if missing > 0 {
+        let at = cell(cells - 1).left_center();
+        painter.text(at, Align2::LEFT_CENTER, format!("+ {missing} more"), medium(12.5), theme.overlay);
+    }
+}
+
+/// The names of the lanes, each in the space above its lane, with what it shows at the cursor at the other end.
+pub fn captions(
+    doc: &mut Doc,
+    st: &mut PlotState,
+    ui: &Ui,
+    theme: &Theme,
+    r: &PlotRects,
+    height: f32,
+    rest: Option<usize>,
+) {
+    for (i, k, lane) in &r.lanes {
+        let Some(bit) = doc.channels[*i].shown().map(|c| c.lanes[*k].bit) else { continue };
+        // The dot of the row stands at the left end of the lane.
+        let row = Rect::from_x_y_ranges(lane.x_range().expand(8.0), lane.top() - height..=lane.top());
+        // The lines of events would cross the text.
+        ui.painter().rect_filled(row, 0.0, theme.plot());
+        track_row(doc, st, ui, theme, *i, Some(bit), row, rest);
+    }
+}
+
 // ---------------------------------------------------------------- the menu
 
 /// A button with a list of channels to switch on and off: the hidden ones, or `all`.
@@ -414,10 +493,14 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
         if button.clicked() {
             st.names.filter.clear();
         }
-        let filter = TextEdit::singleline(&mut st.names.filter).hint_text("Filter channels").margin(vec2(8.0, 4.0));
+        let filter = TextEdit::singleline(&mut st.names.filter)
+            .align(egui::Align2::LEFT_CENTER)
+            .hint_text("Filter channels")
+            .margin(vec2(8.0, 4.0));
         ui.spacing_mut().button_padding = vec2(8.0, 3.0);
         let filter = ui.add(filter.desired_width(f32::INFINITY));
-        if button.clicked() {
+        // On a phone, the keyboard would cover half of the list.
+        if button.clicked() && !st.names.touch {
             filter.request_focus();
         }
         let needle = st.names.filter.to_lowercase();
@@ -428,7 +511,9 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
         };
         let mut found: Vec<usize> = (0..doc.channels.len()).filter(|i| hit(&doc.channels[*i])).collect();
         found.sort_by_key(|i| doc.channels[*i].plot.unwrap_or(usize::MAX));
-        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+        // The rest of the menu has to fit as well.
+        let room = (ui.ctx().content_rect().height() - 230.0).clamp(90.0, 380.0);
+        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut group = None;
             for i in found {
@@ -440,27 +525,26 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
                     let at = r.left_bottom() + vec2(6.0, -4.0);
                     ui.painter().text(at, Align2::LEFT_BOTTOM, title, medium(11.0), theme.overlay);
                 }
-                let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                let height = if st.names.touch { 38.0 } else { ROW };
+                let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
                 let r = r.on_hover_cursor(CursorIcon::PointingHand);
                 let pen = Rect::from_min_max(pos2(row.right() - 40.0, row.top()), row.max);
                 let c = &doc.channels[i];
                 let seen = c.visible && !doc.is_hidden(c);
-                if r.contains_pointer() {
+                let pointed = r.contains_pointer();
+                if pointed {
                     ui.painter().rect_filled(row, 5.0, theme.surface0);
-                    if seen {
-                        let e = ui.interact(pen, r.id.with("edit"), Sense::click());
-                        let e = e.on_hover_cursor(CursorIcon::PointingHand);
-                        let color = if e.hovered() { theme.accent() } else { theme.subtext };
-                        ui.painter().text(
-                            pen.center(),
-                            Align2::CENTER_CENTER,
-                            "Edit",
-                            FontId::proportional(12.0),
-                            color,
-                        );
-                        if e.clicked() {
-                            edit = Some(i);
-                        }
+                }
+                // A finger does not point at a row before it taps.
+                if seen && (pointed || st.names.touch) {
+                    let e = ui.interact(pen, r.id.with("edit"), Sense::click());
+                    let e = e.on_hover_cursor(CursorIcon::PointingHand);
+                    let color = if e.hovered() { theme.accent() } else { theme.subtext };
+                    ui.painter().text(pen.center(), Align2::CENTER_CENTER, "Edit", FontId::proportional(12.0), color);
+                    if e.clicked() {
+                        edit = Some(i);
+                    }
+                    if pointed {
                         st.focus = Some(i);
                     }
                 }
@@ -483,7 +567,8 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
             let name = doc.x.as_ref().map_or("choose …", |x| x.name.as_str());
             let text = format!("x axis: {name}");
             ui.menu_button(text, |ui| {
-                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| x_choices(doc, ui));
+                let room = (ui.ctx().content_rect().height() - 40.0).min(380.0);
+                egui::ScrollArea::vertical().max_height(room).show(ui, |ui| x_choices(doc, ui));
             });
         }
     });
@@ -515,10 +600,12 @@ pub fn choose_x(doc: &mut Doc, ui: &mut Ui, theme: &Theme) {
         ui.heading("Which column is the x axis?");
         ui.label("No column holds a time or rises in even steps.");
         ui.add_space(14.0);
-        ui.allocate_ui(vec2(440.0, ui.available_height() - 20.0), |ui| {
+        let width = ui.available_width().min(456.0) - 16.0;
+        let height = if ui.spacing().interact_size.y > 32.0 { 44.0 } else { 32.0 };
+        ui.allocate_ui(vec2(width, ui.available_height() - 20.0), |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (s, name, note) in doc.x_candidates() {
-                    let (r, response) = ui.allocate_exact_size(vec2(440.0, 32.0), Sense::click());
+                    let (r, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
                     let response = response.on_hover_cursor(CursorIcon::PointingHand);
                     let fill = if response.hovered() { theme.surface0 } else { theme.base };
                     let edge = if s == XSource::Row { theme.accent() } else { theme.surface0 };
@@ -607,7 +694,12 @@ pub fn editor(doc: &mut Doc, st: &mut State, ui: &Ui, theme: &Theme) {
             ui.visuals_mut().text_edit_bg_color = Some(theme.window());
             ui.visuals_mut().widgets.inactive.weak_bg_fill = theme.window();
             ui.visuals_mut().widgets.inactive.bg_fill = theme.window();
-            inspector(doc, st, i, ui, theme);
+            if st.touch {
+                let room = ctx.content_rect().height() - 40.0;
+                egui::ScrollArea::vertical().max_height(room).show(ui, |ui| inspector(doc, st, i, ui, theme));
+            } else {
+                inspector(doc, st, i, ui, theme);
+            }
         });
     });
     let outside = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !r.response.rect.contains(p));

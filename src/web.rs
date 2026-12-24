@@ -145,9 +145,27 @@ pub fn set_title(title: &str) {
     document().set_title(title);
 }
 
+/// Colours what is around the app: the bars of a phone and the space beside its camera.
+pub fn set_background(color: egui::Color32) {
+    let [r, g, b, _] = color.to_array();
+    let color = format!("#{r:02x}{g:02x}{b:02x}");
+    if let Some(body) = document().body() {
+        let _ = body.set_attribute("style", &format!("background: {color}"));
+    }
+    if let Ok(Some(meta)) = document().query_selector("meta[name=theme-color]") {
+        let _ = meta.set_attribute("content", &color);
+    }
+}
+
 /// The first choice of the user, such as `de-AT`.
 pub fn language() -> String {
     web_sys::window().and_then(|w| w.navigator().language()).unwrap_or_default()
+}
+
+/// Whether the main way to point at something is a finger.
+pub fn has_touch() -> bool {
+    let query = web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten());
+    query.is_some_and(|q| q.matches())
 }
 
 pub fn is_mac() -> bool {

@@ -17,7 +17,11 @@ const FIELD: f32 = 150.0;
 fn field(ui: &mut Ui, theme: &Theme, id: Id, now: &str, hint: &str, valid: impl Fn(&str) -> bool) -> Option<String> {
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| now.to_owned());
     let wrong = !text.trim().is_empty() && !valid(&text);
-    let edit = TextEdit::singleline(&mut text).id(id).hint_text(hint).text_color_opt(wrong.then_some(theme.error()));
+    let edit = TextEdit::singleline(&mut text)
+        .align(egui::Align2::LEFT_CENTER)
+        .id(id)
+        .hint_text(hint)
+        .text_color_opt(wrong.then_some(theme.error()));
     let r = ui.add(edit.desired_width(FIELD).margin(egui::vec2(8.0, 4.0)));
     if r.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, text.clone()));

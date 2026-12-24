@@ -154,7 +154,10 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme) -> bo
         ui.label(RichText::new("Events").font(medium(13.0)).color(theme.text));
         ui.with_layout(Flow::right_to_left(Align::Center), |ui| {
             close = ui.button(RichText::new("×").color(theme.overlay)).on_hover_text("Close").clicked();
-            let field = TextEdit::singleline(&mut st.events.filter).hint_text("Filter").margin(vec2(8.0, 3.0));
+            let field = TextEdit::singleline(&mut st.events.filter)
+                .align(egui::Align2::LEFT_CENTER)
+                .hint_text("Filter")
+                .margin(vec2(8.0, 3.0));
             ui.add(field.desired_width(170.0));
             let (found, all) = (st.events.found.len(), st.events.list.len());
             let all = if all < MOST { all.to_string() } else { format!("the first {}", axis::grouped(MOST as f64, 0)) };
@@ -176,10 +179,11 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme) -> bo
     let mut go = None;
     ui.spacing_mut().item_spacing.y = 0.0;
     let scroll = egui::ScrollArea::vertical().auto_shrink(false);
-    scroll.show_rows(ui, ROW, st.events.found.len(), |ui, rows| {
+    let height = if st.names.touch { 36.0 } else { ROW };
+    scroll.show_rows(ui, height, st.events.found.len(), |ui, rows| {
         for n in rows {
             let e = &st.events.list[st.events.found[n]];
-            let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+            let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
             let r = r.on_hover_cursor(CursorIcon::PointingHand);
             paint(doc, st.row, e, ui, theme, row, r.hovered());
             if r.hovered() {

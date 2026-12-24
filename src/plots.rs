@@ -1,5 +1,7 @@
 //! The stacked plots: layout, pan and zoom, painting and the cursor readout.
 
+mod touch;
+
 use crate::{
     axis,
     config::{Side, Style},
@@ -46,6 +48,11 @@ const MARGIN: f32 = 16.0;
 const THIN: f32 = 12.0;
 /// The lines of a plot cannot be made lower by hand.
 const LOWEST: f32 = 24.0;
+/// On a touch screen, the plots scroll before their lines get lower than this.
+const TOUCHED: f32 = 118.0;
+/// With names above the lanes: the height of these and of a name.
+const BAR: f32 = 17.0;
+const CAPTION: f32 = 18.0;
 /// Seconds that a jump to another view takes.
 const GLIDE: f64 = 0.18;
 
@@ -97,6 +104,7 @@ pub struct PlotState {
     /// Where the lanes have a text that is not cut: the plot, the number of the lane and the part of it, in points.
     texts: Vec<(usize, usize, RangeInclusive<f32>)>,
     scenes: HashMap<usize, Arc<Scene>>,
+    touch: touch::State,
 }
 
 /// The ranges of x and of the y axes of every plot.
@@ -144,6 +152,10 @@ pub struct Env<'a> {
     pub fit_y: bool,
     /// The names stand above the plots instead of in a column.
     pub folded: bool,
+    /// The last input came from a finger, which cannot hover and needs more room.
+    pub touch: bool,
+    /// The names of lanes stand above these, too, as there is no room beside them.
+    pub compact: bool,
     /// For a picture: without the pointer's traces and the buttons.
     pub clean: bool,
     /// Distinguishes the textures of several open files.
@@ -160,6 +172,14 @@ pub struct PlotRects {
     pub lines: Rect,
     /// Channel, number of its lane, and where that is.
     pub lanes: Vec<(usize, usize, Rect)>,
+}
+
+impl PlotRects {
+    fn moved(self, by: f32) -> Self {
+        let to = |r: Rect| r.translate(vec2(0.0, by));
+        let lanes = self.lanes.into_iter().map(|(i, k, r)| (i, k, to(r))).collect();
+        Self { header: to(self.header), area: to(self.area), lines: to(self.lines), lanes, ..self }
+    }
 }
 
 fn rects_of(rects: &[PlotRects], plot: usize) -> &PlotRects {
@@ -221,6 +241,35 @@ fn limit_x(doc: &Doc, want: Range) -> Range {
     // Always keep a bit of data in reach.
     let shift = (full.0 - want.1 + span * 0.05).max(0.0) + (full.1 - want.0 - span * 0.05).min(0.0);
     (want.0 + shift, want.1 + shift)
+}
+
+/// Moves what is in view by as many points.
+fn pan_x(doc: &mut Doc, x_axis: Rect, by: f32) {
+    let by = by as f64 / x_axis.width() as f64 * (doc.view.1 - doc.view.0);
+    doc.view = limit_x(doc, (doc.view.0 - by, doc.view.1 - by));
+}
+
+fn pan_y(doc: &mut Doc, lines: Rect, (p, side): (usize, Side), by: f32) {
+    let a = &mut doc.plots[p].axes[side as usize];
+    let by = by as f64 / lines.height().max(1.0) as f64 * (a.view.1 - a.view.0);
+    a.view = (a.view.0 + by, a.view.1 + by);
+    a.manual = true;
+}
+
+/// What is `at` this point of the screen stays there.
+fn zoom_x(doc: &mut Doc, x_axis: Rect, at: f32, factor: f64) {
+    let at = unlerp((x_axis.left() as f64, x_axis.right() as f64), at as f64);
+    doc.view = limit_x(doc, zoom(doc.view, at, factor));
+}
+
+fn zoom_y(doc: &mut Doc, lines: Rect, (p, side): (usize, Side), at: f32, factor: f64) {
+    let at = ((lines.bottom() - at) / lines.height().max(1.0)).clamp(0.0, 1.0) as f64;
+    let a = &mut doc.plots[p].axes[side as usize];
+    let v = zoom(a.view, at, factor);
+    if (1e-12..1e15).contains(&(v.1 - v.0)) {
+        a.view = v;
+        a.manual = true;
+    }
 }
 
 /// Brings a part of the x axis into view, with some of what is around it.
@@ -303,6 +352,10 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
         ui.visuals_mut().disabled_alpha = 1.0;
         ui.disable();
     }
+    st.names.touch = env.touch;
+    if !env.touch {
+        st.touch = Default::default();
+    }
     let ppp = ui.pixels_per_point();
     let snap = |v: f32| (v * ppp).round() / ppp;
     let all = ui.available_rect_before_wrap();
@@ -310,23 +363,41 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     // Long labels widen the margins, in steps so that the plots stay put while zooming.
     let widen = |margin: f32, label: f32| margin.max(((label + 16.0) / 8.0).ceil() * 8.0);
     let ticks = std::mem::take(&mut st.ticks);
-    let (left, right) = (widen(Y_AXIS, ticks[0]), widen(Y_AXIS, ticks[1]));
-    let full = Rect::from_min_max(all.min + vec2(PAD, 6.0), all.max - vec2(PAD, PAD));
+    // Narrow screens only have room for what the labels need.
+    let (pad, axis) = if env.compact { (5.0, 32.0) } else { (PAD, Y_AXIS) };
+    let (left, right) = (widen(axis, ticks[0]), widen(axis, ticks[1]));
+    let full = Rect::from_min_max(all.min + vec2(pad, 6.0), all.max - vec2(pad, pad));
     let names = if !env.folded { column.clamp(150.0, (all.width() * 0.4).max(150.0)).round() } else { 0.0 };
     st.names.beside = full.left() + names;
     let seen = |c: &Channel| c.shown().is_some() && !doc.is_hidden(c);
     let has_right = doc.channels.iter().any(|c| seen(c) && c.side == Side::Right && c.style.on_axis());
     let has_events = doc.channels.iter().any(|c| c.style == Style::Events && seen(c));
-    let left = if env.folded { left.max(lane_names(doc, ui)) } else { left };
+    let left = if env.folded && !env.compact { left.max(lane_names(doc, ui)) } else { left };
     let x0 = snap(full.left() + names + left);
     let x1 = snap(full.right() - if has_right { right } else { MARGIN }).max(x0 + 40.0);
     let strip = if has_events { STRIP } else { 0.0 };
     let panel = full.with_min_x(full.left() + names);
-    let rects = arrange(doc, panel, x0, x1, env.folded, strip, snap);
+    let fit = Fit { folded: env.folded, compact: env.compact, touch: env.touch, strip };
+    let rects = arrange(doc, panel, x0, x1, fit, snap);
     let x_axis = Rect::from_min_max(pos2(x0, full.bottom() - X_AXIS), pos2(x1, full.bottom()));
-    paint_panel(ui, env, &rects, panel, full);
+    // What does not fit is scrolled, above the x axis.
+    let over = rects.last().map_or(0.0, |r| r.area.bottom() - x_axis.top());
+    st.touch.over = if env.touch && over > 1.0 { over } else { 0.0 };
+    st.touch.scroll = st.touch.scroll.clamp(0.0, st.touch.over);
+    let scroll = st.touch.scroll;
+    let rects: Vec<PlotRects> = rects.into_iter().map(|r| r.moved(-snap(scroll))).collect();
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(all));
+    if st.touch.over > 0.0 {
+        let screen = Rect::from_x_y_ranges(all.x_range(), full.top() + 1.0..=x_axis.top());
+        inner.set_clip_rect(screen.intersect(ui.clip_rect()));
+    }
+    let inner = &mut inner;
+    paint_panel(ui, inner, env, &rects, panel, full);
 
-    let hover = interact(doc, st, ui, env.theme, &rects, x_axis).filter(|_| !env.clean);
+    let hover = interact(doc, st, ui, inner, env, &rects, x_axis).filter(|_| !env.clean);
+    if st.touch.scroll != scroll {
+        ui.ctx().request_repaint();
+    }
 
     let width = ((x1 - x0) * ppp).round() as u32;
     settle_views(doc, st, ui, env);
@@ -336,10 +407,17 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
 
     let cursor = hover.filter(|(t, _)| !matches!(t, Target::Y(..)));
     st.row = cursor.and_then(|(_, pos)| nearest_row(doc, &map, &rects, pos, x0, ppp));
+    if env.touch {
+        // It may be from before the file changed.
+        st.touch.pin = st.touch.pin.filter(|row| *row < map.x.len());
+        let at = |row: usize| x0 + map.px(map.x[row]) as f32 / ppp;
+        touch::place(st, at, |pos| nearest_row(doc, &map, &rects, pos, x0, ppp));
+        st.row = st.touch.pin.filter(|_| !env.clean);
+    }
     st.near = cursor.zip(st.row).and_then(|((_, pos), row)| nearest_channel(doc, &rects, pos, row));
     st.texts.clear();
     for r in &rects {
-        paint_plot(doc, st, ui, env, r.plot, r, &map, ppp);
+        paint_plot(doc, st, inner, env, r.plot, r, &map, ppp);
     }
     if st.ticks != ticks {
         ui.ctx().request_repaint();
@@ -347,14 +425,15 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let focus = st.focus.take();
     // A pill with the time covers labels of the x axis.
     let pill = st.row.zip(doc.x.as_ref()).map(|(row, x)| {
-        let half = time_text(ui.painter(), x, map.x[row], Color32::WHITE).size().x / 2.0 + 7.0;
+        let half = pill_size(&time_text(ui.painter(), x, map.x[row], Color32::WHITE), env).x / 2.0;
         (x0 + map.px(map.x[row]) as f32 / ppp, half)
     });
+    let pill = pill.map(|(x, half)| (pill_center(x, half, full, env), half));
     paint_x_axis(doc, ui, env, &rects, x_axis, full, pill);
-    paint_events(doc, st, ui, env, &rects, &map, ppp);
-    paint_jumps(doc, ui, env, &rects, &map, ppp);
+    paint_events(doc, st, inner, env, &rects, &map, ppp);
+    paint_jumps(doc, inner, env, &rects, &map, ppp);
     if let Some(part) = st.mark.take().filter(|_| !env.clean) {
-        paint_mark(ui, env, &rects, &map, ppp, part);
+        paint_mark(inner, env, &rects, &map, ppp, part);
     }
 
     // Names come after the plots, since they react to the pointer first.
@@ -362,11 +441,14 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let resting = rest.filter(|_| !env.clean);
     for r in &rects {
         let p = r.plot;
-        if env.folded {
-            names::readouts(doc, st, ui, env.theme, p, r, resting);
+        if env.compact {
+            names::grid(doc, st, inner, env.theme, p, r, resting);
+            names::captions(doc, st, inner, env.theme, r, CAPTION, resting);
+        } else if env.folded {
+            names::readouts(doc, st, inner, env.theme, p, r, resting);
         } else {
             let x = egui::Rangef::new(full.left(), full.left() + names - 10.0);
-            names::track(doc, st, ui, env.theme, p, r, x, resting);
+            names::track(doc, st, inner, env.theme, p, r, x, resting);
         }
     }
     if !env.folded && !env.clean {
@@ -395,8 +477,21 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     // The names may have changed the channels, and with them the lanes.
     let shown = doc.plots.iter().enumerate().filter(|(_, p)| !p.hidden).map(|(p, _)| p);
     let unchanged = shown.eq(rects.iter().map(|r| r.plot));
-    if matches!(hover, Some((Target::Plot(_), _))) && st.zoom_box.is_none() && unchanged {
-        paint_cursor(doc, st, ui, env, &rects, &map, ppp);
+    let on_plot = matches!(hover, Some((Target::Plot(_), _))) || env.touch;
+    if on_plot && st.zoom_box.is_none() && unchanged {
+        let pill = paint_cursor(doc, st, ui, inner, env, &rects, &map, ppp, x_axis, full);
+        if let Some(pill) = pill.filter(|_| env.touch) {
+            touch::drag_cursor(st, ui, &map, x0, pill);
+        }
+    }
+    if st.touch.over > 0.0 && !env.clean {
+        // How much there is above and below.
+        let track = inner.clip_rect().shrink2(vec2(0.0, 8.0));
+        let all = track.height() + st.touch.over;
+        let bar = vec2(3.0, track.height() * track.height() / all);
+        let top = track.top() + track.height() * st.touch.scroll / all;
+        let bar = Rect::from_min_size(pos2(full.right() - 5.0, top), bar);
+        ui.painter().rect_filled(bar, 1.5, env.theme.surface2);
     }
 }
 
@@ -414,14 +509,14 @@ fn lane_names(doc: &Doc, ui: &Ui) -> f32 {
 }
 
 /// What lies below the plots: one panel for all, with lines between them that also part the names.
-fn paint_panel(ui: &Ui, env: &Env, rects: &[PlotRects], panel: Rect, full: Rect) {
+fn paint_panel(ui: &Ui, inner: &Ui, env: &Env, rects: &[PlotRects], panel: Rect, full: Rect) {
     let edge = Stroke::new(1.0, env.theme.edge());
     let color = Color32::from_black_alpha(if env.theme.dark { 48 } else { 16 });
     let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 14, spread: 0, color };
     ui.painter().add(shadow.as_shape(panel, 12.0));
     ui.painter().rect(panel, 12.0, env.theme.plot(), edge, StrokeKind::Inside);
     for r in rects.iter().skip(1) {
-        ui.painter().hline(full.x_range(), r.header.top().round(), edge);
+        inner.painter().hline(full.x_range(), r.header.top().round(), edge);
     }
 }
 
@@ -429,16 +524,19 @@ fn x_sorted(doc: &Doc) -> bool {
     doc.x.as_ref().is_some_and(XAxis::sorted)
 }
 
-/// `strip` is the room for the names of events, between the first plot and what stands above it.
-fn arrange(
-    doc: &Doc,
-    full: Rect,
-    x0: f32,
-    x1: f32,
+/// How the plots share the height.
+#[derive(Clone, Copy, Default)]
+struct Fit {
     folded: bool,
+    compact: bool,
+    /// They may get higher than what is there.
+    touch: bool,
+    /// The room for the names of events, between the first plot and what stands above it.
     strip: f32,
-    snap: impl Fn(f32) -> f32,
-) -> Vec<PlotRects> {
+}
+
+fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, fit: Fit, snap: impl Fn(f32) -> f32) -> Vec<PlotRects> {
+    let Fit { folded, compact, touch, strip } = fit;
     let lanes: Vec<Vec<(usize, usize)>> = (0..doc.plots.len())
         .map(|p| {
             let on = doc.channels.iter().enumerate().filter(|(_, c)| c.on(p) && c.style != Style::Events);
@@ -455,13 +553,24 @@ fn arrange(
     let shown: Vec<usize> = (0..doc.plots.len()).filter(|p| !doc.plots[*p].hidden).collect();
     let lane_count: usize = shown.iter().map(|p| lanes[*p].len()).sum();
     let named = |p: usize| doc.channels.iter().any(|c| c.on(p) && c.visible && c.style.on_axis());
-    let header = |p: usize| if folded && named(p) { names::READOUTS } else { HEADER };
+    let header = |p: usize| match named(p) {
+        true if compact => names::grid_height(doc, p),
+        true if folded => names::READOUTS,
+        _ => HEADER,
+    };
     let headers: f32 = shown.iter().map(|p| header(*p)).sum();
     let room = full.height() - X_AXIS - strip - headers - GAP * (shown.len() as f32 - 1.0);
+    let caption = if compact { CAPTION } else { 0.0 };
     // Many lanes shrink before they squeeze out the lines.
-    let lane = LANE.min(room * 0.6 / lane_count.max(1) as f32).max(3.0);
-    let weight: f32 = shown.iter().filter(|p| has_lines[**p]).map(|p| doc.plots[*p].height).sum();
-    let free = (room - lane * lane_count as f32).max(40.0);
+    let lane = match touch {
+        true if compact => BAR,
+        true => LANE,
+        false => LANE.min(room * 0.6 / lane_count.max(1) as f32).max(3.0),
+    };
+    let lined = shown.iter().filter(|p| has_lines[**p]);
+    let weight: f32 = lined.clone().map(|p| doc.plots[*p].height).sum();
+    let least = if touch { TOUCHED * lined.count() as f32 } else { 40.0 };
+    let free = (room - (lane + caption) * lane_count as f32).max(least);
     let mut y = full.top();
     let mut out = Vec::new();
     for p in shown {
@@ -471,6 +580,7 @@ fn arrange(
         let line_bottom = if has_lines[p] { snap(top + free * plot.height / weight.max(0.01)) } else { top };
         let mut lane_top = line_bottom;
         let rows = lanes[p].iter().map(|(i, k)| {
+            lane_top += caption;
             let r = Rect::from_min_max(pos2(x0, snap(lane_top)), pos2(x1, snap(lane_top + lane)));
             lane_top += lane;
             (*i, *k, r)
@@ -495,10 +605,12 @@ fn interact(
     doc: &mut Doc,
     st: &mut PlotState,
     ui: &Ui,
-    theme: &Theme,
+    inner: &Ui,
+    env: &Env,
     rects: &[PlotRects],
     x_axis: Rect,
 ) -> Option<(Target, Pos2)> {
+    let theme = env.theme;
     let (scrolls, held) = ui.input(|i| {
         let scrolls = i.smooth_scroll_delta() != egui::Vec2::ZERO || i.zoom_delta() != 1.0;
         (scrolls, i.pointer.any_down() || i.pointer.any_released())
@@ -529,10 +641,18 @@ fn interact(
             }
         }
     }
+    if env.touch {
+        touch::begin(doc, st, ui, &areas, rects, x_axis, inner.clip_rect().with_max_y(x_axis.top()));
+    }
     let mut hover = None;
     for (target, rect) in areas {
+        let ui = if target == Target::X { ui } else { inner };
         let r = ui.interact(rect, base.with(target), Sense::click_and_drag());
-        act(doc, st, ui, rects, x_axis, target, &r);
+        if env.touch {
+            touch::act(doc, st, ui, rects, x_axis, target, &r);
+        } else {
+            act(doc, st, ui, rects, x_axis, target, &r);
+        }
         match target {
             Target::X => limits::x_card(doc, st, theme, &r),
             Target::Y(p, side) => limits::y_card(doc, st, theme, &r, p, side),
@@ -546,6 +666,10 @@ fn interact(
             Target::X => CursorIcon::ResizeHorizontal,
             Target::Y(..) => CursorIcon::ResizeVertical,
         });
+    }
+    if env.touch {
+        // A finger does not hover, and would hardly hit the gaps between the plots when it is to scroll.
+        return None;
     }
     if resize(doc, ui, theme, rects) {
         st.zoom_box = None;
@@ -590,24 +714,33 @@ fn resize(doc: &mut Doc, ui: &Ui, theme: &Theme, rects: &[PlotRects]) -> bool {
     busy
 }
 
-fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: Rect, target: Target, r: &Response) {
-    let (keys, scroll, pinch) = ui.input(|i| (i.modifiers, i.smooth_scroll_delta(), i.zoom_delta()));
-    let moves_x = !matches!(target, Target::Y(..));
-    let y_axes: Vec<(usize, Side)> = match target {
+fn y_axes(target: Target) -> Vec<(usize, Side)> {
+    match target {
         Target::Plot(p) => vec![(p, Side::Left), (p, Side::Right)],
         Target::Y(p, side) => vec![(p, side)],
         Target::X => Vec::new(),
-    };
+    }
+}
+
+/// Lets a plot or an axis show everything again.
+fn reset_target(doc: &mut Doc, st: &mut PlotState, target: Target) {
+    st.glide = None;
+    st.jump = Some(View::of(doc));
+    if !matches!(target, Target::Y(..)) {
+        doc.view = doc.full_view();
+    }
+    y_axes(target).iter().for_each(|(p, s)| doc.plots[*p].axes[*s as usize].manual = false);
+}
+
+fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: Rect, target: Target, r: &Response) {
+    let (keys, scroll, pinch) = ui.input(|i| (i.modifiers, i.smooth_scroll_delta(), i.zoom_delta()));
+    let moves_x = !matches!(target, Target::Y(..));
+    let y_axes = y_axes(target);
     // Over time, y stays as it is while x moves, or the lines would soon be out of sight. Curves move freely.
     let moves_y = matches!(target, Target::Y(..)) || !x_sorted(doc);
 
     if r.double_clicked() {
-        st.glide = None;
-        st.jump = Some(View::of(doc));
-        if moves_x {
-            doc.view = doc.full_view();
-        }
-        y_axes.iter().for_each(|(p, s)| doc.plots[*p].axes[*s as usize].manual = false);
+        reset_target(doc, st, target);
         return;
     }
 
@@ -624,17 +757,13 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
     if r.dragged_by(egui::PointerButton::Primary) && st.zoom_box.is_none() && d != egui::Vec2::ZERO {
         st.land(doc);
         if moves_x && d.x != 0.0 {
-            let by = d.x as f64 / x_axis.width() as f64 * (doc.view.1 - doc.view.0);
-            doc.view = limit_x(doc, (doc.view.0 - by, doc.view.1 - by));
+            pan_x(doc, x_axis, d.x);
         }
         if d.y != 0.0 {
             for (p, s) in &y_axes {
-                let a = &mut doc.plots[*p].axes[*s as usize];
                 // An axis that was zoomed has more to show above and below.
-                if moves_y || a.manual {
-                    let by = d.y as f64 / rects_of(rects, *p).lines.height().max(1.0) as f64 * (a.view.1 - a.view.0);
-                    a.view = (a.view.0 + by, a.view.1 + by);
-                    a.manual = true;
+                if moves_y || doc.plots[*p].axes[*s as usize].manual {
+                    pan_y(doc, rects_of(rects, *p).lines, (*p, *s), d.y);
                 }
             }
         }
@@ -674,24 +803,15 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
     let factor = (-scroll.y as f64 * 0.0035).exp() / pinch as f64;
     if factor != 1.0 {
         if moves_x {
-            let at = unlerp((x_axis.left() as f64, x_axis.right() as f64), pos.x as f64);
-            doc.view = limit_x(doc, zoom(doc.view, at, factor));
+            zoom_x(doc, x_axis, pos.x, factor);
         }
         for (p, s) in y_axes.iter().filter(|_| moves_y) {
-            let lines = rects_of(rects, *p).lines;
-            let at = ((lines.bottom() - pos.y) / lines.height().max(1.0)).clamp(0.0, 1.0) as f64;
-            let a = &mut doc.plots[*p].axes[*s as usize];
-            let v = zoom(a.view, at, factor);
-            if (1e-12..1e15).contains(&(v.1 - v.0)) {
-                a.view = v;
-                a.manual = true;
-            }
+            zoom_y(doc, rects_of(rects, *p).lines, (*p, *s), pos.y, factor);
         }
     }
     // With shift held, a mouse wheel scrolls sideways, too.
     if moves_x && scroll.x != 0.0 {
-        let by = scroll.x as f64 / x_axis.width() as f64 * (doc.view.1 - doc.view.0);
-        doc.view = limit_x(doc, (doc.view.0 - by, doc.view.1 - by));
+        pan_x(doc, x_axis, scroll.x);
     }
 }
 
@@ -857,7 +977,7 @@ fn paint_plot(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, p: usize, r
         for (n, (i, k, lane)) in r.lanes.iter().enumerate() {
             let c = &doc.channels[*i];
             let bit = c.shown().and_then(|s| s.lanes[*k].bit);
-            if env.folded {
+            if env.folded && !env.compact {
                 let name = bit.map_or_else(|| c.name.clone(), |b| c.bit_name(b));
                 let g = names::cut(ui, name, font.clone(), theme.subtext, LANE_NAME);
                 let at = pos2(lane.left() - 9.0 - g.size().x, lane.center().y - g.size().y / 2.0);
@@ -1030,7 +1150,7 @@ fn paint_x_axis(doc: &Doc, ui: &Ui, env: &Env, rects: &[PlotRects], r: Rect, ful
     let theme = env.theme;
     let painter = ui.painter();
     let font = FontId::proportional(FONT);
-    let bottom = rects.last().map_or(r.top(), |p| p.area.bottom());
+    let bottom = rects.last().map_or(r.top(), |p| end_of(p, r, env));
     let mut free = f32::NEG_INFINITY;
     for t in axis::x_ticks(x.kind, doc.view.0, doc.view.1, r.width() as f64 / 90.0) {
         let at = r.left() + unlerp(doc.view, t.at) as f32 * r.width();
@@ -1167,15 +1287,42 @@ fn paint_zoom_box(st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], x_axi
     }
 }
 
-/// A line through all plots at the pointer, with a dot on every line and the time below.
-fn paint_cursor(doc: &Doc, st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRects], map: &XMap, ppp: f32) {
-    let (Some(row), Some(x), Some(last)) = (st.row, &doc.x, rects.last()) else { return };
+/// Where the last plot ends, or what is in view of it.
+fn end_of(last: &PlotRects, x_axis: Rect, env: &Env) -> f32 {
+    if env.touch { last.area.bottom().min(x_axis.top()) } else { last.area.bottom() }
+}
+
+/// The size of the time at the cursor. A finger can drag it, which arrows at its ends show.
+fn pill_size(text: &egui::Galley, env: &Env) -> egui::Vec2 {
+    text.size() + if env.touch { vec2(40.0, 9.0) } else { vec2(14.0, 6.0) }
+}
+
+/// On touch screens, the plots reach to the edges, where the time has to stay in sight.
+fn pill_center(x: f32, half: f32, full: Rect, env: &Env) -> f32 {
+    if env.touch { x.min(full.right() - half - 2.0).max(full.left() + half + 2.0) } else { x }
+}
+
+/// A line through all plots at the pointer, with a dot on every line and the time below. Returns where that is.
+#[allow(clippy::too_many_arguments)]
+fn paint_cursor(
+    doc: &Doc,
+    st: &PlotState,
+    ui: &Ui,
+    inner: &Ui,
+    env: &Env,
+    rects: &[PlotRects],
+    map: &XMap,
+    ppp: f32,
+    x_axis: Rect,
+    full: Rect,
+) -> Option<Rect> {
+    let (row, x, last) = (st.row?, doc.x.as_ref()?, rects.last()?);
     let theme = env.theme;
-    let painter = ui.painter();
+    let painter = inner.painter();
     let at = map.x[row];
     let sx = last.area.left() + map.px(at) as f32 / ppp;
     if !last.area.x_range().expand(1.0).contains(sx) {
-        return;
+        return None;
     }
     for r in rects {
         let p = r.plot;
@@ -1188,16 +1335,26 @@ fn paint_cursor(doc: &Doc, st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRect
             }
         }
     }
-    if env.folded {
+    if env.folded && !env.compact {
         rects.iter().for_each(|r| paint_states(doc, st, painter, theme, r, row, sx));
     }
     // The values stand next to the names, so only the time is needed here.
     let ink = if theme.dark { theme.crust } else { Color32::WHITE };
+    let painter = ui.painter();
     let text = time_text(painter, x, at, ink);
-    let center = pos2(sx, last.area.bottom() + X_LABEL + 7.5);
-    let pill = Rect::from_center_size(center, text.size() + vec2(14.0, 6.0));
-    painter.rect_filled(pill, 6.0, theme.text);
+    let size = pill_size(&text, env);
+    let center = pos2(pill_center(sx, size.x / 2.0, full, env), end_of(last, x_axis, env) + X_LABEL + 7.5);
+    let pill = Rect::from_center_size(center, size);
+    painter.rect_filled(pill, if env.touch { 9.0 } else { 6.0 }, theme.text);
+    if env.touch && map.curve.is_none() {
+        for d in [-1.0, 1.0] {
+            let tip = center + vec2(d * (size.x / 2.0 - 7.0), 0.0);
+            let arrow = vec![tip + vec2(-3.5 * d, -3.5), tip, tip + vec2(-3.5 * d, 3.5)];
+            painter.add(egui::Shape::line(arrow, Stroke::new(1.5, ink)));
+        }
+    }
     painter.galley(pill.center() - text.size() / 2.0, text, ink);
+    Some(pill)
 }
 
 /// What the lanes show at the pointer, where the block there is too short for its text. The column has it otherwise.
@@ -1250,6 +1407,7 @@ mod tests {
         doc: Doc,
         st: PlotState,
         folded: bool,
+        phone: bool,
     }
 
     impl Rig {
@@ -1268,6 +1426,7 @@ mod tests {
                 doc,
                 st: PlotState::default(),
                 folded: false,
+                phone: false,
             };
             rig.frames(3);
             rig
@@ -1275,11 +1434,21 @@ mod tests {
 
         fn frame(&mut self, events: Vec<Event>) {
             self.time += 0.016;
-            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 820.0)));
+            let size = if self.phone { PHONE } else { vec2(1280.0, 820.0) };
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
             let mut raw = RawInput { time: Some(self.time), events, screen_rect, ..Default::default() };
             raw.events.insert(0, Event::ModifiersChanged(self.keys));
             let theme = Choice::Mocha.theme(true);
-            let env = Env { theme, gpu: &self.gpu, fit_y: false, folded: self.folded, clean: false, doc_id: 1 };
+            let env = Env {
+                theme,
+                gpu: &self.gpu,
+                fit_y: false,
+                folded: self.folded || self.phone,
+                touch: self.phone,
+                compact: self.phone,
+                clean: false,
+                doc_id: 1,
+            };
             let (doc, st, mut column) = (&mut self.doc, &mut self.st, names::COLUMN);
             let out = self.ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| show(doc, st, ui, &env, &mut column));
@@ -1306,12 +1475,189 @@ mod tests {
     }
 
     const PLOT: Pos2 = pos2(800.0, 300.0);
+    const PHONE: egui::Vec2 = vec2(390.0, 664.0);
+    /// On the first plot of a phone.
+    const SPOT: Pos2 = pos2(200.0, 150.0);
+
+    /// Fingers, in the way in which browsers report them: each press and release comes twice, first as if it were
+    /// of a mouse. All of them move the pointer, but mostly the first one does.
+    impl Rig {
+        fn phone(plots: usize) -> Self {
+            let mut rig = Self::new();
+            (1..plots).for_each(|_| _ = rig.doc.duplicate(0));
+            rig.phone = true;
+            rig.frames(3);
+            rig
+        }
+
+        fn touch(&mut self, id: u64, pos: Pos2, first: Pos2, phase: egui::TouchPhase) {
+            let (device_id, id) = (egui::TouchDeviceId(0), egui::TouchId(id));
+            let touch = Event::Touch { device_id, id, phase, pos, force: None };
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            match phase {
+                egui::TouchPhase::Start => {
+                    self.frame(vec![button(pos, true)]);
+                    self.frame(vec![button(first, true), touch]);
+                }
+                egui::TouchPhase::Move => self.frame(vec![Event::PointerMoved(first), touch]),
+                _ => {
+                    self.frame(vec![button(pos, false)]);
+                    self.frame(vec![button(first, false), Event::PointerGone, touch]);
+                }
+            }
+        }
+
+        fn tap(&mut self, at: Pos2) {
+            self.touch(1, at, at, egui::TouchPhase::Start);
+            self.touch(1, at, at, egui::TouchPhase::End);
+        }
+
+        fn swipe(&mut self, from: Pos2, by: egui::Vec2) {
+            self.touch(1, from, from, egui::TouchPhase::Start);
+            for n in 1..=8 {
+                let at = from + by * (n as f32 / 8.0);
+                self.touch(1, at, at, egui::TouchPhase::Move);
+            }
+            self.touch(1, from + by, from + by, egui::TouchPhase::End);
+        }
+
+        /// Two fingers around a point go from one distance to the other.
+        fn pinch(&mut self, center: Pos2, from: egui::Vec2, to: egui::Vec2) {
+            let ends = |half: egui::Vec2| (center - half, center + half);
+            let (a, b) = ends(from);
+            self.touch(1, a, a, egui::TouchPhase::Start);
+            self.touch(2, b, a, egui::TouchPhase::Start);
+            for n in 1..=8 {
+                let (a, b) = ends(from + (to - from) * (n as f32 / 8.0));
+                self.touch(1, a, a, egui::TouchPhase::Move);
+                self.touch(2, b, a, egui::TouchPhase::Move);
+            }
+            let (a, b) = ends(to);
+            self.touch(2, b, a, egui::TouchPhase::End);
+            self.touch(1, a, a, egui::TouchPhase::End);
+            self.frames(2);
+        }
+
+        fn y(&self) -> Range {
+            self.doc.plots[0].axes[0].view
+        }
+    }
+
+    fn near(a: Range, b: Range) -> bool {
+        let slack = (b.1 - b.0).abs() * 1e-3;
+        (a.0 - b.0).abs() < slack && (a.1 - b.1).abs() < slack
+    }
+
+    #[test]
+    fn a_tap_places_the_cursor_until_the_next_one() {
+        let mut r = Rig::phone(1);
+        assert_eq!(r.st.row, None);
+        r.tap(SPOT);
+        r.frames(60);
+        let row = r.st.row.expect("a cursor");
+        assert!((20..80).contains(&row));
+        // It stays at its sample while the view moves.
+        r.swipe(SPOT + vec2(0.0, 40.0), vec2(-80.0, 0.0));
+        r.frames(200);
+        assert_eq!(r.st.row, Some(row));
+        r.doc.view = r.doc.full_view();
+        r.tap(SPOT + vec2(60.0, 0.0));
+        r.frames(60);
+        let next = r.st.row.expect("a cursor");
+        assert!(next > row);
+        // A tap on the cursor removes it.
+        r.tap(SPOT + vec2(63.0, 30.0));
+        r.frames(2);
+        assert_eq!(r.st.row, None);
+    }
+
+    #[test]
+    fn a_double_tap_resets_and_leaves_the_cursor() {
+        let mut r = Rig::phone(1);
+        r.doc.view = (40.0, 50.0);
+        r.tap(SPOT);
+        r.frames(60);
+        let row = r.st.row.expect("a cursor");
+        r.tap(SPOT + vec2(50.0, 0.0));
+        r.tap(SPOT + vec2(50.0, 0.0));
+        r.frames(60);
+        assert_eq!((r.doc.view, r.st.row), (r.doc.full_view(), Some(row)));
+    }
+
+    #[test]
+    fn a_swipe_pans_or_scrolls() {
+        let mut r = Rig::phone(8);
+        r.doc.view = (40.0, 50.0);
+        let y = r.y();
+        assert!(r.st.touch.over > 100.0, "{}", r.st.touch.over);
+        // A slanted one only does what it began with.
+        r.swipe(SPOT, vec2(-100.0, 30.0));
+        r.frames(1);
+        let view = r.doc.view;
+        assert!(view.0 > 41.0 && (view.1 - view.0 - 10.0).abs() < 1e-6 && r.st.touch.scroll == 0.0, "{view:?}");
+        // It runs out.
+        r.frames(200);
+        let view = r.doc.view;
+        r.frames(5);
+        assert_eq!(r.doc.view, view);
+        r.swipe(SPOT + vec2(0.0, 200.0), vec2(20.0, -120.0));
+        r.frames(1);
+        assert!(r.st.touch.scroll > 80.0 && r.doc.view == view && near(r.y(), y), "{}", r.st.touch.scroll);
+        r.swipe(SPOT, vec2(0.0, 2000.0));
+        r.frames(300);
+        assert_eq!(r.st.touch.scroll, 0.0);
+        // Without anything to scroll, every swipe pans.
+        let mut r = Rig::phone(1);
+        r.doc.view = (40.0, 50.0);
+        assert_eq!(r.st.touch.over, 0.0);
+        r.swipe(SPOT, vec2(-60.0, 90.0));
+        assert!(r.doc.view.0 > 40.5);
+    }
+
+    #[test]
+    fn two_fingers_zoom_x_or_y_around_them() {
+        let mut r = Rig::phone(2);
+        let (full, y) = (r.doc.full_view(), r.y());
+        r.pinch(SPOT, vec2(30.0, 5.0), vec2(90.0, 5.0));
+        let view = r.doc.view;
+        let times = (full.1 - full.0) / (view.1 - view.0);
+        assert!((2.7..3.3).contains(&times) && view.0 > full.0 && view.1 < full.1, "{view:?}");
+        assert!(near(r.y(), y) && r.st.row.is_none());
+        // One above the other, they zoom y. Then a finger can move it, too.
+        let mut r = Rig::phone(2);
+        r.pinch(SPOT, vec2(3.0, 20.0), vec2(3.0, 40.0));
+        assert!(r.doc.view == full && r.doc.plots[0].axes[0].manual && !r.doc.plots[1].axes[0].manual);
+        let zoomed = r.y();
+        assert!(zoomed.1 - zoomed.0 < (y.1 - y.0) * 0.6);
+        r.swipe(SPOT, vec2(0.0, 40.0));
+        assert!(r.y().0 > zoomed.0);
+        // The next tap works again.
+        r.tap(SPOT);
+        r.frames(2);
+        assert!(r.st.row.is_some());
+    }
+
+    #[test]
+    fn plots_keep_a_height_for_fingers() {
+        let r = Rig::phone(8);
+        let full = Rect::from_min_size(Pos2::ZERO, PHONE);
+        let fit = Fit { folded: true, compact: true, touch: true, strip: 0.0 };
+        let rects = arrange(&r.doc, full, 40.0, 380.0, fit, |v| v);
+        assert!(rects.len() > 7 && rects.iter().all(|r| r.lines.height() > TOUCHED - 1.0));
+        assert!(rects.windows(2).all(|r| r[0].area.bottom() < r[1].header.top()));
+    }
 
     #[test]
     fn folded_names_leave_room_for_the_plots() {
         let r = Rig::new();
         let full = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
-        let arrange = |folded, strip| arrange(&r.doc, full, 60.0, 950.0, folded, strip, |v| v);
+        let arrange =
+            |folded, strip| arrange(&r.doc, full, 60.0, 950.0, Fit { folded, strip, ..Fit::default() }, |v| v);
         for (folded, strip) in [(false, 0.0), (false, STRIP), (true, 0.0), (true, STRIP)] {
             let rects = arrange(folded, strip);
             assert!((rects.last().unwrap().area.bottom() + X_AXIS - full.bottom()).abs() < 0.01);
