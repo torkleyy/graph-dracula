@@ -39,6 +39,7 @@ pub fn start() {
     if web_sys::window().is_none() {
         return worker::serve();
     }
+    worker::prepare();
     spawn_local(async {
         let runner = eframe::WebRunner::new();
         // The one of the runner writes to the console.
@@ -115,7 +116,6 @@ fn path_for(file: File) -> PathBuf {
 /// Has to be called when a tab closes.
 pub fn forget(path: &Path) {
     OPEN.with_borrow_mut(|open| open.retain(|(p, _)| p != path));
-    worker::forget(path);
 }
 
 /// The file or its content, or a text that says why there is none.

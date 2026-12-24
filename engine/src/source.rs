@@ -1,6 +1,8 @@
 //! Files that are read piece by piece, as one may be larger than the memory, and what is packed inside of them.
 
 use crate::formats::unpack::Frames;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 use std::{
     borrow::Cow,
     io::{self, BufRead, BufReader, Read},
@@ -16,6 +18,8 @@ pub trait Source: Sync {
     fn size(&self) -> u64;
     /// The `n` bytes from `at` on, or fewer if the file ends before.
     fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>>;
+    /// Closes the file until it is read again, as only some hundred can be open at once.
+    fn rest(&self) {}
 }
 
 fn slice(data: &[u8], at: u64, n: usize) -> &[u8] {
@@ -56,8 +60,22 @@ impl<S: Source + Send> Source for Arc<S> {
 /// A file as long as it was when it was opened.
 #[cfg(not(target_arch = "wasm32"))]
 struct Disk {
-    file: std::fs::File,
+    path: std::path::PathBuf,
+    file: Mutex<Option<Arc<std::fs::File>>>,
     size: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Disk {
+    fn file(&self) -> io::Result<Arc<std::fs::File>> {
+        let mut file = self.file.lock().unwrap();
+        if let Some(f) = &*file {
+            return Ok(f.clone());
+        }
+        let new = Arc::new(std::fs::File::open(&self.path)?);
+        *file = Some(new.clone());
+        Ok(new)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,13 +89,14 @@ impl Source for Disk {
         use std::os::unix::fs::FileExt;
         #[cfg(windows)]
         use std::os::windows::fs::FileExt;
+        let file = self.file()?;
         let mut out = vec![0; self.size.saturating_sub(at).min(n as u64) as usize];
         let mut filled = 0;
         while filled < out.len() {
             #[cfg(unix)]
-            let more = self.file.read_at(&mut out[filled..], at + filled as u64);
+            let more = file.read_at(&mut out[filled..], at + filled as u64);
             #[cfg(windows)]
-            let more = self.file.seek_read(&mut out[filled..], at + filled as u64);
+            let more = file.seek_read(&mut out[filled..], at + filled as u64);
             match more {
                 // It is shorter now.
                 Ok(0) => break,
@@ -89,6 +108,10 @@ impl Source for Disk {
         out.truncate(filled);
         Ok(Cow::Owned(out))
     }
+
+    fn rest(&self) {
+        *self.file.lock().unwrap() = None;
+    }
 }
 
 /// Opens a file, of which only the parts in use are in the memory.
@@ -97,7 +120,8 @@ pub fn open(path: &std::path::Path) -> io::Result<Box<dyn Source + Send>> {
     let mut file = std::fs::File::open(path)?;
     let about = file.metadata()?;
     if about.is_file() {
-        return Ok(Box::new(Disk { file, size: about.len() }));
+        let (path, file) = (path.to_owned(), Mutex::new(Some(Arc::new(file))));
+        return Ok(Box::new(Disk { path, file, size: about.len() }));
     }
     // Of a pipe, nothing can be read twice.
     let mut all = Vec::new();
@@ -501,5 +525,17 @@ pub mod tests {
                 assert_eq!(out, text.as_bytes()[at as usize..], "{at} {step}");
             }
         }
+    }
+
+    #[test]
+    fn files_rest_between_reads() {
+        let path = std::env::temp_dir().join(format!("graph-dracula-rest-{}", std::process::id()));
+        std::fs::write(&path, "abcdef").unwrap();
+        let file = open(&path).unwrap();
+        file.rest();
+        assert_eq!((file.size(), &*file.read(2, 3).unwrap(), &*file.read(4, 9).unwrap()), (6, &b"cde"[..], &b"ef"[..]));
+        file.rest();
+        std::fs::remove_file(&path).unwrap();
+        assert!(file.read(0, 1).is_err());
     }
 }

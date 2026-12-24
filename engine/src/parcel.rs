@@ -374,60 +374,76 @@ fn some_of<T: Pack>(all: &[T], at: &mut usize, out: &mut Vec<u8>) {
     *at += part.len();
 }
 
-/// Puts the values back together.
+/// The values of a column that have arrived.
 #[derive(Default)]
-pub struct Receiver {
-    column: usize,
+struct Arrived {
     chunks: Vec<Chunk>,
     tail: Vec<f64>,
     times: Vec<i64>,
     exact: Vec<u64>,
 }
 
+/// Puts the values back together.
+pub struct Receiver(Vec<Arrived>);
+
 impl Receiver {
-    /// Takes over a piece. None if it is not from a `Sender` for the same tables.
-    pub fn add(&mut self, piece: &[u8], tables: &mut [&mut Table]) -> Option<()> {
-        let mut from = Cut(piece);
-        let (column, field) = (from.size()?, *FIELDS.get(from.u8()? as usize)?);
-        if column != self.column {
-            self.finish(tables)?;
-            self.column = column;
-        }
-        while !from.0.is_empty() {
-            match field {
-                Field::Chunks => self.chunks.push(Pack::get(&mut from)?),
-                Field::Tail => self.tail.push(Pack::get(&mut from)?),
-                Field::Times => {
-                    self.times.reserve(from.0.len() / 8);
-                    self.times.extend(from.0.as_chunks().0.iter().map(|b| i64::from_le_bytes(*b)));
-                    from.0 = &[];
+    /// Takes the memory for long columns at once, since vectors that grow need more than that. None if there is too
+    /// little.
+    pub fn new<'t>(tables: impl Iterator<Item = &'t Table>) -> Option<Self> {
+        let mut all = Vec::new();
+        for t in tables {
+            for c in &t.columns {
+                let mut new = Arrived::default();
+                if let Data::Time { .. } = c.data {
+                    new.times.try_reserve_exact(t.rows).ok()?;
                 }
-                Field::Exact => {
-                    self.exact.reserve(from.0.len() / 8);
-                    self.exact.extend(from.0.as_chunks().0.iter().map(|b| u64::from_le_bytes(*b)));
-                    from.0 = &[];
+                if c.exact.is_some() {
+                    new.exact.try_reserve_exact(t.rows).ok()?;
+                }
+                all.push(new);
+            }
+        }
+        Some(Self(all))
+    }
+
+    /// Takes over a piece. None if it is not from a `Sender` for the same tables.
+    pub fn add(&mut self, piece: &[u8]) -> Option<()> {
+        let mut from = Cut(piece);
+        let to = self.0.get_mut(from.size()?)?;
+        match FIELDS.get(from.u8()? as usize)? {
+            Field::Chunks => {
+                while !from.0.is_empty() {
+                    to.chunks.push(Pack::get(&mut from)?);
                 }
             }
+            Field::Tail => to.tail.extend(from.0.as_chunks().0.iter().map(|b| f64::from_le_bytes(*b))),
+            Field::Times => to.times.extend(from.0.as_chunks().0.iter().map(|b| i64::from_le_bytes(*b))),
+            Field::Exact => to.exact.extend(from.0.as_chunks().0.iter().map(|b| u64::from_le_bytes(*b))),
         }
         Some(())
     }
 
-    /// Hands the values to their column. Has to be called after the last piece.
-    pub fn finish(&mut self, tables: &mut [&mut Table]) -> Option<()> {
-        let done = std::mem::take(self);
-        let Some(c) = tables.iter_mut().flat_map(|t| &mut t.columns).nth(done.column) else {
-            // There are no columns at all.
-            return (done.column == 0).then_some(());
-        };
-        match &mut c.data {
-            Data::Number(v) | Data::Text { codes: v, .. } => {
-                *v = Arc::new(Numbers::from_chunks(done.chunks, done.tail));
+    /// Hands the values to their columns. None if some are missing.
+    pub fn finish<'t>(self, tables: impl Iterator<Item = &'t mut Table>) -> Option<()> {
+        let mut all = self.0.into_iter();
+        for t in tables {
+            let rows = t.rows;
+            for (c, new) in t.columns.iter_mut().zip(all.by_ref()) {
+                match &mut c.data {
+                    Data::Number(v) | Data::Text { codes: v, .. } => {
+                        *v = Arc::new(Numbers::from_chunks(new.chunks, new.tail));
+                        (v.len() == rows).then_some(())?;
+                    }
+                    Data::Time { ns, .. } => {
+                        (new.times.len() == rows).then_some(())?;
+                        *ns = Arc::new(new.times);
+                    }
+                    _ => {}
+                }
+                if let Some(e) = &mut c.exact {
+                    *e = Arc::new(new.exact);
+                }
             }
-            Data::Time { ns, .. } => *ns = Arc::new(done.times),
-            _ => {}
-        }
-        if let Some(e) = &mut c.exact {
-            *e = Arc::new(done.exact);
         }
         Some(())
     }
@@ -464,11 +480,11 @@ mod tests {
         let mut out = Vec::new();
         sent.put(&mut out);
         let mut got: Vec<Table> = Pack::get(&mut Cut(&out)).unwrap();
-        let (mut to, mut tables) = (Receiver::default(), got.iter_mut().collect::<Vec<_>>());
+        let mut to = Receiver::new(got.iter()).unwrap();
         for piece in Sender::new(sent.iter()) {
-            to.add(&piece, &mut tables).unwrap();
+            to.add(&piece).unwrap();
         }
-        to.finish(&mut tables).unwrap();
+        to.finish(got.iter_mut()).unwrap();
         for (a, b) in sent.iter().zip(&got) {
             assert_eq!((a.rows, &a.notes, a.source), (b.rows, &b.notes, b.source));
             let encoding = |t: &Table| t.format.as_ref().map(|f| f.encoding);

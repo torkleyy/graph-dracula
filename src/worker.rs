@@ -2,9 +2,9 @@
 //! a memory of its own, which can have 4 GB like the one of the page, and is gone as a whole afterwards.
 
 use crate::{
-    csv::Table,
     doc::{Doc, Input, Open, Plan},
     load::{self, Choice, Failure, Loaded},
+    timeline::has_times,
 };
 use eframe::wasm_bindgen::{self, JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use engine::{
@@ -19,22 +19,21 @@ use std::{
     collections::VecDeque,
     future::poll_fn,
     io, panic,
-    path::{Path, PathBuf},
-    rc::{Rc, Weak},
+    rc::Rc,
     task::{Poll, Waker},
+    thread::LocalKey,
     time::Duration,
 };
 use web_sys::{
-    Blob, BlobPropertyBag, DedicatedWorkerGlobalScope, ErrorEvent, File, FileReaderSync, MessageEvent, Url, Worker,
-    WorkerOptions, WorkerType,
+    Blob, BlobPropertyBag, DedicatedWorkerGlobalScope, Event, File, FileReaderSync, MessageEvent, Response, Url,
+    Worker, WorkerOptions, WorkerType,
 };
 use web_time::Instant;
 
 const TOO_LARGE: &str = "This table is too large for the memory of the web version. The desktop version can open it.";
-const UNREADABLE: &str = "The browser could not read this file. It may be a folder, or have changed since.";
+const CLOSED: &str = "The file is closed.";
+const UNREADABLE: &str = "it may be a folder, or have changed since.";
 
-/// Files that are read at the same time. Each one may take a lot of memory.
-const AT_ONCE: usize = 2;
 /// The page shows nothing new for about this long.
 const BUSY: Duration = Duration::from_millis(30);
 
@@ -50,23 +49,24 @@ extern "C" {
 
 // ---------------------------------------------------------------- the page
 
+#[derive(Clone)]
 enum Said {
     Ready,
     Data(Uint8Array),
     End,
     /// It stopped because of an error in the program.
     Panic(String),
-    /// It stopped for another reason, which the browser gives.
+    /// It stopped for another reason, which the browser may give.
     Stopped(String),
-    /// Nobody wants the file any more.
-    Closed,
 }
 
 /// What a worker has said and nobody has taken yet.
 #[derive(Default)]
-struct Inbox {
+pub struct Inbox {
     said: VecDeque<Said>,
     waker: Option<Waker>,
+    /// Nobody waits for the files any more.
+    closed: bool,
 }
 
 impl Inbox {
@@ -76,75 +76,120 @@ impl Inbox {
     }
 }
 
-/// Some files, and what their worker has said.
-type Loading = (Vec<PathBuf>, Weak<RefCell<Inbox>>);
+/// Somebody waits for files. Loading them ends when this is dropped.
+#[derive(Default)]
+pub struct Wanted(Rc<RefCell<Inbox>>);
+
+impl Wanted {
+    /// For the one who loads them.
+    pub fn inbox(&self) -> Rc<RefCell<Inbox>> {
+        self.0.clone()
+    }
+}
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        let mut inbox = self.0.borrow_mut();
+        inbox.closed = true;
+        inbox.waker.take().into_iter().for_each(Waker::wake);
+    }
+}
+
+/// Places for work of which only some may go on at the same time.
+struct Places {
+    free: Cell<usize>,
+    waiting: RefCell<Vec<Waker>>,
+}
+
+impl Places {
+    const fn new(free: usize) -> Self {
+        Self { free: Cell::new(free), waiting: RefCell::new(Vec::new()) }
+    }
+}
 
 thread_local! {
-    /// The files that are being loaded.
-    static LOADING: RefCell<Vec<Loading>> = const { RefCell::new(Vec::new()) };
-    static RUNNING: Cell<usize> = const { Cell::new(0) };
-    static WAITING: RefCell<Vec<Waker>> = const { RefCell::new(Vec::new()) };
+    /// The script of the program. It is fetched at the start, since there may be another version or no network later.
+    static PROGRAM: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Files that are read at the same time. Each one may take a lot of memory.
+    static READING: Places = const { Places::new(2) };
+    /// Tables that the page takes over. The memory for the next one can only be known when the one before is complete.
+    static ARRIVING: Places = const { Places::new(1) };
+}
+
+struct Place(&'static LocalKey<Places>);
+
+impl Place {
+    async fn free(places: &'static LocalKey<Places>) -> Self {
+        poll_fn(|cx| {
+            places.with(|p| {
+                if let Some(rest) = p.free.get().checked_sub(1) {
+                    p.free.set(rest);
+                    return Poll::Ready(Self(places));
+                }
+                p.waiting.borrow_mut().push(cx.waker().clone());
+                Poll::Pending
+            })
+        })
+        .await
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let waiting = self.0.with(|p| {
+            p.free.set(p.free.get() + 1);
+            p.waiting.take()
+        });
+        waiting.into_iter().for_each(Waker::wake);
+    }
+}
+
+/// Has to be called at the start of the page.
+pub fn prepare() {
+    js_sys::futures::spawn_local(async {
+        let Some(window) = web_sys::window() else { return };
+        let Ok(answer) = window.fetch_with_str(&SCRIPT.with(ImportMeta::url)).await else { return };
+        let Some(text) = answer.unchecked_into::<Response>().text().ok() else { return };
+        if let Some(text) = text.await.ok().and_then(|t| t.as_string()) {
+            PROGRAM.set(Some(text));
+        }
+    });
+}
+
+/// An address for a script.
+fn link(script: &str) -> Result<String, JsValue> {
+    let kind = BlobPropertyBag::new();
+    kind.set_type("text/javascript");
+    let script = Blob::new_with_str_sequence_and_options(&Array::of1(&script.into()), &kind)?;
+    Url::create_object_url_with_blob(&script)
 }
 
 /// A worker that is loading files.
 struct Job {
     worker: Worker,
     inbox: Rc<RefCell<Inbox>>,
+    links: Vec<String>,
     _message: Closure<dyn FnMut(MessageEvent)>,
-    _error: Closure<dyn FnMut(ErrorEvent)>,
-}
-
-/// One of the places for a worker.
-struct Slot;
-
-impl Slot {
-    async fn free() -> Self {
-        poll_fn(|cx| {
-            if RUNNING.get() < AT_ONCE {
-                RUNNING.set(RUNNING.get() + 1);
-                return Poll::Ready(Self);
-            }
-            WAITING.with_borrow_mut(|w| w.push(cx.waker().clone()));
-            Poll::Pending
-        })
-        .await
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        RUNNING.set(RUNNING.get() - 1);
-        WAITING.take().into_iter().for_each(Waker::wake);
-    }
+    _error: Closure<dyn FnMut(JsValue)>,
 }
 
 impl Job {
-    fn new(paths: Vec<PathBuf>) -> Result<Self, JsValue> {
-        // The script has another name in every version, so there can be no file that names it.
-        let script = format!(
+    fn new(inbox: Rc<RefCell<Inbox>>) -> Result<Self, JsValue> {
+        let program = PROGRAM.with_borrow(|p| p.as_deref().map(link)).transpose()?;
+        let start = link(&format!(
             "import init from {:?};
             self.onmessage = (e) => init({{ module_or_path: e.data }})
                 .then(() => postMessage(true), (error) => setTimeout(() => {{ throw error; }}));",
-            SCRIPT.with(ImportMeta::url)
-        );
-        let kind = BlobPropertyBag::new();
-        kind.set_type("text/javascript");
-        let url = Url::create_object_url_with_blob(&Blob::new_with_str_sequence_and_options(
-            &Array::of1(&script.into()),
-            &kind,
-        )?)?;
+            program.clone().unwrap_or_else(|| SCRIPT.with(ImportMeta::url))
+        ))?;
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
-        let worker = Worker::new_with_options(&url, &options)?;
+        let worker = Worker::new_with_options(&start, &options)?;
 
-        let inbox = Rc::<RefCell<Inbox>>::default();
-        let (to, link) = (inbox.clone(), url);
+        let to = inbox.clone();
         let message = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
             let said = match e.data() {
-                d if d == JsValue::TRUE => {
-                    let _ = Url::revoke_object_url(&link);
-                    Said::Ready
-                }
+                d if d == JsValue::TRUE => Said::Ready,
                 d if d.is_null() => Said::End,
                 d => match d.as_string() {
                     Some(text) => Said::Panic(text),
@@ -154,45 +199,50 @@ impl Job {
             to.borrow_mut().push(said);
         });
         let to = inbox.clone();
-        let error = Closure::<dyn FnMut(ErrorEvent)>::new(move |e: ErrorEvent| {
-            // Otherwise it would count as one of the page.
-            e.prevent_default();
-            to.borrow_mut().push(Said::Stopped(e.message()));
+        let error = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| {
+            // There is no message if the script itself could not be loaded.
+            let text = js_sys::Reflect::get(&e, &"message".into()).ok().and_then(|m| m.as_string());
+            // Otherwise it would count as an error of the page.
+            e.unchecked_ref::<Event>().prevent_default();
+            to.borrow_mut().push(Said::Stopped(text.unwrap_or_default()));
         });
         worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
         worker.set_onerror(Some(error.as_ref().unchecked_ref()));
-        LOADING.with_borrow_mut(|l| {
-            l.retain(|(_, inbox)| inbox.strong_count() > 0);
-            l.push((paths, Rc::downgrade(&inbox)));
-        });
-        let job = Self { worker, inbox, _message: message, _error: error };
+        let links = program.into_iter().chain([start]).collect();
+        let job = Self { worker, inbox, links, _message: message, _error: error };
         job.worker.post_message(&wasm_bindgen::module())?;
         Ok(job)
     }
 
-    async fn next(&self) -> Said {
+    /// What it says next, or none if nobody waits for it any more.
+    async fn next(&self) -> Option<Said> {
         poll_fn(|cx| {
             let mut inbox = self.inbox.borrow_mut();
+            if inbox.closed {
+                return Poll::Ready(None);
+            }
             let said = inbox.said.pop_front();
             inbox.waker = Some(cx.waker().clone());
-            said.map_or(Poll::Pending, Poll::Ready)
+            said.map_or(Poll::Pending, |s| Poll::Ready(Some(s)))
         })
         .await
     }
 
     /// The bytes that come next, or none at the end.
     async fn data(&self) -> Result<Option<Vec<u8>>, String> {
-        match self.next().await {
+        let said = self.next().await.ok_or(CLOSED)?;
+        match said {
             Said::Data(d) => Ok(Some(d.to_vec())),
             Said::Ready | Said::End => Ok(None),
-            Said::Closed => Err("The file is closed.".into()),
-            // What is left of an error when there was no memory for more than the end of the program.
-            Said::Stopped(text) if text.contains("unreachable") => Err(TOO_LARGE.into()),
-            Said::Panic(text) if text.contains("capacity overflow") => Err(TOO_LARGE.into()),
-            Said::Stopped(text) => Err(format!("Loading stopped: {text}")),
-            Said::Panic(text) => {
-                let place = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues");
-                Err(format!("Loading stopped because of an internal error. Please report it at {place}\n\n{text}"))
+            Said::Panic(text) => Err(internal(&text)),
+            Said::Stopped(text) => {
+                // The reason may still be on its way.
+                wait(50).await;
+                let reason = self.inbox.borrow().said.iter().find_map(|s| match s {
+                    Said::Panic(text) => Some(internal(text)),
+                    _ => None,
+                });
+                Err(reason.unwrap_or_else(|| stopped(&text)))
             }
         }
     }
@@ -201,40 +251,58 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         self.worker.terminate();
+        self.links.iter().for_each(|l| _ = Url::revoke_object_url(l));
     }
 }
 
-/// Has to be called when nobody needs a file any more. Loading it then ends.
-pub fn forget(path: &Path) {
-    LOADING.with_borrow(|l| {
-        for inbox in l.iter().filter(|(paths, _)| paths.iter().any(|p| p == path)).filter_map(|l| l.1.upgrade()) {
-            inbox.borrow_mut().push(Said::Closed);
-        }
-    });
+/// What to say about a panic.
+fn internal(text: &str) -> String {
+    if text.contains("capacity overflow") {
+        return TOO_LARGE.into();
+    }
+    let place = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues");
+    format!("Loading stopped because of an internal error. Please report it at {place}\n\n{text}")
 }
 
-/// Whether the page can have so much more memory.
-fn has_room(bytes: u64) -> bool {
-    const PART: usize = 64 << 20;
-    let mut parts: Vec<Vec<u8>> = Vec::new();
-    (0..bytes.div_ceil(PART as u64)).all(|_| {
+/// What to say about an error that the browser tells.
+fn stopped(text: &str) -> String {
+    // Without memory, the program ends without a reason. Every browser has other words for that.
+    let small = text.to_lowercase();
+    match text {
+        "" => "The browser could not load this in the background. Reload the page to try again.".into(),
+        _ if ["unreachable", "memory", "allocation"].iter().any(|w| small.contains(w)) => TOO_LARGE.into(),
+        _ => format!("Loading stopped: {text}"),
+    }
+}
+
+/// Whether the page can have so many more bytes, of which some have to be in one piece.
+fn has_room(whole: &[u64], bytes: u64) -> bool {
+    const PART: u64 = 64 << 20;
+    let parts = std::iter::repeat_n(PART, bytes.div_ceil(PART) as usize + 1);
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    whole.iter().copied().chain(parts).all(|n| {
         let mut part = Vec::new();
-        let good = part.try_reserve_exact(PART).is_ok();
-        parts.push(part);
+        let good = usize::try_from(n).is_ok_and(|n| part.try_reserve_exact(n).is_ok());
+        all.push(part);
         good
     })
 }
 
-/// Loads files like `load::load`.
-async fn load(inputs: Vec<Input>, join: bool, choice: &Choice) -> Result<Vec<Loaded>, Failure> {
-    let _slot = Slot::free().await;
+/// Loads files like `load::load`. The place is for what the page does with them.
+async fn load(
+    inputs: Vec<Input>,
+    join: bool,
+    choice: &Choice,
+    inbox: Rc<RefCell<Inbox>>,
+) -> Result<(Vec<Loaded>, Place), Failure> {
+    const LOST: &str = "The loaded table did not arrive.";
+    let _place = Place::free(&READING).await;
     let files = inputs.iter().map(|i| crate::web::file(&i.path)).collect::<Array>();
     if let (1, Some(text)) = (inputs.len(), files.get(0).as_string()) {
         return Err(Failure { text, unreadable: true });
     }
-    let paths = inputs.iter().map(|i| i.path.clone()).collect();
     let refused = |e: JsValue| format!("The browser cannot load files in the background: {e:?}");
-    let job = Job::new(paths).map_err(refused)?;
+    let job = Job::new(inbox).map_err(refused)?;
     job.data().await?;
 
     let mut request = Vec::new();
@@ -244,52 +312,70 @@ async fn load(inputs: Vec<Input>, join: bool, choice: &Choice) -> Result<Vec<Loa
     job.worker.post_message(&Array::of2(&Uint8Array::from(&request[..]), &files)).map_err(refused)?;
     let answer = job.data().await?.unwrap_or_default();
     let mut answer = Cut(&answer);
-    let read = "The loaded table did not arrive.";
-    if let Some(e) = Option::<Failure>::get(&mut answer).ok_or_else(|| read.to_owned())? {
+    if let Some(e) = Option::<Failure>::get(&mut answer).ok_or_else(|| LOST.to_owned())? {
         return Err(e);
     }
-    let (size, mut all) = <(u64, Vec<Loaded>)>::get(&mut answer).ok_or_else(|| read.to_owned())?;
-    // To draw the values quickly, the page also keeps the least and the greatest one of every 32.
-    let extra = |t: &Table| t.rows as u64 * (t.columns.len() as u64 / 2 + 8);
-    if !has_room(size + all.iter().map(|l| extra(&l.table)).sum::<u64>()) {
-        return Err(TOO_LARGE.to_owned().into());
-    }
-    let mut tables: Vec<&mut Table> = all.iter_mut().map(|l| &mut l.table).collect();
-    let mut to = Receiver::default();
+    let (size, mut all) = <(u64, Vec<Loaded>)>::get(&mut answer).ok_or_else(|| LOST.to_owned())?;
+    let page = Place::free(&ARRIVING).await;
+    let mut to = Receiver::new(all.iter().map(|l| &l.table))
+        .filter(|_| has_room(&[], size))
+        .ok_or_else(|| TOO_LARGE.to_owned())?;
     loop {
         // One at a time, so that the page can draw in between.
         job.worker.post_message(&JsValue::NULL).map_err(refused)?;
         let Some(piece) = job.data().await? else { break };
-        to.add(&piece, &mut tables).ok_or_else(|| read.to_owned())?;
+        to.add(&piece).ok_or_else(|| LOST.to_owned())?;
     }
-    to.finish(&mut tables).ok_or_else(|| read.to_owned())?;
-    Ok(all)
+    to.finish(all.iter_mut().map(|l| &mut l.table)).ok_or_else(|| LOST.to_owned())?;
+    Ok((all, page))
+}
+
+async fn wait(ms: i32) {
+    let mut start = |done: js_sys::Function, _| {
+        let set = |w: web_sys::Window| w.set_timeout_with_callback_and_timeout_and_arguments_0(&done, ms);
+        let _ = web_sys::window().map(set);
+    };
+    let _ = Promise::new(&mut start).await;
 }
 
 /// Lets the page draw and react if that was a while ago.
 async fn breathe(last: &mut Instant) {
-    if last.elapsed() > BUSY {
-        let mut wait = |done: js_sys::Function, _| {
-            let _ = web_sys::window().map(|w| w.set_timeout_with_callback(&done));
-        };
-        let _ = Promise::new(&mut wait).await;
+    // Nobody sees a hidden page, and browsers let it wait for up to a minute each time.
+    let hidden = web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden());
+    if last.elapsed() > BUSY && !hidden {
+        wait(0).await;
         *last = Instant::now();
     }
 }
 
 /// Opens files like `Doc::open_files`.
-pub async fn open(inputs: Vec<Input>, join: bool, how: &Open) -> Result<Vec<Doc>, Failure> {
+pub async fn open(inputs: Vec<Input>, join: bool, how: &Open, inbox: Rc<RefCell<Inbox>>) -> Result<Vec<Doc>, Failure> {
     let start = Instant::now();
     let path = inputs.first().map(|i| i.path.clone()).unwrap_or_default();
     let plan = Plan::new(&path, how)?;
-    let loaded = load(inputs, join, &plan.choice).await?;
+    let (loaded, _page) = load(inputs, join, &plan.choice, inbox.clone()).await?;
+    let too_large = || Failure::from(TOO_LARGE.to_owned());
     let (mut docs, mut last) = (Vec::new(), start);
     for l in loaded {
         breathe(&mut last).await;
+        // The times of all rows, their numbers and what becomes the x axis.
+        let rows = l.table.rows as u64;
+        let whole: &[u64] = if has_times(&l.table, &l.stats) { &[rows * 8, rows * 4] } else { &[] };
+        if !has_room(whole, rows * 8) {
+            return Err(too_large());
+        }
         let mut doc = plan.document(l, start);
-        breathe(&mut last).await;
-        while doc.finish_one() {
+        loop {
             breathe(&mut last).await;
+            if inbox.borrow().closed {
+                return Err(CLOSED.to_owned().into());
+            }
+            if !has_room(&[], doc.next_size()) {
+                return Err(too_large());
+            }
+            if !doc.finish_one() {
+                break;
+            }
         }
         docs.push(doc);
     }

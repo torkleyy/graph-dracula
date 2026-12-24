@@ -11,7 +11,12 @@ use crate::{
     watch::End,
 };
 use engine::{cut::Cut, parcel::Pack, source::Source};
-use std::path::Path;
+use std::{
+    borrow::Cow,
+    io,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 /// Why a file did not open.
 #[derive(Debug)]
@@ -107,7 +112,30 @@ pub fn load(files: Vec<File>, join: bool, choice: &Choice) -> Result<Vec<Loaded>
     }
 }
 
+/// Remembers whether a file could not be read, unlike one that has something wrong in it.
+struct Watched<'a> {
+    content: &'a dyn Source,
+    failed: AtomicBool,
+}
+
+impl Source for Watched<'_> {
+    fn size(&self) -> u64 {
+        self.content.size()
+    }
+
+    fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>> {
+        self.content.read(at, n).inspect_err(|_| self.failed.store(true, Relaxed))
+    }
+}
+
 fn single(input: &Input, content: &dyn Source, choice: &Choice) -> Result<Vec<Loaded>, Failure> {
+    let content = Watched { content, failed: AtomicBool::new(false) };
+    tables(input, &content, choice).map_err(|text| Failure { text, unreadable: content.failed.load(Relaxed) })
+}
+
+fn tables(input: &Input, content: &dyn Source, choice: &Choice) -> Result<Vec<Loaded>, String> {
+    // From before reading: if the file gets longer meanwhile, that is still to come.
+    let whole = End::of(content);
     let formats::Tables { list, several } =
         formats::tables(&name_of(&input.path), content, &input.parts, formats::MOST)?;
     let mut all = Vec::new();
@@ -120,9 +148,9 @@ fn single(input: &Input, content: &dyn Source, choice: &Choice) -> Result<Vec<Lo
             table = part.load(&c.csv)?;
         }
         if table.rows == 0 {
-            return Err("The file has a header, but no rows.".to_owned().into());
+            return Err("The file has a header, but no rows.".into());
         }
-        let end = End::of(content).filter(|_| part.is_plain() && table.format.is_some());
+        let end = whole.clone().filter(|_| part.is_plain() && table.format.is_some());
         let (stats, joined, shares) = (statistics(&table), 1, Vec::new());
         all.push(Loaded { file: part.file, part: part.name, several, end, table, stats, config, joined, shares });
     }
@@ -136,15 +164,17 @@ fn joined(files: Vec<File>, choice: &Choice) -> Result<Loaded, Failure> {
     let found = par::map(files.len(), |i| {
         let (input, content) = &files[i];
         let content = content.as_ref().map_err(String::clone)?;
-        formats::tables(&name_of(&input.path), &**content, &input.parts, usize::MAX)
+        let found = formats::tables(&name_of(&input.path), &**content, &input.parts, usize::MAX);
+        content.rest();
+        found
     });
     let (mut tables, mut notes, mut reason) = (Vec::new(), Vec::new(), None);
-    for ((input, _), found) in files.iter().zip(found) {
+    for ((input, content), found) in files.iter().zip(found) {
         let file = name_of(&input.path);
         match found {
             Ok(formats::Tables { list, several }) => tables.extend(list.into_iter().map(|(part, table)| {
                 let name = part.name.as_ref().filter(|_| several).map(|p| format!("{file} · {p}"));
-                (name.unwrap_or_else(|| file.clone()), part, table)
+                (name.unwrap_or_else(|| file.clone()), (part, content), table)
             })),
             Err(e) => {
                 notes.push(format!("{file} is left out: {e}"));
@@ -158,13 +188,18 @@ fn joined(files: Vec<File>, choice: &Choice) -> Result<Loaded, Failure> {
             names.push(c.name.clone());
         }
     }
-    let file = tables.first().map_or_else(|| name_of(&path), |(_, part, _)| part.file.clone());
+    let file = tables.first().map_or_else(|| name_of(&path), |(_, (part, _), _)| part.file.clone());
     let picked = choice.pick(&file, &names);
     let config = picked.map(|i| &choice.configs[i]);
     let mut again = Vec::new();
     if let Some(c) = config.filter(|c| !c.csv.is_empty()) {
         tables.iter_mut().for_each(|t| t.2.columns.clear());
-        again = par::map(tables.len(), |i| tables[i].1.load(&c.csv));
+        again = par::map(tables.len(), |i| {
+            let (part, content) = &tables[i].1;
+            let table = part.load(&c.csv);
+            content.iter().for_each(|c| c.rest());
+            table
+        });
     }
     let mut again = again.into_iter();
     let mut good = Vec::new();
@@ -205,6 +240,8 @@ fn joined(files: Vec<File>, choice: &Choice) -> Result<Loaded, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doc::{Doc, Open};
+    use std::path::PathBuf;
 
     #[test]
     fn a_worker_gets_the_same_choice() {
@@ -217,5 +254,42 @@ mod tests {
         let (inputs, (join, got)) = <(Vec<Input>, (bool, Choice))>::get(&mut Cut(&out)).unwrap();
         whole.channels.clear();
         assert_eq!((inputs, join, got.always, got.configs), (vec![input], true, false, vec![Config::default(), whole]));
+    }
+
+    #[test]
+    fn a_failing_drive_is_no_damaged_file() {
+        struct Failing(Vec<u8>);
+        impl Source for Failing {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+
+            fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>> {
+                if at > 1 << 20 { Err(io::Error::other("The drive is gone.")) } else { self.0.read(at, n) }
+            }
+        }
+        let load = |content: Box<dyn Source + Send>| {
+            let failure =
+                load(vec![(Input::from(PathBuf::from("a.csv")), Ok(content))], false, &Choice::default()).err();
+            failure.map(|f| (f.text, f.unreadable))
+        };
+        let rows: String = "t,v\n".to_owned() + &(0..400_000).map(|i| format!("{i},1\n")).collect::<String>();
+        assert_eq!(
+            load(Box::new(Failing(rows.into_bytes()))),
+            Some(("The file could not be read: The drive is gone.".into(), true))
+        );
+        assert_eq!(load(Box::new(b"PAR1".to_vec())).map(|f| f.1), Some(false));
+    }
+
+    #[test]
+    fn a_folder_may_have_more_files_than_can_be_open() {
+        let dir = std::env::temp_dir().join(format!("graph-dracula-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..400 {
+            std::fs::write(dir.join(format!("{i}.csv")), format!("time,v\n{},1\n{},2\n", i * 2, i * 2 + 1)).unwrap();
+        }
+        let docs = Doc::open_files(&[dir.clone().into()], false, &Open::Matching).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((docs[0].joined, docs[0].table.rows, docs[0].messages.len()), (400, 800, 0));
     }
 }

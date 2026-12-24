@@ -1,7 +1,7 @@
 //! Finds the column that the rows of a table go by, and reads its times.
 
 use crate::{
-    csv::{Data, Table, find_columns},
+    csv::{Column, Data, Table, find_columns},
     join,
     numbers::Numbers,
     par,
@@ -196,6 +196,12 @@ pub struct Times {
     /// As spelled out in the file, in minutes.
     pub offset: Option<i32>,
     pub dated: bool,
+}
+
+/// Whether some columns may be the time of the rows.
+pub fn has_times(t: &Table, stats: &[Stats]) -> bool {
+    let one = |(c, s): (&Column, &Stats)| matches!(c.data, Data::Time { .. }) || epoch_scale(&c.name, s).is_some();
+    t.columns.iter().zip(stats).any(one)
 }
 
 /// None if the x axis is no time.

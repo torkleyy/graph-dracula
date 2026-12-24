@@ -372,7 +372,9 @@ fn build_x(t: &Table, stats: &[Stats], source: XSource, time: &TimeConfig, zone:
     if let Some(shift) = time.shift.filter(|_| dated) {
         ns.iter_mut().filter(|v| **v != i64::MIN).for_each(|v| *v = v.saturating_add(shift.0));
     }
-    let mut keep: Vec<u32> = (0..ns.len() as u32).filter(|i| ns[*i as usize] != i64::MIN).collect();
+    // Its size is known, and there may not be room for a larger one.
+    let mut keep: Vec<u32> = Vec::with_capacity(ns.len());
+    keep.extend((0..ns.len() as u32).filter(|i| ns[*i as usize] != i64::MIN));
     let skipped = ns.len() - keep.len();
     x.turned = keep.windows(2).any(|w| ns[w[0] as usize] > ns[w[1] as usize]);
     let mut ordered = !x.turned;
@@ -653,7 +655,12 @@ impl Doc {
         if inputs.is_empty() {
             return Err("This folder has no files with tables.".to_owned().into());
         }
-        let open = |i: usize| (inputs[i].clone(), source::open(&inputs[i].path).map_err(|e| explain(e).text));
+        let open = |i: usize| {
+            let file = source::open(&inputs[i].path).map_err(|e| explain(e).text);
+            // A folder may have more files than can be open at once.
+            file.iter().filter(|_| inputs.len() > 1).for_each(|f| f.rest());
+            (inputs[i].clone(), file)
+        };
         Self::read(par::map(inputs.len(), open), join || folder, how, start)
     }
 
@@ -790,6 +797,23 @@ impl Doc {
     pub fn finish(&mut self) {
         self.waiting = false;
         self.refresh();
+    }
+
+    /// About how many bytes that takes for the next one.
+    #[cfg(target_arch = "wasm32")]
+    pub fn next_size(&self) -> u64 {
+        let (Some(i), Some(x)) = (self.missing().next(), &self.x) else { return 0 };
+        let (rows, c) = (x.values.len() as u64, &self.channels[i]);
+        let stats = c.column().map(|c| self.stats[c]);
+        let shared = c.column().is_some_and(|c| plain_values(&self.table.columns[c].data).is_some());
+        let copy = if shared && x.order.is_none() { 0 } else { 8 };
+        let lanes = match c.style {
+            Style::Bits => stats.map_or(16, |s| 64 - (s.max as u64).leading_zeros() as u64).clamp(1, 16),
+            Style::State | Style::Events => 1,
+            _ => 0,
+        };
+        // Each change has a row and a value, in vectors that may be twice as large as they need to be.
+        rows * (copy + 1) + lanes * stats.map_or(rows, |s| s.changes as u64) * 24
     }
 
     /// The same for only one of them. False if nothing was left to do.

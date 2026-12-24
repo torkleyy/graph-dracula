@@ -45,7 +45,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.107"
-web-sys = { version = "0.3.107", features = ["Blob", "BlobPropertyBag", "DedicatedWorkerGlobalScope", "Document", "Element", "ErrorEvent", "File", "FileList", "FileReaderSync", "HtmlCanvasElement", "HtmlElement", "HtmlInputElement", "MediaQueryList", "MessageEvent", "Navigator", "Url", "Window", "Worker", "WorkerOptions", "WorkerType"] }
+web-sys = { version = "0.3.107", features = ["Blob", "BlobPropertyBag", "DedicatedWorkerGlobalScope", "Document", "Element", "Event", "File", "FileList", "FileReaderSync", "HtmlCanvasElement", "HtmlElement", "HtmlInputElement", "MediaQueryList", "MessageEvent", "Navigator", "Response", "Url", "Window", "Worker", "WorkerOptions", "WorkerType"] }
 
 [workspace]
 members = ["engine"]
