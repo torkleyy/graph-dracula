@@ -2,7 +2,7 @@
 //!
 //! `GRAPH_DRACULA_SCRIPT` names a file with one command per line:
 //! `move x y`, `down left|right`, `up left|right`, `tap` (both in one frame), `scroll dx dy`, `shift on|off`, `cmd KEY`,
-//! `ctrl KEY`, `key KEY`, `text …`, `set theme|layout NAME`, `size w h`, `wait FRAMES`, `shot file.bmp`, `bench FRAMES`
+//! `ctrl KEY`, `key KEY`, `text …`, `set theme NAME`, `size w h`, `wait FRAMES`, `shot file.bmp`, `bench FRAMES`
 //! (zooms in and out, prints CPU times), `quit`. Each runs in its own frame, once all files are loaded.
 //! Copying the view writes `copy.bmp` next to the settings instead of using the clipboard.
 
@@ -92,7 +92,6 @@ impl Script {
             }
             "set" => match (args.first(), toml::from_str::<Settings>(&format!("{} = {:?}", args[0], args[1]))) {
                 (Some(&"theme"), Ok(s)) => settings.theme = s.theme,
-                (Some(&"layout"), Ok(s)) => settings.layout = s.layout,
                 (_, e) => eprintln!("{line}: {:?}", e.err()),
             },
             "size" => ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(number(0), number(1)))),

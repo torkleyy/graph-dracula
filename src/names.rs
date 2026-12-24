@@ -1,4 +1,4 @@
-//! The names of the channels: next to the plots or above them, depending on the layout. A swatch
+//! The names of the channels: in a column next to the plots or, if that is folded, above them. A swatch
 //! shows or hides its channel, a click on a name opens the editor, and dragging a name moves the
 //! channel to another plot.
 
@@ -7,9 +7,8 @@ use crate::{
     config::{BitDetails, Side, Style, Text},
     doc::{Channel, Doc, Source, Use},
     expr,
-    layout::{Layout, medium, semibold},
     plots::{PlotRects, PlotState, describe_at},
-    theme::{ACCENTS, Ink, Theme},
+    theme::{ACCENTS, Ink, Theme, medium, semibold},
     timeline::XSource,
 };
 use eframe::egui::{
@@ -137,7 +136,7 @@ pub fn react(
     hovered
 }
 
-// ---------------------------------------------------------------- Tracks
+// ---------------------------------------------------------------- the column
 
 /// One plot's part of the column: lines from the top, lanes next to their lane.
 /// `rest` is the row to show while the pointer is elsewhere.
@@ -194,9 +193,9 @@ fn track_row(
     let dot = pos2(row.left() + 12.0, row.center().y);
     let bit = lane.flatten();
     if react(doc, st, ui, row, Some(dot), ("track", i, bit), i) {
-        painter.rect_filled(row, 6.0, Layout::Tracks.tones(theme).edge.gamma_multiply(0.7));
+        painter.rect_filled(row, 6.0, theme.edge().gamma_multiply(0.7));
     } else if st.near == Some(i) && bit.is_none() {
-        painter.rect_filled(row, 6.0, Layout::Tracks.tones(theme).edge.gamma_multiply(0.4));
+        painter.rect_filled(row, 6.0, theme.edge().gamma_multiply(0.4));
     }
     let c = &doc.channels[i];
     let at = st.row.filter(|_| c.shown().is_some());
@@ -264,7 +263,7 @@ fn x_row(doc: &mut Doc, st: &PlotState, ui: &Ui, theme: &Theme, row: Rect, rest:
     let painter = ui.painter();
     let y = row.center().y;
     if active {
-        painter.rect_filled(row, 6.0, Layout::Tracks.tones(theme).edge.gamma_multiply(0.7));
+        painter.rect_filled(row, 6.0, theme.edge().gamma_multiply(0.7));
     }
     // An arrow along the axis stands where channels have their swatch.
     let (middle, stroke) = (pos2(row.left() + 12.0, y), Stroke::new(1.3, theme.subtext));
@@ -298,10 +297,10 @@ fn x_row(doc: &mut Doc, st: &PlotState, ui: &Ui, theme: &Theme, row: Rect, rest:
     painter.galley(pos2(left, y - name.size().y / 2.0), name, theme.text);
 }
 
-// ---------------------------------------------------------------- Instrument
+// ---------------------------------------------------------------- the folded column
 
-/// Height above the plots if the values stand next to the names, for want of room.
-pub const COMPACT: f32 = 32.0;
+/// Height of the row with names and values above a plot.
+pub const READOUTS: f32 = 32.0;
 
 /// Space between two readouts, and what has to stay free for the number of those that are missing.
 const SPACE: f32 = 28.0;
@@ -321,7 +320,7 @@ fn fitting(items: &[(f32, u8)], mut room: f32) -> Vec<bool> {
     fits
 }
 
-/// Large values above the plot. `rest` is the row to show while the pointer is elsewhere.
+/// Names and values above the plot. `rest` is the row to show while the pointer is elsewhere.
 /// Where there is no room for all, those of channels that hardly change are left out first.
 pub fn readouts(
     doc: &mut Doc,
@@ -334,11 +333,10 @@ pub fn readouts(
 ) {
     let painter = ui.painter().clone();
     let color = if st.row.is_some() { theme.text } else { theme.overlay };
-    let compact = r.header.height() <= COMPACT;
     let ends = (r.header.left() + 18.0, r.header.right() - 18.0);
     let mut items = Vec::new();
     // The values get smaller before some are left out.
-    for size in if compact { [14.0, 12.0] } else { [23.0, 16.0] } {
+    for size in [14.0, 12.0] {
         items.clear();
         for side in [Side::Right, Side::Left] {
             let mut members = lines_on(doc, p, side);
@@ -353,14 +351,13 @@ pub fn readouts(
                 }
                 let tone = if st.near == Some(i) { theme.text } else { theme.subtext };
                 let name = cut(ui, c.name.clone(), medium(12.0), tone, 220.0);
-                let text = describe_at(doc, c, st.row.or(rest));
-                // Large values have the same space between their digits.
+                // Without a row, there is no value to show.
+                let text = st.row.or(rest).map_or(String::new(), |row| describe_at(doc, c, Some(row)));
                 let split = text.strip_suffix(c.unit.as_str()).and_then(|v| v.strip_suffix('\u{a0}'));
                 let (value, unit) = split.map_or((text.as_str(), ""), |v| (v, c.unit.as_str()));
                 let value = cut(ui, value.to_owned(), semibold(size), color, 260.0);
                 let unit = painter.layout_no_wrap(unit.to_owned(), FontId::proportional(13.0), theme.subtext);
-                let (above, below) = (name.size().x + 14.0, value.size().x + unit.size().x + 4.0);
-                let width = if compact { above + 8.0 + below } else { above.max(below) };
+                let width = name.size().x + 22.0 + value.size().x + unit.size().x + 4.0;
                 items.push((side, i, width, name, value, unit));
             }
         }
@@ -387,8 +384,8 @@ pub fn readouts(
         let line = |g: &Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.glyphs.first().map_or(0.0, |g| g.pos.y));
         let (name_width, name_line) = (name.size().x, line(&name));
         painter.galley(pos2(x + 14.0, top), name, theme.subtext);
-        // The value and its unit stand on one line, in compact cards with the name.
-        let (x, base) = if compact { (x + name_width + 22.0, top + name_line) } else { (x, top + 14.0 + line(&value)) };
+        // All three stand on one line.
+        let (x, base) = (x + name_width + 22.0, top + name_line);
         painter.galley(pos2(x + value.size().x + 4.0, base - line(&unit)), unit, theme.subtext);
         let at = pos2(x, base - line(&value));
         painter.galley(at, value, color);
@@ -587,7 +584,7 @@ pub fn drop_target(doc: &mut Doc, ui: &Ui, theme: &Theme, bands: &[Rect], below:
 }
 
 /// The card with the settings of the channel that was clicked.
-pub fn editor(doc: &mut Doc, st: &mut State, ui: &Ui, theme: &Theme, layout: Layout) {
+pub fn editor(doc: &mut Doc, st: &mut State, ui: &Ui, theme: &Theme) {
     let ctx = ui.ctx();
     // A tap on another name moves the editor there at once.
     drop_blank(doc, st);
@@ -601,16 +598,15 @@ pub fn editor(doc: &mut Doc, st: &mut State, ui: &Ui, theme: &Theme, layout: Lay
         st.edited = None;
         return;
     };
-    let fill = layout.tones(theme).plot;
-    let frame = egui::Frame::window(&ctx.global_style()).fill(fill).inner_margin(12.0);
+    let frame = egui::Frame::window(&ctx.global_style()).inner_margin(12.0);
     let area = egui::Area::new(Id::unique("editor")).order(egui::Order::Middle).fixed_pos(at).constrain(true);
     let r = area.show(ctx, |ui| {
         frame.show(ui, |ui| {
             ui.set_width(EDITOR);
             // Fields need to be told apart from the card.
-            ui.visuals_mut().text_edit_bg_color = Some(layout.tones(theme).window);
-            ui.visuals_mut().widgets.inactive.weak_bg_fill = layout.tones(theme).window;
-            ui.visuals_mut().widgets.inactive.bg_fill = layout.tones(theme).window;
+            ui.visuals_mut().text_edit_bg_color = Some(theme.window());
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = theme.window();
+            ui.visuals_mut().widgets.inactive.bg_fill = theme.window();
             inspector(doc, st, i, ui, theme);
         });
     });

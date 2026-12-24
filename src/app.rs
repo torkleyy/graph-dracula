@@ -6,11 +6,10 @@ use crate::{
     doc::{Doc, Failure, Input, Open, Range},
     events,
     gpu::Gpu,
-    layout::{self, medium},
     limits, names,
     plots::{self, Env, PlotState},
     source::{self, Feed, Request},
-    theme::{self, Choice, Theme},
+    theme::{self, Choice, Theme, medium, semibold},
     watch::{Stamp, Watch},
     zone::Zone,
 };
@@ -43,7 +42,7 @@ const MOUSE: [(&str, &str); 11] = [
     ("Click a name, its swatch", "Edit or hide the channel"),
     ("Drag a name", "Move it to another plot"),
 ];
-const KEYS: [(&str, &str); 10] = [
+const KEYS: [(&str, &str); 11] = [
     ("O", "Open files"),
     ("⇧O", "Join files into one timeline"),
     ("W", "Close the file"),
@@ -52,6 +51,7 @@ const KEYS: [(&str, &str); 10] = [
     ("C", "Copy the view as an image"),
     ("E", "List the events"),
     ("Y", "Fit y to the visible range"),
+    ("B", "Names beside or above the plots"),
     ("0", "Reset the zoom"),
     ("⇥", "Next file, with Shift the previous one"),
 ];
@@ -206,7 +206,7 @@ pub struct App {
     next_id: u64,
     settings: Settings,
     saved: Settings,
-    applied: Option<(*const Theme, layout::Layout)>,
+    applied: Option<*const Theme>,
     gpu: Arc<Mutex<Gpu>>,
     save_as: Option<String>,
     show_controls: bool,
@@ -671,6 +671,8 @@ impl App {
         {
             if press(Key::Num0) {
                 plots::reset(doc, plots);
+            } else if press(Key::B) {
+                self.settings.names_folded ^= true;
             } else if !WEB && events::possible(doc) && press(Key::E) {
                 self.settings.events ^= true;
             } else if !WEB && press(Key::S) {
@@ -765,11 +767,18 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             self.open_menu(ui, theme);
-            if !self.settings.layout.metrics().column
-                && let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
+            if let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
                 && doc.x.is_some()
             {
-                names::menu(doc, plots, ui, theme, "Channels", true);
+                let folded = &mut self.settings.names_folded;
+                let what = if *folded { "Names beside the plots" } else { "Names above the plots" };
+                let hint = format!("{what} ({})", shortcut("B"));
+                if fold_button(ui, theme, *folded).on_hover_text(hint).clicked() {
+                    *folded ^= true;
+                }
+                if *folded {
+                    names::menu(doc, plots, ui, theme, "Channels", true);
+                }
             }
             if !self.tabs.is_empty() {
                 let (line, _) = ui.allocate_exact_size(vec2(13.0, 16.0), egui::Sense::hover());
@@ -851,16 +860,9 @@ impl App {
         }
         ui.menu_button("View", |ui| {
             ui.set_width(228.0);
-            heading(ui, theme, "Layout");
-            for (l, name, what) in layout::Layout::ALL {
-                if choice(ui, self.settings.layout == l, name).on_hover_text(what).clicked() {
-                    self.settings.layout = l;
-                }
-            }
             if let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
                 && doc.x.is_some()
             {
-                ui.separator();
                 let listable = events::possible(doc);
                 let reset = ui.add(Button::new("Reset zoom").shortcut_text(shortcut("0"))).clicked();
                 if reset {
@@ -871,6 +873,12 @@ impl App {
                 let what = "The y axes follow the part of the data that is in view";
                 if ui.add(fit).on_hover_text(what).clicked() {
                     self.toggle_fit();
+                }
+                let mark = if self.settings.names_folded { "" } else { "✓ " };
+                let names = Button::new(format!("{mark}Names beside the plots")).shortcut_text(shortcut("B"));
+                let what = "Otherwise they stand above the plots, which get wider";
+                if ui.add(names).on_hover_text(what).clicked() {
+                    self.settings.names_folded ^= true;
                 }
                 if listable {
                     let mark = if self.settings.events { "✓ " } else { "" };
@@ -889,8 +897,8 @@ impl App {
                 if ui.add(Button::new("Copy as image").shortcut_text(shortcut("C"))).clicked() {
                     self.copying = Copying::Soon;
                 }
+                ui.separator();
             }
-            ui.separator();
             heading(ui, theme, "Theme");
             for (c, name) in Choice::ALL {
                 let r = choice(ui, self.settings.theme == c, name);
@@ -969,7 +977,7 @@ impl App {
         let possible = !safe.is_empty() && !shared;
         let modal = dialog(ctx, "save").show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.label(RichText::new("Save view as config").font(layout::semibold(16.0)).color(theme.text));
+            ui.label(RichText::new("Save view as config").font(semibold(16.0)).color(theme.text));
             ui.add_space(2.0);
             ui.label("Used automatically for files that have the same columns.");
             ui.add_space(10.0);
@@ -1057,7 +1065,7 @@ impl App {
                 let mouse = MOUSE.map(|(k, what)| (if is_mac() { k.to_owned() } else { k.replace('⌘', "Ctrl") }, what));
                 for (n, (name, rows)) in [("Mouse", &mouse[..]), ("Keyboard", &keys[..])].into_iter().enumerate() {
                     ui.add_space(if n > 0 { 14.0 } else { 0.0 });
-                    ui.label(RichText::new(name).font(layout::semibold(15.0)).color(theme.text));
+                    ui.label(RichText::new(name).font(semibold(15.0)).color(theme.text));
                     ui.add_space(4.0);
                     egui::Grid::new(name).num_columns(2).min_col_width(190.0).spacing(vec2(18.0, 5.0)).show(ui, |ui| {
                         for (keys, what) in rows {
@@ -1094,7 +1102,7 @@ impl App {
             p.rect_filled(r, 0.0, theme.crust.gamma_multiply(0.85));
             let edge = egui::Stroke::new(2.0, theme.accent());
             p.rect(r.shrink(14.0), 14.0, theme.accent().gamma_multiply(0.06), edge, egui::StrokeKind::Inside);
-            p.text(r.center(), Align2::CENTER_CENTER, "Drop to open", layout::semibold(22.0), theme.text);
+            p.text(r.center(), Align2::CENTER_CENTER, "Drop to open", semibold(22.0), theme.text);
         }
     }
 
@@ -1103,8 +1111,7 @@ impl App {
         if !self.settings.events || !events::possible(doc) {
             return;
         }
-        let tones = self.settings.layout.tones(theme);
-        let frame = egui::Frame::new().fill(tones.window).inner_margin(egui::Margin::symmetric(16, 6));
+        let frame = egui::Frame::new().fill(theme.window()).inner_margin(egui::Margin::symmetric(16, 6));
         let panel = egui::Panel::bottom("events").frame(frame).resizable(true).default_size(190.0);
         let close = panel.size_range(80.0..=ui.available_height() * 0.6).show(ui, |ui| {
             if self.copying.is_clean() {
@@ -1134,7 +1141,7 @@ impl App {
             ui.add_space(((ui.available_height() - height) * 0.42).max(8.0));
             ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::Vec2::splat(LOGO as f32)));
             ui.add_space(4.0);
-            ui.label(RichText::new("Graph Dracula").font(layout::semibold(28.0)).color(theme.text));
+            ui.label(RichText::new("Graph Dracula").font(semibold(28.0)).color(theme.text));
             ui.add_space(2.0);
             ui.label("Drop CSV, Excel, Parquet and other files here to plot them");
             if WEB {
@@ -1212,7 +1219,7 @@ fn failure(ui: &mut Ui, theme: &Theme, title: &str, path: &Path, reason: &str) -
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() * 0.34);
         let head = format!("{title} did not open");
-        ui.label(RichText::new(head).font(layout::semibold(20.0)).color(theme.text));
+        ui.label(RichText::new(head).font(semibold(20.0)).color(theme.text));
         ui.add_space(4.0);
         ui.colored_label(theme.error(), reason);
         ui.label(RichText::new(path.display().to_string()).size(12.0).color(theme.overlay));
@@ -1357,6 +1364,23 @@ fn is_mac() -> bool {
     return cfg!(target_os = "macos");
 }
 
+/// A window with a column, which is filled while the names stand there.
+fn fold_button(ui: &mut Ui, theme: &Theme, folded: bool) -> egui::Response {
+    let (r, response) = ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(r, 6.0, theme.surface1);
+    }
+    let icon = egui::Rect::from_center_size(r.center(), egui::vec2(15.0, 12.0));
+    let column = icon.with_max_x(icon.left() + 5.5);
+    let stroke = egui::Stroke::new(1.2, theme.subtext);
+    if !folded {
+        ui.painter().rect_filled(column, egui::CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 }, theme.subtext);
+    }
+    ui.painter().rect_stroke(icon, 3.0, stroke, egui::StrokeKind::Inside);
+    ui.painter().vline(column.right(), icon.y_range(), stroke);
+    response
+}
+
 fn shortcut(key: &str) -> String {
     if is_mac() { format!("⌘{key}") } else { format!("Ctrl+{key}") }
 }
@@ -1434,10 +1458,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let system_dark = ctx.input(|i| i.raw.system_theme) != Some(egui::Theme::Light);
         let theme = self.settings.theme.theme(system_dark);
-        let layout = self.settings.layout;
-        if self.applied != Some((std::ptr::from_ref(theme), layout)) {
-            theme.apply(&ctx, layout);
-            self.applied = Some((theme, layout));
+        if self.applied != Some(std::ptr::from_ref(theme)) {
+            theme.apply(&ctx);
+            self.applied = Some(theme);
         }
         self.poll(&ctx);
         #[cfg(target_arch = "wasm32")]
@@ -1453,7 +1476,7 @@ impl eframe::App for App {
         }
         self.shortcuts(&ctx);
 
-        let window = layout.tones(theme).window;
+        let window = theme.window();
         let bar = egui::Frame::new().fill(window).inner_margin(egui::Margin::symmetric(8, 5));
         egui::Panel::top("top").frame(bar).show_separator_line(false).show(ui, |ui| {
             if self.copying.is_clean() {
@@ -1473,7 +1496,7 @@ impl eframe::App for App {
                 theme,
                 gpu: &self.gpu,
                 fit_y: self.settings.fit_y,
-                layout,
+                folded: self.settings.names_folded,
                 clean: self.copying.is_clean(),
                 doc_id: self.tabs[self.active].id,
             };

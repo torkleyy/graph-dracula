@@ -1,6 +1,5 @@
 //! Catppuccin palettes (https://catppuccin.com, MIT) and their mapping onto egui.
 
-use crate::layout::Layout;
 use eframe::egui::{self, Color32, CornerRadius, Stroke, epaint::Shadow};
 use serde::{Deserialize, Serialize};
 
@@ -178,12 +177,30 @@ impl Theme {
         self.accents[6]
     }
 
-    pub fn apply(&self, ctx: &egui::Context, layout: Layout) {
-        let tones = layout.tones(self);
+    /// Behind the names and the top bar.
+    pub fn window(&self) -> Color32 {
+        if self.dark { self.mantle.lerp_to_gamma(self.base, 0.3) } else { self.mantle.lerp_to_gamma(self.crust, 0.4) }
+    }
+
+    /// Behind the lines. Darker or lighter than in Catppuccin, so that they stand out.
+    pub fn plot(&self) -> Color32 {
+        if self.dark { Color32::BLACK.lerp_to_gamma(self.crust, 0.75) } else { Color32::WHITE }
+    }
+
+    pub fn grid(&self) -> Color32 {
+        if self.dark { self.plot().lerp_to_gamma(self.surface0, 0.38) } else { self.mantle }
+    }
+
+    /// Around the plots and between them.
+    pub fn edge(&self) -> Color32 {
+        self.surface0
+    }
+
+    pub fn apply(&self, ctx: &egui::Context) {
         let mut v = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         let accent = self.accent();
-        v.panel_fill = tones.window;
-        v.window_fill = tones.plot;
+        v.panel_fill = self.window();
+        v.window_fill = self.plot();
         v.window_stroke = Stroke::new(1.0, self.surface1);
         v.window_corner_radius = CornerRadius::same(10);
         v.menu_corner_radius = CornerRadius::same(8);
@@ -191,7 +208,7 @@ impl Theme {
         v.window_shadow = Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(shade) };
         v.popup_shadow = Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(shade) };
         v.extreme_bg_color = self.crust;
-        v.text_edit_bg_color = Some(self.base);
+        v.text_edit_bg_color = Some(if self.dark { self.surface0 } else { self.base });
         v.faint_bg_color = self.surface0;
         v.code.bg_color = self.surface0;
         v.hyperlink_color = self.accents[12];
@@ -234,6 +251,14 @@ impl Theme {
             }
         });
     }
+}
+
+pub fn medium(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("medium".into()))
+}
+
+pub fn semibold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("semibold".into()))
 }
 
 /// Three weights of a subset of IBM Plex Sans. Its digits all have the same width.

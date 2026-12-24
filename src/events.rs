@@ -4,10 +4,9 @@ use crate::{
     axis::{self, XKind},
     config::Style,
     doc::{Channel, Doc, Range, Source},
-    layout::{Layout, medium},
     names::cut,
     plots::{self, PlotState},
-    theme::Theme,
+    theme::{Theme, medium},
     time::duration,
 };
 use eframe::egui::{self, Align, CursorIcon, FontId, Layout as Flow, Rect, RichText, Sense, TextEdit, Ui, pos2, vec2};
@@ -206,7 +205,7 @@ fn paint(doc: &Doc, cursor: Option<usize>, e: &Event, ui: &Ui, theme: &Theme, ro
     let now = cursor.and_then(|row| x.values.get(row)).is_some_and(|at| (e.span.0..=e.span.1).contains(at));
     if hovered || now {
         let strength = if hovered { 0.9 } else { 0.5 };
-        ui.painter().rect_filled(row, 5.0, Layout::Tracks.tones(theme).edge.gamma_multiply(strength));
+        ui.painter().rect_filled(row, 5.0, theme.edge().gamma_multiply(strength));
     }
     let mut left = row.left() + 8.0;
     let mut put = |text: String, font: FontId, color, width: f32| {
