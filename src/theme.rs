@@ -196,7 +196,8 @@ impl Theme {
         self.surface0
     }
 
-    pub fn apply(&self, ctx: &egui::Context) {
+    /// Fingers need more room than a mouse does.
+    pub fn apply(&self, ctx: &egui::Context, touch: bool) {
         let mut v = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         let accent = self.accent();
         v.panel_fill = self.window();
@@ -238,8 +239,9 @@ impl Theme {
         ctx.all_styles_mut(|s| {
             s.visuals = v.clone();
             s.spacing.item_spacing = egui::vec2(6.0, 5.0);
-            s.spacing.button_padding = egui::vec2(8.0, 3.0);
-            s.spacing.interact_size.y = 22.0;
+            s.spacing.button_padding = if touch { egui::vec2(9.0, 9.0) } else { egui::vec2(8.0, 3.0) };
+            s.spacing.interact_size.y = if touch { 36.0 } else { 22.0 };
+            s.interaction.resize_grab_radius_side = if touch { 14.0 } else { 5.0 };
             s.interaction.selectable_labels = false;
             for font in s.text_styles.values_mut() {
                 font.size = match font.size {
@@ -249,6 +251,12 @@ impl Theme {
                 };
                 font.family = egui::FontFamily::Proportional;
             }
+        });
+        ctx.options_mut(|o| {
+            let usual = egui::InputOptions::default();
+            // A finger rolls a little during a tap, and phones open menus sooner.
+            o.input_options.max_click_dist = if touch { 12.0 } else { usual.max_click_dist };
+            o.input_options.max_click_duration = if touch { 0.5 } else { usual.max_click_duration };
         });
     }
 }
