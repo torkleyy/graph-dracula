@@ -1,7 +1,6 @@
 //! Finds out what a file is by its content, whatever its name says, and gets the tables out of it.
 
 mod arrow;
-mod cut;
 mod excel;
 mod grid;
 mod json;

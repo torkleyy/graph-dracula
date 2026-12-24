@@ -11,6 +11,7 @@ mod events;
 mod gpu;
 mod icon;
 mod limits;
+mod load;
 mod names;
 mod plots;
 mod quit;

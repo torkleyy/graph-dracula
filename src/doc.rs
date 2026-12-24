@@ -9,8 +9,9 @@ use crate::{
     csv::{Data, Table, find_columns},
     expr::{self, Expr, Scope},
     formats,
-    join::{self, Share},
+    join::Share,
     live::Lines,
+    load::{self, Choice, Failure, File, Loaded, name_of},
     numbers::Numbers,
     par,
     series::{self, Runs, Series},
@@ -23,6 +24,8 @@ use crate::{
     watch::End,
     zone::Zone,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use engine::source;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
@@ -311,6 +314,8 @@ pub struct Doc {
     pub view: Range,
     /// Bumped whenever cached drawings may be stale.
     pub revision: u64,
+    /// The values of the channels are computed later.
+    waiting: bool,
 }
 
 // ---------------------------------------------------------------- x axis
@@ -522,20 +527,6 @@ impl Arrangement {
     }
 }
 
-/// Why a file did not open.
-#[derive(Debug)]
-pub struct Failure {
-    pub text: String,
-    /// It could not be read, which may be different in a moment.
-    pub unreadable: bool,
-}
-
-impl From<String> for Failure {
-    fn from(text: String) -> Self {
-        Self { text, unreadable: false }
-    }
-}
-
 /// Where the config for a file comes from.
 pub enum Open {
     /// The one that matches best.
@@ -586,19 +577,47 @@ fn explain(e: std::io::Error) -> Failure {
     Failure { text, unreadable: true }
 }
 
-impl Open {
-    fn config(&self, configs: &[Config], file: &str, columns: &[String]) -> Result<Config, String> {
-        Ok(match self {
-            Open::Matching => config::choose(configs, file, columns).cloned().unwrap_or_default(),
-            Open::Config(p) => Config::load(p)?,
-            Open::Automatic => Config::default(),
-            Open::Again(a) => a.config.clone(),
-        })
-    }
+/// Everything but the content of the files that a document depends on.
+pub struct Plan<'h> {
+    path: PathBuf,
+    how: &'h Open,
+    configs: Vec<Config>,
+    messages: Vec<String>,
+    /// What to load the files with.
+    pub choice: Choice,
 }
 
-fn name_of(path: &Path) -> String {
-    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+impl<'h> Plan<'h> {
+    pub fn new(path: &Path, how: &'h Open) -> Result<Self, String> {
+        let (configs, messages) = config::available(Some(path));
+        let choice = match how {
+            Open::Matching => Choice { configs: configs.clone(), always: false },
+            Open::Config(p) => Choice { configs: vec![Config::load(p)?], always: true },
+            Open::Automatic => Choice::default(),
+            Open::Again(a) => {
+                let time = TimeConfig { backwards: a.time.backwards, ..a.config.time.clone() };
+                Choice { configs: vec![Config { time, ..a.config.clone() }], always: true }
+            }
+        };
+        Ok(Self { path: path.to_owned(), how, configs, messages, choice })
+    }
+
+    /// Makes a document, of which `finish` has to compute the channels.
+    pub fn document(&self, l: Loaded, start: Instant) -> Doc {
+        let config = match self.how {
+            Open::Again(a) => a.config.clone(),
+            _ => l.config.map(|i| self.choice.configs[i].clone()).unwrap_or_default(),
+        };
+        let files = (l.joined, l.shares);
+        let mut doc = Doc::idle(self.path.clone(), l.file, (l.table, l.stats), config, self.configs.clone(), files);
+        (doc.part, doc.several, doc.end) = (l.part, l.several, l.end);
+        if let Open::Again(a) = self.how {
+            doc.restore(a);
+        }
+        doc.messages.extend(self.messages.iter().cloned());
+        doc.load_time = start.elapsed();
+        doc
+    }
 }
 
 /// The tables in a folder. If it has several kinds of files, these are the ones that come first in the list of
@@ -620,128 +639,35 @@ pub fn tables_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 impl Doc {
     /// Opens the tables of a file.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(test)]
     pub fn open(input: &Input, how: &Open) -> Result<Vec<Self>, Failure> {
-        let start = Instant::now();
-        Self::read(input, std::fs::read(&input.path).map_err(explain)?, how, start)
+        Self::open_files(std::slice::from_ref(input), false, how)
     }
 
     /// Opens the tables of a file, or joins those of all files or of a folder into one document.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_files(inputs: &[Input], join: bool, how: &Open) -> Result<Vec<Self>, Failure> {
         let start = Instant::now();
-        if let ([input], false) = (inputs, join)
-            && !input.path.is_dir()
-        {
-            return Self::open(input, how);
-        }
-        let inputs = with_folders(inputs).map_err(explain)?;
+        let folder = inputs.len() != 1 || inputs[0].path.is_dir();
+        let inputs = if folder { with_folders(inputs).map_err(explain)? } else { inputs.to_vec() };
         if inputs.is_empty() {
             return Err("This folder has no files with tables.".to_owned().into());
         }
-        let read = |i: usize| (inputs[i].clone(), std::fs::read(&inputs[i].path).map_err(|e| explain(e).text));
-        Ok(vec![Self::join(par::map(inputs.len(), read), how, start)?])
+        let open = |i: usize| (inputs[i].clone(), source::open(&inputs[i].path).map_err(|e| explain(e).text));
+        Self::read(par::map(inputs.len(), open), join || folder, how, start)
     }
 
-    /// Reads the content of a file whose loading began at `start`.
-    pub fn read(input: &Input, bytes: Vec<u8>, how: &Open, start: Instant) -> Result<Vec<Self>, Failure> {
-        let (configs, messages) = config::available(Some(&input.path));
-        let formats::Tables { list, several } =
-            formats::tables(&name_of(&input.path), &bytes, &input.parts, formats::MOST)?;
-        let mut docs = Vec::new();
-        for (part, mut table) in list {
-            let names: Vec<_> = table.columns.iter().map(|c| c.name.clone()).collect();
-            let config = how.config(&configs, &part.file, &names)?;
-            if !config.csv.is_empty() {
-                table = part.load(&config.csv)?;
-            }
-            let end = End::of(&bytes).filter(|_| part.is_plain() && table.format.is_some());
-            if table.rows == 0 {
-                return Err("The file has a header, but no rows.".to_owned().into());
-            }
-            let files = (1, Vec::new());
-            let mut doc = Self::new(input.path.clone(), part.file, table, config, configs.clone(), files, false);
-            (doc.part, doc.several, doc.end) = (part.name, several, end);
-            if let Open::Again(a) = how {
-                doc.restore(a);
-            }
-            doc.messages.extend(messages.iter().cloned());
-            docs.push(doc);
+    /// Reads files whose loading began at `start`.
+    pub fn read(files: Vec<File>, join: bool, how: &Open, start: Instant) -> Result<Vec<Self>, Failure> {
+        let path = files.first().map(|f| f.0.path.clone()).unwrap_or_default();
+        let plan = Plan::new(&path, how)?;
+        let loaded = load::load(files, join, &plan.choice)?;
+        let mut docs: Vec<_> = loaded.into_iter().map(|l| plan.document(l, start)).collect();
+        for d in &mut docs {
+            d.finish();
+            d.load_time = start.elapsed();
         }
-        docs.iter_mut().for_each(|d| d.load_time = start.elapsed());
         Ok(docs)
-    }
-
-    /// Joins the tables of all files into one document. The files come with their content, or why there is none.
-    pub fn join(files: Vec<(Input, Result<Vec<u8>, String>)>, how: &Open, start: Instant) -> Result<Self, Failure> {
-        let Some(path) = files.first().map(|f| f.0.path.clone()) else {
-            return Err("There is nothing to join.".to_owned().into());
-        };
-        let (configs, mut messages) = config::available(Some(&path));
-        let found = par::map(files.len(), |i| {
-            let (input, bytes) = &files[i];
-            let bytes = bytes.as_ref().map_err(String::clone)?;
-            formats::tables(&name_of(&input.path), bytes, &input.parts, usize::MAX)
-        });
-        let (mut tables, mut notes, mut reason) = (Vec::new(), Vec::new(), None);
-        for ((input, _), found) in files.iter().zip(found) {
-            let file = name_of(&input.path);
-            match found {
-                Ok(formats::Tables { list, several }) => tables.extend(list.into_iter().map(|(part, table)| {
-                    let name = part.name.as_ref().filter(|_| several).map(|p| format!("{file} · {p}"));
-                    (name.unwrap_or_else(|| file.clone()), part, table)
-                })),
-                Err(e) => {
-                    notes.push(format!("{file} is left out: {e}"));
-                    reason.get_or_insert(e);
-                }
-            }
-        }
-        let mut names: Vec<String> = Vec::new();
-        for c in tables.iter().flat_map(|(_, _, t)| &t.columns) {
-            if !names.contains(&c.name) {
-                names.push(c.name.clone());
-            }
-        }
-        let file = tables.first().map_or_else(|| name_of(&path), |(_, part, _)| part.file.clone());
-        let config = how.config(&configs, &file, &names)?;
-        let mut again = Vec::new();
-        if !config.csv.is_empty() {
-            again = par::map(tables.len(), |i| tables[i].1.load(&config.csv));
-        }
-        let mut again = again.into_iter();
-        let mut good = Vec::new();
-        for (name, _, table) in tables {
-            let table = again.next().unwrap_or(Ok(table));
-            match table.and_then(|t| if t.rows > 0 { Ok(t) } else { Err("it has no rows".into()) }) {
-                Ok(mut t) => {
-                    notes.extend(t.notes.drain(..).map(|n| format!("{name}: {n}")));
-                    good.push((name, t));
-                }
-                Err(e) => {
-                    notes.push(format!("{name} is left out: {e}"));
-                    reason.get_or_insert(e);
-                }
-            }
-        }
-        if let (true, Some(e)) = (good.is_empty(), reason) {
-            return Err(Failure { text: e, unreadable: true });
-        }
-        let (all, several) = (good.len(), good.len() > files.len());
-        drop(files);
-        let backwards = if let Open::Again(a) = how { a.time.backwards } else { config.time.backwards };
-        let mut j = join::join(good, config.x.as_deref(), backwards);
-        let joined = all - j.without;
-        notes.append(&mut j.notes);
-        j.table.notes = notes;
-        let mut doc = Self::new(path, file, j.table, config, configs, (joined, j.shares), false);
-        doc.several = several;
-        if let Open::Again(a) = how {
-            doc.restore(a);
-        }
-        doc.messages.append(&mut messages);
-        doc.load_time = start.elapsed();
-        Ok(doc)
     }
 
     /// Makes a document of all that a stream has sent so far; none if there are no rows yet. It takes over what the
@@ -759,7 +685,14 @@ impl Doc {
             {
                 a.config.clone()
             }
-            _ => how.config(&configs, &file, &names)?,
+            _ => match how {
+                Open::Matching => {
+                    config::choose(&configs, &file, &names).map(|i| configs[i].clone()).unwrap_or_default()
+                }
+                Open::Config(p) => Config::load(p)?,
+                Open::Automatic => Config::default(),
+                Open::Again(a) => a.config.clone(),
+            },
         };
         if lines.set(&config.csv) {
             match lines.table() {
@@ -791,7 +724,36 @@ impl Doc {
         live: bool,
     ) -> Self {
         let stats = statistics(&table);
-        let mut doc = Self {
+        let mut doc = Self::raw(path, file, (table, stats), configs, files, live);
+        doc.waiting = false;
+        doc.apply(config);
+        doc
+    }
+
+    /// The same without the values of the channels, for which there is `finish`.
+    fn idle(
+        path: PathBuf,
+        file: String,
+        table: (Table, Vec<Stats>),
+        config: Config,
+        configs: Vec<Config>,
+        files: (usize, Vec<Share>),
+    ) -> Self {
+        let mut doc = Self::raw(path, file, table, configs, files, false);
+        doc.apply(config);
+        doc
+    }
+
+    /// Nothing but the rows.
+    fn raw(
+        path: PathBuf,
+        file: String,
+        (table, stats): (Table, Vec<Stats>),
+        configs: Vec<Config>,
+        files: (usize, Vec<Share>),
+        live: bool,
+    ) -> Self {
+        Self {
             path,
             part: None,
             several: false,
@@ -820,9 +782,30 @@ impl Doc {
             untouched: Default::default(),
             view: (0.0, 1.0),
             revision: 0,
+            waiting: true,
+        }
+    }
+
+    /// Computes the values of all channels.
+    pub fn finish(&mut self) {
+        self.waiting = false;
+        self.refresh();
+    }
+
+    /// The same for only one of them. False if nothing was left to do.
+    #[cfg(target_arch = "wasm32")]
+    pub fn finish_one(&mut self) -> bool {
+        let Some(i) = self.missing().next().filter(|_| self.x.is_some()) else {
+            self.waiting = false;
+            return false;
         };
-        doc.apply(config);
-        doc
+        self.channels[i].cache = Some(self.compute(i).map(Arc::new));
+        true
+    }
+
+    /// The channels that lack their values.
+    fn missing(&self) -> impl Iterator<Item = usize> {
+        (0..self.channels.len()).filter(|i| self.channels[*i].visible && self.channels[*i].cache.is_none())
     }
 
     /// Lays out the file as `config` says; an empty config means the automatic layout.
@@ -1655,12 +1638,10 @@ impl Doc {
     /// Computes what visible channels lack. Call after changing channels.
     pub fn refresh(&mut self) {
         self.revision += 1;
-        if self.x.is_none() {
+        if self.x.is_none() || self.waiting {
             return;
         }
-        let todo: Vec<usize> = (0..self.channels.len())
-            .filter(|i| self.channels[*i].visible && self.channels[*i].cache.is_none())
-            .collect();
+        let todo: Vec<usize> = self.missing().collect();
         let this = &*self;
         let done = par::map(todo.len(), |k| this.compute(todo[k]).map(Arc::new));
         for (i, cache) in todo.into_iter().zip(done) {
@@ -2183,7 +2164,7 @@ mod tests {
         let (mut grown, mut whole) = (doc(&text(5), ""), 0);
         for at in (5..9000).step_by(5) {
             let lines: String = (at..at + 5).map(row).collect();
-            let end = End::of(lines.as_bytes()).unwrap();
+            let end = End::of(&lines.as_bytes()).unwrap();
             if !grown.append(lines.as_bytes(), end) {
                 (grown, whole) = (doc(&text(at + 5), ""), whole + 1);
             }
@@ -2269,12 +2250,14 @@ mod tests {
         assert_eq!(d.view, (0.0, 2.0));
     }
 
+    fn file(name: &str, src: &str) -> File {
+        (PathBuf::from(name).into(), Ok(Box::new(src.as_bytes().to_vec())))
+    }
+
     #[test]
     fn files_are_joined() {
-        let files = |of: &[(&str, &str)]| -> Vec<(Input, Result<Vec<u8>, String>)> {
-            of.iter().map(|(name, src)| (PathBuf::from(name).into(), Ok(src.as_bytes().to_vec()))).collect()
-        };
-        let join = |of| Doc::join(of, &Open::Matching, Instant::now());
+        let files = |of: &[(&str, &str)]| of.iter().map(|(name, src)| file(name, src)).collect::<Vec<_>>();
+        let join = |of| Doc::read(of, true, &Open::Matching, Instant::now()).map(|mut d| d.remove(0));
         // Two devices with their own rates.
         let a: String = (0..100).map(|i| format!("2025-01-01 00:00:{:02}.{},{}\n", i / 10, i % 10, i * 2)).collect();
         let b: String = (0..10).map(|i| format!("2025-01-01 00:00:{i:02}.05,{}\n", i * 10)).collect();
@@ -2697,8 +2680,8 @@ mod tests {
         let slow: String = (0..60).map(|n| format!("{},{}\n", at(n * 10), ["ON", "OFF"][n / 30])).collect();
         let fast: String = (0..600).map(|n| format!("{},{}\n", at(n), n * n)).collect();
         let files = [format!("time,mode\n{slow}"), format!("time,v\n{fast}")];
-        let files = files.map(|f| (Input::from(PathBuf::from("x.csv")), Ok(f.into_bytes())));
-        let mut d = Doc::join(files.to_vec(), &Open::Matching, Instant::now()).unwrap();
+        let files = files.map(|f| file("x.csv", &f)).into_iter().collect();
+        let mut d = Doc::read(files, true, &Open::Matching, Instant::now()).unwrap().remove(0);
         let mode = d.channels.iter().position(|c| c.name == "mode").unwrap();
         assert_eq!(d.channels[mode].style, Style::State);
         d.channels[mode].style = Style::Events;

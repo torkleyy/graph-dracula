@@ -1,11 +1,10 @@
 //! Arrow files and streams, which are also known as Feather.
 
 use super::{
-    cut::Cut,
     typed::{self, Cells, Groups, Meaning, Texts, Values},
     unpack,
 };
-use crate::{csv::Table, source::Bytes};
+use crate::{csv::Table, cut::Cut, source::Bytes};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 const DAMAGED: &str = "The Arrow file is damaged or incomplete.";

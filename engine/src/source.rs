@@ -43,6 +43,16 @@ impl Source for &[u8] {
     }
 }
 
+impl<S: Source + Send> Source for Arc<S> {
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+
+    fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>> {
+        (**self).read(at, n)
+    }
+}
+
 /// A file as long as it was when it was opened.
 #[cfg(not(target_arch = "wasm32"))]
 struct Disk {

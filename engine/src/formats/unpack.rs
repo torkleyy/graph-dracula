@@ -1,6 +1,6 @@
 //! Compressed data and ZIP archives.
 
-use super::cut::Cut;
+use crate::cut::Cut;
 use crate::source::{Bytes, Packing};
 use std::io::{Chain, Cursor, Read};
 

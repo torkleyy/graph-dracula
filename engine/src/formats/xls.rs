@@ -1,13 +1,13 @@
 //! Workbooks from before Excel 2007 (.xls): records inside of a small file system.
 
 use super::{
-    cut::Cut,
     excel::{self, Look},
     grid::{Grid, Sheet, Strings},
     is_wanted,
 };
 use crate::{
     csv,
+    cut::Cut,
     source::{Bytes, Source, Stream},
 };
 use std::{borrow::Cow, collections::HashMap, io};

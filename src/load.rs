@@ -1,0 +1,172 @@
+//! Reads files up to the point where they become documents. In the web version this happens in a worker.
+
+use crate::{
+    config::{self, Config},
+    csv::Table,
+    doc::Input,
+    formats,
+    join::{self, Share},
+    par,
+    timeline::{Stats, statistics},
+    watch::End,
+};
+use engine::source::Source;
+use std::path::Path;
+
+/// Why a file did not open.
+#[derive(Debug)]
+pub struct Failure {
+    pub text: String,
+    /// It could not be read, which may be different in a moment.
+    pub unreadable: bool,
+}
+
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self { text, unreadable: false }
+    }
+}
+
+/// A file with its content, or why there is none.
+pub type File = (Input, Result<Box<dyn Source + Send>, String>);
+
+/// The configs that a file may get: the one that matches best, or the first one in any case.
+#[derive(Default)]
+pub struct Choice {
+    pub configs: Vec<Config>,
+    pub always: bool,
+}
+
+impl Choice {
+    fn pick(&self, file: &str, columns: &[String]) -> Option<usize> {
+        if self.always { Some(0) } else { config::choose(&self.configs, file, columns) }
+    }
+}
+
+/// What a document is made of.
+pub struct Loaded {
+    /// The name of the file, and the one of the sheet or the file in an archive.
+    pub file: String,
+    pub part: Option<String>,
+    /// The file has other tables than this one.
+    pub several: bool,
+    /// Where the file ended, if rows that are added to it can be read on their own.
+    pub end: Option<End>,
+    pub table: Table,
+    pub stats: Vec<Stats>,
+    /// Which one of the configs it has got.
+    pub config: Option<usize>,
+    /// How many files the rows are from, and what each column has of them.
+    pub joined: usize,
+    pub shares: Vec<Share>,
+}
+
+pub fn name_of(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Loads the tables of a file, or joins those of all files into one.
+pub fn load(files: Vec<File>, join: bool, choice: &Choice) -> Result<Vec<Loaded>, Failure> {
+    match files.as_slice() {
+        [(input, content)] if !join => {
+            let content = content.as_ref().map_err(|e| Failure { text: e.clone(), unreadable: true })?;
+            single(input, &**content, choice)
+        }
+        _ => Ok(vec![joined(files, choice)?]),
+    }
+}
+
+fn single(input: &Input, content: &dyn Source, choice: &Choice) -> Result<Vec<Loaded>, Failure> {
+    let formats::Tables { list, several } =
+        formats::tables(&name_of(&input.path), content, &input.parts, formats::MOST)?;
+    let mut all = Vec::new();
+    for (part, mut table) in list {
+        let names: Vec<_> = table.columns.iter().map(|c| c.name.clone()).collect();
+        let config = choice.pick(&part.file, &names);
+        if let Some(c) = config.map(|i| &choice.configs[i]).filter(|c| !c.csv.is_empty()) {
+            // Not both at once in the memory.
+            table.columns.clear();
+            table = part.load(&c.csv)?;
+        }
+        if table.rows == 0 {
+            return Err("The file has a header, but no rows.".to_owned().into());
+        }
+        let end = End::of(content).filter(|_| part.is_plain() && table.format.is_some());
+        let (stats, joined, shares) = (statistics(&table), 1, Vec::new());
+        all.push(Loaded { file: part.file, part: part.name, several, end, table, stats, config, joined, shares });
+    }
+    Ok(all)
+}
+
+fn joined(files: Vec<File>, choice: &Choice) -> Result<Loaded, Failure> {
+    let Some(path) = files.first().map(|f| f.0.path.clone()) else {
+        return Err("There is nothing to join.".to_owned().into());
+    };
+    let found = par::map(files.len(), |i| {
+        let (input, content) = &files[i];
+        let content = content.as_ref().map_err(String::clone)?;
+        formats::tables(&name_of(&input.path), &**content, &input.parts, usize::MAX)
+    });
+    let (mut tables, mut notes, mut reason) = (Vec::new(), Vec::new(), None);
+    for ((input, _), found) in files.iter().zip(found) {
+        let file = name_of(&input.path);
+        match found {
+            Ok(formats::Tables { list, several }) => tables.extend(list.into_iter().map(|(part, table)| {
+                let name = part.name.as_ref().filter(|_| several).map(|p| format!("{file} · {p}"));
+                (name.unwrap_or_else(|| file.clone()), part, table)
+            })),
+            Err(e) => {
+                notes.push(format!("{file} is left out: {e}"));
+                reason.get_or_insert(e);
+            }
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    for c in tables.iter().flat_map(|(_, _, t)| &t.columns) {
+        if !names.contains(&c.name) {
+            names.push(c.name.clone());
+        }
+    }
+    let file = tables.first().map_or_else(|| name_of(&path), |(_, part, _)| part.file.clone());
+    let picked = choice.pick(&file, &names);
+    let config = picked.map(|i| &choice.configs[i]);
+    let mut again = Vec::new();
+    if let Some(c) = config.filter(|c| !c.csv.is_empty()) {
+        tables.iter_mut().for_each(|t| t.2.columns.clear());
+        again = par::map(tables.len(), |i| tables[i].1.load(&c.csv));
+    }
+    let mut again = again.into_iter();
+    let mut good = Vec::new();
+    for (name, _, table) in tables {
+        let table = again.next().unwrap_or(Ok(table));
+        match table.and_then(|t| if t.rows > 0 { Ok(t) } else { Err("it has no rows".into()) }) {
+            Ok(mut t) => {
+                notes.extend(t.notes.drain(..).map(|n| format!("{name}: {n}")));
+                good.push((name, t));
+            }
+            Err(e) => {
+                notes.push(format!("{name} is left out: {e}"));
+                reason.get_or_insert(e);
+            }
+        }
+    }
+    if let (true, Some(e)) = (good.is_empty(), reason) {
+        return Err(Failure { text: e, unreadable: true });
+    }
+    let (all, several) = (good.len(), good.len() > files.len());
+    drop(files);
+    let mut j = join::join(good, config.and_then(|c| c.x.as_deref()), config.and_then(|c| c.time.backwards));
+    notes.append(&mut j.notes);
+    j.table.notes = notes;
+    Ok(Loaded {
+        file,
+        part: None,
+        several,
+        end: None,
+        stats: statistics(&j.table),
+        table: j.table,
+        config: picked,
+        joined: all - j.without,
+        shares: j.shares,
+    })
+}

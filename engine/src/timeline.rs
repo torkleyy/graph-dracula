@@ -30,8 +30,8 @@ pub struct Stats {
     pub changes: usize,
     /// Distinct values, counted up to 33.
     pub distinct: usize,
-    seen: [f64; 33],
-    last: f64,
+    pub(crate) seen: [f64; 33],
+    pub(crate) last: f64,
 }
 
 impl Stats {

@@ -1,11 +1,10 @@
 //! Parquet files.
 
 use super::{
-    cut::Cut,
     typed::{self, Cells, Groups, Meaning, Texts, Values},
     unpack,
 };
-use crate::{csv::Table, source::Bytes};
+use crate::{csv::Table, cut::Cut, source::Bytes};
 use std::sync::Arc;
 
 const DAMAGED: &str = "The Parquet file is damaged or incomplete.";

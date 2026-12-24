@@ -119,9 +119,10 @@ pub struct Format {
     pub header: bool,
     pub encoding: &'static str,
     /// See `Overrides`.
-    lines: bool,
+    pub lines: bool,
 }
 
+#[derive(Clone)]
 pub enum Data {
     Empty,
     /// Text with too many distinct values to plot.
@@ -140,6 +141,7 @@ pub enum Data {
     },
 }
 
+#[derive(Clone)]
 pub struct Column {
     pub name: String,
     pub unit: Option<String>,
