@@ -65,6 +65,18 @@ impl Overrides {
     }
 }
 
+/// How often a byte occurs. It looks at eight at once by itself, as the compiler does not do so for the release.
+fn count(bytes: &[u8], byte: u8) -> usize {
+    const LOW: u64 = u64::from_ne_bytes([0x7f; 8]);
+    let (words, rest) = bytes.as_chunks::<8>();
+    let found = |w: &[u8; 8]| {
+        // The bytes in question become 0, and then the only ones that keep a top bit of 0.
+        let x = u64::from_ne_bytes(*w) ^ u64::from_ne_bytes([byte; 8]);
+        (((x & LOW) + LOW) | x | LOW).count_zeros() as usize
+    };
+    words.iter().map(found).sum::<usize>() + rest.iter().filter(|b| **b == byte).count()
+}
+
 /// Case-insensitive match where `*` stands for any text and `?` for one character.
 pub fn glob(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
@@ -752,7 +764,7 @@ fn parse_chunk<'a>(data: &'a [u8], format: &Format, kinds: &[Kind], rows: usize)
 fn split(data: &[u8], parts: usize) -> Vec<&[u8]> {
     let size = data.len().div_ceil(parts.max(1)).max(1);
     let chunks: Vec<_> = data.chunks(size).collect();
-    let quotes = par::map(chunks.len(), |k| chunks[k].iter().map(|b| (*b == b'"') as usize).sum::<usize>());
+    let quotes = par::map(chunks.len(), |k| count(chunks[k], b'"'));
     let balanced = quotes.iter().sum::<usize>() % 2 == 0;
     let (mut out, mut from, mut inside) = (Vec::new(), 0, false);
     for (k, n) in quotes.iter().enumerate() {
@@ -1007,6 +1019,18 @@ pub fn load(bytes: &[u8], overrides: &Overrides) -> Result<Table, String> {
 mod tests {
     use super::*;
     use crate::time::Order;
+
+    #[test]
+    fn counts_every_byte() {
+        // All pairs of neighbours, at every distance from the start of a word.
+        let bytes: Vec<u8> = (0..=255u8).flat_map(|a| (0..=255u8).flat_map(move |b| [a, b])).collect();
+        for from in 0..9 {
+            for byte in [0, 1, b'"', b'#', 0x7f, 0x80, 0xa2, 0xff] {
+                let part = &bytes[from..bytes.len() - from / 2];
+                assert_eq!(count(part, byte), part.iter().filter(|b| **b == byte).count(), "{byte} from {from}");
+            }
+        }
+    }
 
     #[test]
     fn globs() {
