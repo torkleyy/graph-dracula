@@ -386,7 +386,8 @@ mod tests {
         let functions: [Case; 6] = [
             ("exp", exp, f64::exp, 1),
             ("ln", ln, f64::ln, 1),
-            ("log10", log10, f64::log10, 1),
+            // The one of Linux is off by up to 2. Compared with exact values, ours is off by 0.72 at most.
+            ("log10", log10, f64::log10, if cfg!(target_os = "linux") { 3 } else { 1 }),
             ("sin", sin, f64::sin, 1),
             ("cos", cos, f64::cos, 1),
             // The one of macOS is off by up to 3.
