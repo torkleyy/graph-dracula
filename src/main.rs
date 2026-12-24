@@ -25,6 +25,8 @@ mod theme;
 mod watch;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(target_arch = "wasm32")]
+mod worker;
 mod zone;
 
 // Everything that goes through all the rows, see engine/Cargo.toml. These read as if they were modules of the app.

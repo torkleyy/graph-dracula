@@ -1731,17 +1731,7 @@ fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loade
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
     js_sys::futures::spawn_local(async move {
-        let start = Instant::now();
-        let mut read = Vec::new();
-        for input in inputs {
-            let content = crate::web::read(&input.path).await;
-            read.push((input, content));
-        }
-        let docs = match &mut read[..] {
-            [(input, Ok(bytes))] if !join => Doc::read(input, std::mem::take(bytes), &how, start),
-            [(_, Err(text))] => Err(Failure { text: std::mem::take(text), unreadable: true }),
-            _ => Doc::join(read, &how, start).map(|d| vec![d]),
-        };
+        let docs = crate::worker::open(inputs, join, &how).await;
         let _ = tx.send((None, docs));
         ctx.request_repaint();
     });

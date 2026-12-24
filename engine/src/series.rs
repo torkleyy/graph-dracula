@@ -372,7 +372,7 @@ mod tests {
             for rare in [1, 2, 3, 50] {
                 let mut next = || {
                     seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-                    if (seed >> 33) % rare == 0 { 1.5 } else { f64::NAN }
+                    if (seed >> 33).is_multiple_of(rare) { 1.5 } else { f64::NAN }
                 };
                 let v: Vec<f64> = (0..n).map(|_| next()).collect();
                 let empty = |i: usize| v.get(i).is_none_or(|v| v.is_nan());

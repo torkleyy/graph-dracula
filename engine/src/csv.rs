@@ -1055,7 +1055,8 @@ pub type Cells<'c> = dyn Fn(&mut dyn FnMut(&[&[u8]])) -> Result<(), String> + 'c
 
 /// A column that its file has as text, which may still be numbers or times.
 pub fn text_column(name: String, unit: Option<String>, pass: &Cells) -> Result<Column, String> {
-    let (mut samples, mut found): (Vec<Vec<u8>>, Option<(Kind, u8, Building)>) = (Vec::new(), None);
+    let mut samples: Vec<Vec<u8>> = Vec::new();
+    let mut found: Option<(Kind, u8, Building)> = None;
     let look = |samples: &[Vec<u8>]| {
         let decimal = decimal_of(samples.iter().map(Vec::as_slice));
         (kind_of(&name, samples, decimal), decimal)
@@ -1283,7 +1284,8 @@ fn read(mut rows: Rows, mut l: Layout, overrides: &Overrides) -> Result<Table, S
     rows.pass(&mut |text, added| {
         if !added.is_empty() {
             let (names, units) = further_headings(&l.names, added);
-            (l.names.extend(names), l.units.extend(units));
+            l.names.extend(names);
+            l.units.extend(units);
             samples.0.resize(l.names.len(), Vec::new());
         }
         samples.take(text, &l.format, if columns.is_empty() { 16 } else { 2 });

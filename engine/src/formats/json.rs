@@ -572,7 +572,7 @@ impl Like {
     fn of(v: &Value) -> Option<Self> {
         let Value::Object(fields) = v else { return None };
         let mut names = DefaultHasher::new();
-        fields.iter().for_each(|(name, _)| (&**name).hash(&mut names));
+        fields.iter().for_each(|(name, _)| (**name).hash(&mut names));
         Some(Self { count: fields.len(), names: names.finish(), plain: fields.iter().all(|f| f.1.is_plain()) })
     }
 }

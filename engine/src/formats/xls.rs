@@ -275,7 +275,7 @@ enum Value {
 /// The cells of a sheet, with their rows and columns.
 pub struct Cells<'b> {
     book: &'b Book<'b>,
-    cells: Vec<((u16, u16), Value)>,
+    cells: Vec<Cell>,
     texts: Strings,
     at: usize,
 }
@@ -288,9 +288,12 @@ impl<'b> Cells<'b> {
     }
 }
 
-fn sheet(book: &Book, at: u64) -> Result<(Vec<((u16, u16), Value)>, Strings), String> {
+/// A row and a column, and what is there.
+type Cell = ((u16, u16), Value);
+
+fn sheet(book: &Book, at: u64) -> Result<(Vec<Cell>, Strings), String> {
     let letters = book.letters;
-    let mut cells: Vec<((u16, u16), Value)> = Vec::new();
+    let mut cells: Vec<Cell> = Vec::new();
     let mut texts = Strings::default();
     let mut text = |t: &[u8]| {
         texts.push(t);

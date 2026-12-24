@@ -85,6 +85,17 @@ impl Pack for &'static str {
     }
 }
 
+impl<A: Pack, B: Pack> Pack for (A, B) {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.0.put(out);
+        self.1.put(out);
+    }
+
+    fn get(from: &mut Cut) -> Option<Self> {
+        Some((A::get(from)?, B::get(from)?))
+    }
+}
+
 impl<T: Pack> Pack for Option<T> {
     fn put(&self, out: &mut Vec<u8>) {
         self.is_some().put(out);
@@ -375,7 +386,7 @@ pub struct Receiver {
 
 impl Receiver {
     /// Takes over a piece. None if it is not from a `Sender` for the same tables.
-    pub fn add(&mut self, piece: &[u8], tables: &mut [Table]) -> Option<()> {
+    pub fn add(&mut self, piece: &[u8], tables: &mut [&mut Table]) -> Option<()> {
         let mut from = Cut(piece);
         let (column, field) = (from.size()?, *FIELDS.get(from.u8()? as usize)?);
         if column != self.column {
@@ -402,7 +413,7 @@ impl Receiver {
     }
 
     /// Hands the values to their column. Has to be called after the last piece.
-    pub fn finish(&mut self, tables: &mut [Table]) -> Option<()> {
+    pub fn finish(&mut self, tables: &mut [&mut Table]) -> Option<()> {
         let done = std::mem::take(self);
         let Some(c) = tables.iter_mut().flat_map(|t| &mut t.columns).nth(done.column) else {
             // There are no columns at all.
@@ -453,11 +464,11 @@ mod tests {
         let mut out = Vec::new();
         sent.put(&mut out);
         let mut got: Vec<Table> = Pack::get(&mut Cut(&out)).unwrap();
-        let mut to = Receiver::default();
+        let (mut to, mut tables) = (Receiver::default(), got.iter_mut().collect::<Vec<_>>());
         for piece in Sender::new(sent.iter()) {
-            to.add(&piece, &mut got).unwrap();
+            to.add(&piece, &mut tables).unwrap();
         }
-        to.finish(&mut got).unwrap();
+        to.finish(&mut tables).unwrap();
         for (a, b) in sent.iter().zip(&got) {
             assert_eq!((a.rows, &a.notes, a.source), (b.rows, &b.notes, b.source));
             let encoding = |t: &Table| t.format.as_ref().map(|f| f.encoding);

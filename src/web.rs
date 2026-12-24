@@ -1,9 +1,9 @@
 //! The version that runs in a web page: its start, the files the page was given, and its settings.
 
-use crate::{app::App, config};
+use crate::{app::App, config, worker};
 use eframe::{
     egui,
-    wasm_bindgen::{JsCast, closure::Closure},
+    wasm_bindgen::{JsCast, JsValue, closure::Closure},
     web::storage,
 };
 use js_sys::futures::spawn_local;
@@ -36,6 +36,9 @@ fn document() -> Document {
 }
 
 pub fn start() {
+    if web_sys::window().is_none() {
+        return worker::serve();
+    }
     spawn_local(async {
         let runner = eframe::WebRunner::new();
         // The one of the runner writes to the console.
@@ -112,17 +115,16 @@ fn path_for(file: File) -> PathBuf {
 /// Has to be called when a tab closes.
 pub fn forget(path: &Path) {
     OPEN.with_borrow_mut(|open| open.retain(|(p, _)| p != path));
+    worker::forget(path);
 }
 
-pub async fn read(path: &Path) -> Result<Vec<u8>, String> {
+/// The file or its content, or a text that says why there is none.
+pub fn file(path: &Path) -> JsValue {
     if let Some((_, data)) = SAMPLES.iter().find(|(p, _)| Path::new(p) == path) {
-        return Ok(data.to_vec());
+        return js_sys::Uint8Array::from(*data).into();
     }
     let file = OPEN.with_borrow(|open| open.iter().find(|(p, _)| p == path).map(|(_, f)| f.clone()));
-    let content = file.ok_or("The file is closed.")?.array_buffer();
-    let content =
-        content.await.map_err(|_| "The browser could not read this file. It may be a folder or too large.")?;
-    Ok(js_sys::Uint8Array::new(&content).to_vec())
+    file.map_or("The file is closed.".into(), JsValue::from)
 }
 
 pub fn samples() -> Vec<PathBuf> {

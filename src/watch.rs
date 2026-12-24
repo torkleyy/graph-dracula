@@ -26,6 +26,8 @@ pub struct End {
     tail: Vec<u8>,
 }
 
+engine::pack!(End { size, head, tail });
+
 impl End {
     /// None if the last line may still be incomplete.
     pub fn of(content: &dyn Source) -> Option<Self> {

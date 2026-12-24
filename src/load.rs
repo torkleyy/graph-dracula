@@ -10,7 +10,7 @@ use crate::{
     timeline::{Stats, statistics},
     watch::End,
 };
-use engine::source::Source;
+use engine::{cut::Cut, parcel::Pack, source::Source};
 use std::path::Path;
 
 /// Why a file did not open.
@@ -59,6 +59,37 @@ pub struct Loaded {
     /// How many files the rows are from, and what each column has of them.
     pub joined: usize,
     pub shares: Vec<Share>,
+}
+
+engine::pack!(Failure { text, unreadable });
+engine::pack!(Loaded { file, part, several, end, table, stats, config, joined, shares });
+
+impl Pack for Input {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.path.to_string_lossy().into_owned().put(out);
+        self.parts.put(out);
+    }
+
+    fn get(from: &mut Cut) -> Option<Self> {
+        Some(Self { path: String::get(from)?.into(), parts: Pack::get(from)? })
+    }
+}
+
+/// Only what matters for loading.
+impl Pack for Choice {
+    fn put(&self, out: &mut Vec<u8>) {
+        let part = |c: &Config| {
+            let (rule, csv, x, time) = (c.rule.clone(), c.csv.clone(), c.x.clone(), c.time.clone());
+            toml::to_string(&Config { rule, csv, x, time, ..Default::default() }).unwrap_or_default()
+        };
+        self.configs.iter().map(part).collect::<Vec<_>>().put(out);
+        self.always.put(out);
+    }
+
+    fn get(from: &mut Cut) -> Option<Self> {
+        let configs = Vec::<String>::get(from)?.iter().map(|c| toml::from_str(c).ok()).collect::<Option<_>>()?;
+        Some(Self { configs, always: Pack::get(from)? })
+    }
 }
 
 pub fn name_of(path: &Path) -> String {
@@ -169,4 +200,22 @@ fn joined(files: Vec<File>, choice: &Choice) -> Result<Loaded, Failure> {
         joined: all - j.without,
         shares: j.shares,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_gets_the_same_choice() {
+        let config = "x = \"t\"\n[match]\nfile = \"*.csv\"\ncolumns = [\"a [V]\", \"b\"]\n[csv]\ndecimal = \",\"\n\
+                      scale = { \"v*\" = 0.1 }\n[time]\nshift = \"-1h\"\nbackwards = \"sort\"\n[[channel]]\ncolumn = \"b\"";
+        let mut whole = Config::parse(config).unwrap();
+        let (mut out, sent) = (Vec::new(), Choice { configs: vec![Config::default(), whole.clone()], always: false });
+        let input = Input { path: "ä b.zip".into(), parts: vec!["1".into()] };
+        (vec![input.clone()], (true, sent)).put(&mut out);
+        let (inputs, (join, got)) = <(Vec<Input>, (bool, Choice))>::get(&mut Cut(&out)).unwrap();
+        whole.channels.clear();
+        assert_eq!((inputs, join, got.always, got.configs), (vec![input], true, false, vec![Config::default(), whole]));
+    }
 }

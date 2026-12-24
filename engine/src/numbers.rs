@@ -33,7 +33,8 @@ fn whole(values: &[f64], per: f64) -> Option<(f64, f64)> {
     for part in values.chunks(64) {
         let mut good = true;
         for v in part {
-            let k = (v * per).round();
+            // Ties do not matter, since they are not whole. WebAssembly can only do it this way at once.
+            let k = (v * per).round_ties_even();
             // Nothing is wrong with an empty cell.
             good &= (k / per == *v && k.abs() < 9e15) | v.is_nan();
             (lo, hi) = (lo.min(k), hi.max(k));
@@ -62,7 +63,7 @@ impl Chunk {
             *places = p;
             let scale = Scale { base: lo, per: POWERS[p] };
             // The cast turns an empty cell into 0, so it needs its own number.
-            let stored = |v: &f64, none: u32| if v.is_nan() { none } else { ((v * scale.per).round() - lo) as u32 };
+            let stored = |v: &f64, none: u32| if v.is_nan() { none } else { ((v * scale.per).round_ties_even() - lo) as u32 };
             match hi - lo {
                 0.0..255.0 => return Self::Byte(scale, values.iter().map(|v| stored(v, 255) as u8).collect()),
                 255.0..65_535.0 => {

@@ -432,8 +432,8 @@ mod tests {
         struct Parts(usize);
         impl Sheet for Parts {
             fn next(&mut self) -> Result<Option<Grid>, String> {
-                let mut g = Grid::default();
-                g.names = Some(["t", "late", "v", "c"].map(str::to_owned).to_vec());
+                let names = Some(["t", "late", "v", "c"].map(str::to_owned).to_vec());
+                let mut g = Grid { names, ..Default::default() };
                 for i in self.0 * 10..self.0 * 10 + 10 {
                     g.number(0, i.to_string().as_bytes());
                     if i >= 20 {
