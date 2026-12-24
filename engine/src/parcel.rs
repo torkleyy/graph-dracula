@@ -458,7 +458,7 @@ mod tests {
     fn tables_arrive_as_they_were() {
         let row = |i: usize| {
             let large = if i % 9000 == 7 { String::new() } else { (u64::MAX - i as u64).to_string() };
-            let some = if i % 5 == 0 { String::new() } else { format!("{}", (i * i) as f64 * 1.7e-13) };
+            let some = if i.is_multiple_of(5) { String::new() } else { format!("{}", (i * i) as f64 * 1.7e-13) };
             format!(
                 "2025-01-01T{:02}:{:02}:{:02}+01:00,{large},{some},{},,7,{i} km/h\n",
                 i / 3600,
