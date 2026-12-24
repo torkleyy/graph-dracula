@@ -25,31 +25,190 @@ pub enum Chunk {
     Double(Box<[f64]>),
 }
 
+/// The whole numbers of a chunk. They are in the same order as the values that they stand for.
+pub trait Stored: Copy + Ord + Default + Into<f64> {
+    /// Stands for an empty cell.
+    const NONE: Self;
+
+    /// Empty cells, then zeros, then empty cells. Brought together with a block of numbers, a part of these leaves out
+    /// those before or after some row.
+    const EDGES: [Self; 96];
+
+    /// The next number, and zero for an empty cell.
+    fn next(self) -> Self;
+
+    /// The number of which the other one is the next.
+    fn before(self) -> Self;
+
+    /// The number, or an empty cell if the other one is that. The other one is zero otherwise.
+    fn or(self, edge: Self) -> Self;
+}
+
+macro_rules! stored {
+    ($($of:ty)*) => { $(impl Stored for $of {
+        const NONE: Self = Self::MAX;
+        const EDGES: [Self; 96] = {
+            let mut edges = [Self::MAX; 96];
+            let mut i = 32;
+            while i < 64 {
+                edges[i] = 0;
+                i += 1;
+            }
+            edges
+        };
+
+        #[inline(always)]
+        fn next(self) -> Self {
+            self.wrapping_add(1)
+        }
+
+        #[inline(always)]
+        fn before(self) -> Self {
+            self.wrapping_sub(1)
+        }
+
+        #[inline(always)]
+        fn or(self, edge: Self) -> Self {
+            self | edge
+        }
+    })* };
+}
+
+stored!(u8 u16 u32);
+
+impl Scale {
+    /// The value of a stored number.
+    #[inline(always)]
+    pub fn of<T: Stored>(&self, k: T) -> f64 {
+        if k == T::NONE { f64::NAN } else { (self.base + k.into()) / self.per }
+    }
+
+    fn read<T: Stored>(&self, v: &[T], out: &mut [f64]) {
+        out.iter_mut().zip(v).for_each(|(out, k)| *out = self.of(*k));
+    }
+}
+
+/// Values of some rows in the way that they are stored.
+pub enum Kept<'a> {
+    /// One value, and how many rows have it.
+    Same(f64, usize),
+    Byte(Scale, &'a [u8]),
+    Short(Scale, &'a [u16]),
+    Int(Scale, &'a [u32]),
+    Plain(&'a [f64]),
+}
+
 const POWERS: [f64; 10] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9];
 
-/// The least and the greatest value times `per`, if all of them are whole then.
-fn whole(values: &[f64], per: f64) -> Option<(f64, f64)> {
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for part in values.chunks(64) {
-        let mut good = true;
-        for v in part {
-            // Ties do not matter, since they are not whole. WebAssembly can only do it this way at once.
-            let k = (v * per).round_ties_even();
-            // Nothing is wrong with an empty cell.
-            good &= (k / per == *v && k.abs() < 9e15) | v.is_nan();
-            (lo, hi) = (lo.min(k), hi.max(k));
-        }
-        if !good {
+/// A number plus this has no room for a fraction, so its bits differ from those of this by the whole number. That is
+/// how the compiler can round many at once and make whole numbers of them.
+const ROUND: f64 = (3u64 << 51) as f64;
+/// For numbers below this.
+const LARGE: i64 = 1 << 51;
+/// Whole numbers get this added, so that small ones on both sides of zero have the same upper half.
+const MIDDLE: i64 = 1 << 31;
+
+/// The least and the greatest of the values times `per`, if all are whole.
+struct Whole {
+    lo: i64,
+    hi: i64,
+    /// Whether some cells are empty.
+    gaps: bool,
+}
+
+/// `v * per + ROUND`, in one step where the processor has one for it.
+#[inline(always)]
+fn rounded(v: f64, per: f64) -> f64 {
+    if cfg!(target_arch = "aarch64") { v.mul_add(per, ROUND) } else { v * per + ROUND }
+}
+
+/// How many numbers are checked before the next step. Enough for the compiler to make a loop, which needs less than a long
+/// list of all steps.
+const PART: usize = 512;
+
+/// Writes the values times `per`, plus `MIDDLE`, to `out`, and `none` for empty cells. Tells whether all are whole.
+#[inline(always)]
+fn part_whole<const GAPS: bool>(v: &[f64; PART], per: f64, none: u64, out: &mut [u64; PART]) -> bool {
+    let mut good = true;
+    for i in 0..PART {
+        // Ties do not matter, since they are not whole.
+        let shifted = rounded(v[i], per);
+        let k = shifted.to_bits().wrapping_sub(ROUND.to_bits() - MIDDLE as u64);
+        let gap = GAPS && v[i].is_nan();
+        out[i] = if gap { none } else { k };
+        good &= ((shifted - ROUND) / per == v[i]) | gap;
+    }
+    good
+}
+
+/// Writes the lower half of the values times `per`, plus `MIDDLE`, to `out`. Not all of them may be empty.
+fn whole(values: &[f64; CHUNK], per: f64, out: &mut [u32; CHUNK]) -> Option<Whole> {
+    let filled = values.iter().find(|v| !v.is_nan())?;
+    let right = |v: &f64| v.is_nan() | ((rounded(*v, per) - ROUND) / per == *v);
+    // Mostly the first ones tell already.
+    if !right(filled) || !values[..16].iter().all(right) {
+        return None;
+    }
+    let none = rounded(*filled, per).to_bits().wrapping_sub(ROUND.to_bits() - MIDDLE as u64);
+    let mut all = Whole { lo: i64::MAX, hi: i64::MIN, gaps: values[0].is_nan() };
+    let mut whole = [0; PART];
+    for (v, out) in values.as_chunks::<PART>().0.iter().zip(out.as_chunks_mut::<PART>().0) {
+        all.gaps = all.gaps || !part_whole::<false>(v, per, none, &mut whole);
+        if all.gaps && !part_whole::<true>(v, per, none, &mut whole) {
             return None;
         }
+        let upper = (whole[0] >> 32) as u32;
+        let (mut least, mut most, mut other) = (u32::MAX, 0, 0);
+        for i in 0..PART {
+            out[i] = whole[i] as u32;
+            (least, most) = (least.min(out[i]), most.max(out[i]));
+            other |= (whole[i] >> 32) as u32 ^ upper;
+        }
+        let number = |k: u64| (k as i64).wrapping_sub(MIDDLE);
+        if other == 0 {
+            let whole = |lower: u32| number((upper as u64) << 32 | lower as u64);
+            (all.lo, all.hi) = (all.lo.min(whole(least)), all.hi.max(whole(most)));
+        } else {
+            all.lo = whole.iter().fold(all.lo, |lo, k| lo.min(number(*k)));
+            all.hi = whole.iter().fold(all.hi, |hi, k| hi.max(number(*k)));
+        }
     }
-    Some((lo, hi))
+    (all.lo > -LARGE && all.hi < LARGE).then_some(all)
+}
+
+/// Fills empty cells with the last value.
+fn hold<T: Copy>(mut last: T, is_empty: impl Fn(T) -> bool, v: &mut [T]) {
+    for v in v {
+        last = if is_empty(*v) { last } else { *v };
+        *v = last;
+    }
 }
 
 impl Chunk {
+    /// The same with empty cells filled by the last value, if that can be stored like the others.
+    fn hold(&self, last: f64) -> Option<Self> {
+        fn stored<T: Stored>(v: &[T], last: f64) -> Option<Box<[T]>> {
+            let mut out: Box<[T]> = v.into();
+            if v.iter().fold(false, |any, k| any | (*k == T::NONE)) {
+                if v[0] == T::NONE && !last.is_nan() {
+                    return None;
+                }
+                hold(T::NONE, |k| k == T::NONE, &mut out);
+            }
+            Some(out)
+        }
+        Some(match self {
+            Self::Same(v) => Self::Same(if v.is_nan() { last } else { *v }),
+            Self::Byte(s, v) => Self::Byte(*s, stored(v, last)?),
+            Self::Short(s, v) => Self::Short(*s, stored(v, last)?),
+            Self::Int(s, v) => Self::Int(*s, stored(v, last)?),
+            Self::Single(_) | Self::Double(_) => return None,
+        })
+    }
+
     /// `places` is how many decimals the values before had, which are likely the same.
-    pub fn new(values: &[f64], places: &mut usize) -> Self {
-        let first = values.first().copied().unwrap_or(f64::NAN);
+    pub fn new(values: &[f64; CHUNK], places: &mut usize) -> Self {
+        let first = values[0];
         if values.iter().all(|v| *v == first) {
             return Self::Same(first);
         }
@@ -57,38 +216,43 @@ impl Chunk {
             return Self::Same(f64::NAN);
         }
         let single = || values.iter().all(|v| *v as f32 as f64 == *v || v.is_nan());
+        let mut lower = [0; CHUNK];
         // More than they have make the numbers larger, after a single value with many of them.
-        let fewer = places.checked_sub(1).is_some_and(|p| whole(values, POWERS[p]).is_some());
+        let fewer = places.checked_sub(1).is_some_and(|p| whole(values, POWERS[p], &mut lower).is_some());
         let likely = (!fewer).then_some(*places);
-        let found = likely.into_iter().chain(0..POWERS.len()).find_map(|p| Some((p, whole(values, POWERS[p])?)));
-        if let Some((p, (lo, hi))) = found {
+        let mut tries = likely.into_iter().chain(0..POWERS.len());
+        if let Some((p, all)) = tries.find_map(|p| Some((p, whole(values, POWERS[p], &mut lower)?))) {
             *places = p;
-            let scale = Scale { base: lo, per: POWERS[p] };
-            // The cast turns an empty cell into 0, so it needs its own number.
-            let stored =
-                |v: &f64, none: u32| if v.is_nan() { none } else { ((v * scale.per).round_ties_even() - lo) as u32 };
-            match hi - lo {
-                0.0..255.0 => return Self::Byte(scale, values.iter().map(|v| stored(v, 255) as u8).collect()),
-                255.0..65_535.0 => {
-                    return Self::Short(scale, values.iter().map(|v| stored(v, 65_535) as u16).collect());
+            let scale = Scale { base: all.lo as f64, per: POWERS[p] };
+            fn stored<T: Stored>(values: &[f64], lower: &[u32], all: &Whole, cut: impl Fn(u32) -> T) -> Box<[T]> {
+                let base = (all.lo + MIDDLE) as u32;
+                if !all.gaps {
+                    return lower.iter().map(|k| cut(k.wrapping_sub(base))).collect();
                 }
-                65_535.0..4_294_967_295.0 if !single() => {
-                    return Self::Int(scale, values.iter().map(|v| stored(v, u32::MAX)).collect());
-                }
+                let one = |(v, k): (&f64, &u32)| if v.is_nan() { T::NONE } else { cut(k.wrapping_sub(base)) };
+                values.iter().zip(lower).map(one).collect()
+            }
+            match all.hi - all.lo {
+                0..255 => return Self::Byte(scale, stored(values, &lower, &all, |k| k as u8)),
+                255..65_535 => return Self::Short(scale, stored(values, &lower, &all, |k| k as u16)),
+                65_535..4_294_967_295 if !single() => return Self::Int(scale, stored(values, &lower, &all, |k| k)),
                 _ => {}
             }
         }
-        if single() { Self::Single(values.iter().map(|v| *v as f32).collect()) } else { Self::Double(values.into()) }
+        if single() {
+            Self::Single(values.iter().map(|v| *v as f32).collect())
+        } else {
+            Self::Double(values.as_slice().into())
+        }
     }
 
     #[inline]
     fn at(&self, i: usize) -> f64 {
-        let scaled = |s: &Scale, k: u32, none: u32| if k == none { f64::NAN } else { (s.base + k as f64) / s.per };
         match self {
             Self::Same(v) => *v,
-            Self::Byte(s, v) => scaled(s, v[i] as u32, 255),
-            Self::Short(s, v) => scaled(s, v[i] as u32, 65_535),
-            Self::Int(s, v) => scaled(s, v[i], u32::MAX),
+            Self::Byte(s, v) => s.of(v[i]),
+            Self::Short(s, v) => s.of(v[i]),
+            Self::Int(s, v) => s.of(v[i]),
             Self::Single(v) => v[i] as f64,
             Self::Double(v) => v[i],
         }
@@ -97,17 +261,12 @@ impl Chunk {
     /// Writes the values from `from` on to `out`.
     #[inline]
     fn read(&self, from: usize, out: &mut [f64]) {
-        fn scaled<T: Copy + PartialEq + Into<f64>>(s: &Scale, v: &[T], none: T, out: &mut [f64]) {
-            for (out, k) in out.iter_mut().zip(v) {
-                *out = if *k == none { f64::NAN } else { (s.base + (*k).into()) / s.per };
-            }
-        }
         let to = from + out.len();
         match self {
             Self::Same(v) => out.fill(*v),
-            Self::Byte(s, v) => scaled(s, &v[from..to], 255, out),
-            Self::Short(s, v) => scaled(s, &v[from..to], 65_535, out),
-            Self::Int(s, v) => scaled(s, &v[from..to], u32::MAX, out),
+            Self::Byte(s, v) => s.read(&v[from..to], out),
+            Self::Short(s, v) => s.read(&v[from..to], out),
+            Self::Int(s, v) => s.read(&v[from..to], out),
             Self::Single(v) => out.iter_mut().zip(&v[from..to]).for_each(|(out, v)| *out = *v as f64),
             Self::Double(v) => out.copy_from_slice(&v[from..to]),
         }
@@ -122,6 +281,23 @@ pub struct Numbers {
     /// What comes after them, and does not fill another one.
     tail: Vec<f64>,
     places: usize,
+}
+
+/// Loads a value into the cache without waiting for it.
+#[inline(always)]
+fn fetch<T>(v: &T) {
+    let v = std::ptr::from_ref(v);
+    // SAFETY: neither changes anything.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{v}]", v = in(reg) v, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(v.cast());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = v;
 }
 
 impl Numbers {
@@ -148,6 +324,19 @@ impl Numbers {
         match self.chunks.get(i / CHUNK) {
             Some(c) => c.at(i % CHUNK),
             None => self.tail[i - self.chunks.len() * CHUNK],
+        }
+    }
+
+    /// Loads a value into the cache, for a look at it soon after.
+    #[inline(always)]
+    pub fn fetch(&self, i: usize) {
+        match self.chunks.get(i / CHUNK) {
+            Some(Chunk::Byte(_, v)) => fetch(&v[i % CHUNK]),
+            Some(Chunk::Short(_, v)) => fetch(&v[i % CHUNK]),
+            Some(Chunk::Int(_, v)) => fetch(&v[i % CHUNK]),
+            Some(Chunk::Single(v)) => fetch(&v[i % CHUNK]),
+            Some(Chunk::Double(v)) => fetch(&v[i % CHUNK]),
+            Some(Chunk::Same(_)) | None => {}
         }
     }
 
@@ -185,32 +374,48 @@ impl Numbers {
         }
     }
 
-    /// Passes the values of some rows to `each`, up to `CHUNK` at once, with the row of the first one.
-    pub fn each(&self, rows: Range<usize>, mut each: impl FnMut(usize, &[f64])) {
-        let mut buffer = [0.0; CHUNK];
+    /// Passes the values of some rows to `each` as they are stored, up to `CHUNK` at once, with the row of the first one.
+    pub fn kept(&self, rows: Range<usize>, mut each: impl FnMut(usize, Kept)) {
         let mut at = rows.start;
         while at < rows.end {
             let n = (CHUNK - at % CHUNK).min(rows.end - at);
-            match self.chunks.get(at / CHUNK) {
-                Some(c) => {
-                    c.read(at % CHUNK, &mut buffer[..n]);
-                    each(at, &buffer[..n]);
+            let some = at % CHUNK..at % CHUNK + n;
+            let kept = match self.chunks.get(at / CHUNK) {
+                Some(Chunk::Same(v)) => Kept::Same(*v, n),
+                Some(Chunk::Byte(s, v)) => Kept::Byte(*s, &v[some]),
+                Some(Chunk::Short(s, v)) => Kept::Short(*s, &v[some]),
+                Some(Chunk::Int(s, v)) => Kept::Int(*s, &v[some]),
+                Some(Chunk::Double(v)) => Kept::Plain(&v[some]),
+                Some(Chunk::Single(v)) => {
+                    let mut buffer = [0.0; CHUNK];
+                    buffer.iter_mut().zip(&v[some]).for_each(|(out, v)| *out = *v as f64);
+                    each(at, Kept::Plain(&buffer[..n]));
+                    at += n;
+                    continue;
                 }
-                None => {
-                    let from = at - self.chunks.len() * CHUNK;
-                    each(at, &self.tail[from..from + n]);
-                }
-            }
+                None => Kept::Plain(&self.tail[some]),
+            };
+            each(at, kept);
             at += n;
         }
     }
 
-    /// The value that all rows of a chunk have, if it is the same, and the first row after them.
-    pub fn same(&self, row: usize) -> Option<(f64, usize)> {
-        match self.chunks.get(row / CHUNK) {
-            Some(Chunk::Same(v)) => Some((*v, (row / CHUNK + 1) * CHUNK)),
-            _ => None,
-        }
+    /// Passes the values of some rows to `each`, up to `CHUNK` at once, with the row of the first one.
+    pub fn each(&self, rows: Range<usize>, mut each: impl FnMut(usize, &[f64])) {
+        let mut buffer = [0.0; CHUNK];
+        self.kept(rows, |row, kept| {
+            let n = match kept {
+                Kept::Plain(v) => return each(row, v),
+                Kept::Same(v, n) => {
+                    buffer[..n].fill(v);
+                    n
+                }
+                Kept::Byte(s, v) => (s.read(v, &mut buffer), v.len()).1,
+                Kept::Short(s, v) => (s.read(v, &mut buffer), v.len()).1,
+                Kept::Int(s, v) => (s.read(v, &mut buffer), v.len()).1,
+            };
+            each(row, &buffer[..n]);
+        });
     }
 
     pub fn iter(&self) -> Iter<'_> {
@@ -228,7 +433,7 @@ impl Numbers {
         out
     }
 
-    pub fn map(&self, f: impl Fn(f64) -> f64) -> Self {
+    pub fn map(&self, mut f: impl FnMut(f64) -> f64) -> Self {
         let mut out = Builder::default();
         self.each(0..self.len(), |_, v| v.iter().for_each(|v| out.push(f(*v))));
         out.finish()
@@ -237,11 +442,31 @@ impl Numbers {
     pub fn extend(&mut self, more: impl IntoIterator<Item = f64>) {
         for v in more {
             self.tail.push(v);
-            if self.tail.len() == CHUNK {
-                self.chunks.push(Chunk::new(&self.tail, &mut self.places));
+            if let Some(all) = self.tail.first_chunk() {
+                self.chunks.push(Chunk::new(all, &mut self.places));
                 self.tail.clear();
             }
         }
+    }
+
+    /// Fills empty cells with the last value.
+    pub fn hold(&self) -> Self {
+        let mut last = f64::NAN;
+        let mut places = self.places;
+        let mut some = [0.0; CHUNK];
+        let fill = |c: &Chunk| {
+            let filled = c.hold(last).unwrap_or_else(|| {
+                c.read(0, &mut some);
+                hold(last, |v| v.is_nan(), &mut some);
+                Chunk::new(&some, &mut places)
+            });
+            last = filled.at(CHUNK - 1);
+            filled
+        };
+        let chunks = self.chunks.iter().map(fill).collect();
+        let mut tail = self.tail.clone();
+        hold(last, |v| v.is_nan(), &mut tail);
+        Self { chunks, tail, places: self.places }
     }
 
     /// The first of `rows` for which `before` is not true, if it is true for all rows up to some point.
@@ -253,6 +478,45 @@ impl Numbers {
             if before(self.at(mid)) { lo = mid + 1 } else { hi = mid }
         }
         lo
+    }
+
+    /// The numbers of `n` rows, from 0 on.
+    pub fn counting(n: usize) -> Self {
+        let stored: Box<[u16]> = (0..CHUNK as u16).collect();
+        let chunk = |k: usize| Chunk::Short(Scale { base: (k * CHUNK) as f64, per: 1.0 }, stored.clone());
+        let full = n / CHUNK;
+        Self::from_chunks((0..full).map(chunk).collect(), (full * CHUNK..n).map(|i| i as f64).collect())
+    }
+
+    /// The values of some rows, one after another.
+    pub fn pick(&self, rows: &[u32]) -> Self {
+        let mut out = Builder::default();
+        let mut some = [0.0; CHUNK];
+        for rows in rows.chunks(CHUNK) {
+            let some = &mut some[..rows.len()];
+            let first = rows[0] as usize;
+            // Often only a few rows are left out.
+            if rows.array_windows().fold(true, |all, [a, b]| all & (a.wrapping_add(1) == *b)) {
+                self.read(first, some);
+            } else {
+                some.iter_mut().zip(rows).for_each(|(out, row)| *out = self.at(*row as usize));
+            }
+            out.extend(some);
+        }
+        out.finish()
+    }
+
+    /// Times as seconds, with nothing for `i64::MIN`.
+    pub fn seconds(ns: &[i64]) -> Self {
+        let mut out = Builder::default();
+        let mut some = [0.0; CHUNK];
+        for ns in ns.chunks(CHUNK) {
+            for (out, v) in some.iter_mut().zip(ns) {
+                *out = if *v == i64::MIN { f64::NAN } else { *v as f64 / 1e9 };
+            }
+            out.extend(&some[..ns.len()]);
+        }
+        out.finish()
     }
 
     pub fn is_sorted(&self) -> bool {
@@ -351,15 +615,17 @@ impl Builder {
     }
 
     fn flush(&mut self) {
-        self.0.chunks.push(Chunk::new(&self.0.tail, &mut self.0.places));
-        self.0.tail.clear();
+        if let Some(all) = self.0.tail.first_chunk() {
+            self.0.chunks.push(Chunk::new(all, &mut self.0.places));
+            self.0.tail.clear();
+        }
     }
 
     pub fn extend(&mut self, mut v: &[f64]) {
         while !v.is_empty() {
             let (now, rest) = v.split_at(v.len().min(CHUNK - self.0.tail.len()));
-            if now.len() == CHUNK {
-                self.0.chunks.push(Chunk::new(now, &mut self.0.places));
+            if let Some(all) = now.first_chunk() {
+                self.0.chunks.push(Chunk::new(all, &mut self.0.places));
             } else {
                 self.0.tail.extend_from_slice(now);
                 if self.0.tail.len() == CHUNK {
@@ -368,6 +634,53 @@ impl Builder {
             }
             v = rest;
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Adds the same value many times.
+    pub fn fill(&mut self, v: f64, mut n: usize) {
+        while n > 0 && (!self.0.tail.is_empty() || n < CHUNK) {
+            let some = n.min(CHUNK - self.0.tail.len());
+            self.0.tail.resize(self.0.tail.len() + some, v);
+            self.flush();
+            n -= some;
+        }
+        if n > 0 {
+            self.0.chunks.extend(std::iter::repeat_n(Chunk::Same(v), n / CHUNK));
+            self.0.tail.resize(n % CHUNK, v);
+        }
+    }
+
+    /// Adds other numbers, which is faster at the start of a chunk.
+    pub fn append(&mut self, more: &Numbers) {
+        if self.0.tail.is_empty() {
+            self.0.chunks.extend_from_slice(&more.chunks);
+            self.extend(&more.tail);
+        } else {
+            more.each(0..more.len(), |_, v| self.extend(v));
+        }
+    }
+
+    /// Adds the rows that come next. It is faster if the strip was made for their place.
+    pub fn join(&mut self, mut s: Strip) {
+        self.extend(&s.head);
+        if self.0.tail.is_empty() {
+            self.0.chunks.append(&mut s.chunks);
+        } else {
+            let mut some = [0.0; CHUNK];
+            for c in &s.chunks {
+                c.read(0, &mut some);
+                self.extend(&some);
+            }
+        }
+        self.extend(&s.tail);
     }
 
     pub fn finish(mut self) -> Numbers {
@@ -393,18 +706,53 @@ impl Strip {
         Self { head: Vec::new(), missing, chunks: Vec::new(), tail: Vec::new(), places: 0 }
     }
 
-    pub fn extend(&mut self, values: impl IntoIterator<Item = f64>) {
-        let mut values = values.into_iter();
-        let before = self.head.len();
-        self.head.extend(values.by_ref().take(self.missing));
-        self.missing -= self.head.len() - before;
-        for v in values {
-            self.tail.push(v);
-            if self.tail.len() == CHUNK {
-                self.chunks.push(Chunk::new(&self.tail, &mut self.places));
-                self.tail.clear();
-            }
+    /// Lets `more` add values at the end.
+    #[inline]
+    pub fn add(&mut self, more: impl FnOnce(&mut Vec<f64>)) {
+        more(&mut self.tail);
+        if self.tail.len() >= if self.missing > 0 { self.missing } else { CHUNK } {
+            self.settle();
         }
+    }
+
+    /// How many values fit until the next chunk begins.
+    pub fn room(&self) -> usize {
+        let next = if self.missing > 0 { self.missing } else { CHUNK };
+        next - self.tail.len()
+    }
+
+    /// Adds values at the end.
+    pub fn append(&mut self, mut v: &[f64]) {
+        while !v.is_empty() {
+            let (now, rest) = v.split_at(self.room().min(v.len()));
+            if let Some(all) = now.first_chunk() {
+                self.chunks.push(Chunk::new(all, &mut self.places));
+            } else {
+                self.add(|all| all.extend_from_slice(now));
+            }
+            v = rest;
+        }
+    }
+
+    fn settle(&mut self) {
+        let mut done = self.missing;
+        if done > 0 {
+            self.head = self.tail[..done].to_vec();
+            self.missing = 0;
+        }
+        while let Some(all) = self.tail[done..].first_chunk() {
+            self.chunks.push(Chunk::new(all, &mut self.places));
+            done += CHUNK;
+        }
+        self.tail.drain(..done);
+    }
+
+    pub fn len(&self) -> usize {
+        self.head.len() + self.chunks.len() * CHUNK + self.tail.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Passes all values to `each`, some at a time.
@@ -418,15 +766,19 @@ impl Strip {
         each(&self.tail);
     }
 
+    pub fn into_vec(self) -> Vec<f64> {
+        if self.head.is_empty() && self.chunks.is_empty() {
+            return self.tail;
+        }
+        let mut out = Vec::with_capacity(self.len());
+        self.each(|v| out.extend_from_slice(v));
+        out
+    }
+
     /// Joins strips that follow each other.
     pub fn join(strips: impl IntoIterator<Item = Self>) -> Numbers {
         let mut out = Builder::default();
-        for mut s in strips {
-            out.extend(&s.head);
-            debug_assert!(s.chunks.is_empty() || out.0.tail.is_empty());
-            out.0.chunks.append(&mut s.chunks);
-            out.extend(&s.tail);
-        }
+        strips.into_iter().for_each(|s| out.join(s));
         out.finish()
     }
 }
@@ -493,6 +845,20 @@ mod tests {
     }
 
     #[test]
+    fn empty_cells_hold_the_last_value() {
+        for n in [0, 5, 4096, 100_000] {
+            let values = mixed(n);
+            let mut last = f64::NAN;
+            let next = |v: &f64| {
+                last = if v.is_nan() { last } else { *v };
+                last
+            };
+            let want: Vec<f64> = values.iter().map(next).collect();
+            assert!(same(Numbers::from(values).hold().iter(), &want));
+        }
+    }
+
+    #[test]
     fn few_digits_take_few_bytes() {
         let bytes = |f: &dyn Fn(usize) -> f64| {
             let n: Numbers = (0..CHUNK * 10).map(f).collect();
@@ -511,11 +877,26 @@ mod tests {
         for size in [1000, 4096, 7001, 60_000] {
             let strips = values.chunks(size).enumerate().map(|(i, v)| {
                 let mut s = Strip::new(i * size);
-                v.chunks(size / 3 + 1).for_each(|v| s.extend(v.iter().copied()));
+                v.chunks(size / 3 + 1).for_each(|v| s.append(v));
                 s
             });
             assert!(same(Strip::join(strips).iter(), &values), "{size}");
         }
+    }
+
+    #[test]
+    fn numbers_are_appended_anywhere() {
+        let mut out = Builder::default();
+        let mut want = Vec::new();
+        for n in [0, 4096, 3, 10_000, 4093, 20_000, 9_000, 1] {
+            let some = mixed(n);
+            out.append(&Numbers::from(some.clone()));
+            want.extend_from_slice(&some);
+            out.fill(2.5, n / 2);
+            want.extend(std::iter::repeat_n(2.5, n / 2));
+            assert_eq!(out.len(), want.len());
+        }
+        assert!(same(out.finish().iter(), &want));
     }
 
     #[test]

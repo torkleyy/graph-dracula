@@ -1,6 +1,8 @@
 //! Files that are read piece by piece, as one may be larger than the memory, and what is packed inside of them.
 
-use crate::formats::unpack::Frames;
+use crate::formats::{inflate::Inflated, zstd::Frames};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::spare;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
 use std::{
@@ -18,6 +20,12 @@ pub trait Source: Sync {
     fn size(&self) -> u64;
     /// The `n` bytes from `at` on, or fewer if the file ends before.
     fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>>;
+    /// The same, to where they belong. Returns how many there are.
+    fn read_to(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
+        let read = self.read(at, out.len())?;
+        out[..read.len()].copy_from_slice(&read);
+        Ok(read.len())
+    }
     /// Closes the file until it is read again, as only some hundred can be open at once.
     fn rest(&self) {}
 }
@@ -54,6 +62,10 @@ impl<S: Source + Send> Source for Arc<S> {
 
     fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>> {
         (**self).read(at, n)
+    }
+
+    fn read_to(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
+        (**self).read_to(at, out)
     }
 }
 
@@ -101,18 +113,25 @@ impl Source for Disk {
     }
 
     fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>> {
+        let mut out = spare::take(self.about.len().saturating_sub(at).min(n as u64) as usize);
+        let n = self.read_to(at, &mut out)?;
+        out.truncate(n);
+        Ok(Cow::Owned(out))
+    }
+
+    fn read_to(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
         #[cfg(unix)]
         use std::os::unix::fs::FileExt;
         #[cfg(windows)]
         use std::os::windows::fs::FileExt;
         let file = self.file()?;
-        let mut out = vec![0; self.about.len().saturating_sub(at).min(n as u64) as usize];
+        let n = self.about.len().saturating_sub(at).min(out.len() as u64) as usize;
         let mut filled = 0;
-        while filled < out.len() {
+        while filled < n {
             #[cfg(unix)]
-            let more = file.read_at(&mut out[filled..], at + filled as u64);
+            let more = file.read_at(&mut out[filled..n], at + filled as u64);
             #[cfg(windows)]
-            let more = file.seek_read(&mut out[filled..], at + filled as u64);
+            let more = file.seek_read(&mut out[filled..n], at + filled as u64);
             match more {
                 // It is shorter now.
                 Ok(0) => break,
@@ -121,8 +140,7 @@ impl Source for Disk {
                 Err(e) => return Err(e),
             }
         }
-        out.truncate(filled);
-        Ok(Cow::Owned(out))
+        Ok(filled)
     }
 
     fn rest(&self) {
@@ -227,6 +245,16 @@ impl<'a> Bytes<'a> {
         read.map_err(unreadable)
     }
 
+    /// The same, to where they belong. Returns how many there are.
+    pub fn read_to(&self, at: u64, out: &mut [u8]) -> Result<usize, String> {
+        let n = self.size.saturating_sub(at).min(out.len() as u64) as usize;
+        let read = match &self.root {
+            Root::File(f) => f.read_to(self.from + at, &mut out[..n]),
+            Root::Own(o) => o.read_to(self.from + at, &mut out[..n]),
+        };
+        read.map_err(unreadable)
+    }
+
     /// Exactly `n` bytes; none if the file ends before.
     pub fn exact(&self, at: u64, n: usize) -> Result<Option<Cow<'_, [u8]>>, String> {
         self.read(at, n).map(|b| (b.len() == n).then_some(b))
@@ -242,8 +270,8 @@ impl<'a> Bytes<'a> {
         let trouble = Arc::new(OnceLock::new());
         let plain = Plain { bytes: self.clone(), at, now: Cow::Borrowed(&[]), used: 0, trouble: trouble.clone() };
         let from = self.packed.iter().fold(Box::new(plain) as Box<dyn BufRead + Send + 'a>, |from, p| match p {
-            Packing::Gzip => Box::new(BufReader::with_capacity(1 << 16, flate2::bufread::MultiGzDecoder::new(from))),
-            Packing::Deflate => Box::new(BufReader::with_capacity(1 << 16, flate2::bufread::DeflateDecoder::new(from))),
+            Packing::Gzip => Box::new(Inflated::gzip(from)),
+            Packing::Deflate => Box::new(Inflated::deflate(from)),
             Packing::Zstd => Box::new(BufReader::with_capacity(1 << 16, Frames::new(from))),
         });
         Stream { from, trouble, any: false, ended: false, cut_off: false }
@@ -310,20 +338,29 @@ struct Plain<'a> {
     trouble: Arc<OnceLock<String>>,
 }
 
+impl Plain<'_> {
+    /// How many bytes may still come, at most `n`.
+    fn left(&self, n: usize) -> usize {
+        self.bytes.size.saturating_sub(self.at).min(n as u64) as usize
+    }
+
+    fn fail(&self, e: io::Error) -> io::Error {
+        let text = unreadable(e);
+        let _ = self.trouble.set(text.clone());
+        io::Error::other(text)
+    }
+}
+
 impl BufRead for Plain<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.used == self.now.len() {
-            let n = self.bytes.size.saturating_sub(self.at).min(self.bytes.step as u64) as usize;
+            let n = self.left(self.bytes.step);
             let from = self.bytes.from + self.at;
             let read = match &self.bytes.root {
                 Root::File(f) => f.read(from, n),
                 Root::Own(o) => o.read(from, n).map(|b| Cow::Owned(b.into_owned())),
             };
-            self.now = read.map_err(|e| {
-                let text = unreadable(e);
-                let _ = self.trouble.set(text.clone());
-                io::Error::other(text)
-            })?;
+            self.now = read.map_err(|e| self.fail(e))?;
             (self.at, self.used) = (self.at + self.now.len() as u64, 0);
         }
         Ok(&self.now[self.used..])
@@ -336,6 +373,17 @@ impl BufRead for Plain<'_> {
 
 impl Read for Plain<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.used == self.now.len() && out.len() >= self.bytes.step {
+            // Without a stop in between.
+            let (n, from) = (self.left(self.bytes.step), self.bytes.from + self.at);
+            let read = match &self.bytes.root {
+                Root::File(f) => f.read_to(from, &mut out[..n]),
+                Root::Own(o) => o.read_to(from, &mut out[..n]),
+            };
+            let n = read.map_err(|e| self.fail(e))?;
+            self.at += n as u64;
+            return Ok(n);
+        }
         let now = self.fill_buf()?;
         let n = now.len().min(out.len());
         out[..n].copy_from_slice(&now[..n]);
@@ -355,18 +403,17 @@ pub struct Stream<'a> {
 }
 
 impl Stream<'_> {
-    /// Passes up to `n` bytes on, and returns how many there were: fewer only at the end.
-    fn pass(&mut self, n: u64, mut each: impl FnMut(&[u8])) -> Result<u64, String> {
+    /// Calls `next` for up to `n` bytes until there are none, and returns how many there were: fewer only at the end.
+    fn pass(
+        &mut self,
+        n: u64,
+        mut next: impl FnMut(&mut dyn BufRead, usize) -> io::Result<usize>,
+    ) -> Result<u64, String> {
         let mut left = n;
         while left > 0 && !self.ended {
-            match self.from.fill_buf() {
-                Ok([]) => self.ended = true,
-                Ok(b) => {
-                    let n = left.min(b.len() as u64) as usize;
-                    each(&b[..n]);
-                    self.from.consume(n);
-                    (left, self.any) = (left - n as u64, true);
-                }
+            match next(&mut *self.from, left.min(STEP as u64) as usize) {
+                Ok(0) => self.ended = true,
+                Ok(n) => (left, self.any) = (left - n as u64, true),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
                     if let Some(text) = self.trouble.get() {
@@ -383,11 +430,25 @@ impl Stream<'_> {
 
     /// Appends up to `n` bytes, and returns how many there were: fewer only at the end.
     pub fn fill(&mut self, out: &mut Vec<u8>, n: usize) -> Result<usize, String> {
-        self.pass(n as u64, |b| out.extend_from_slice(b)).map(|n| n as usize)
+        let start = out.len();
+        out.reserve(n.min(STEP));
+        self.pass(n as u64, |from, n| {
+            let before = out.len();
+            out.resize(before + n, 0);
+            let read = from.read(&mut out[before..]);
+            out.truncate(before + *read.as_ref().unwrap_or(&0));
+            read
+        })?;
+        Ok(out.len() - start)
     }
 
     pub fn skip(&mut self, n: u64) -> Result<(), String> {
-        self.pass(n, |_| {}).map(|_| ())
+        let next = |from: &mut dyn BufRead, n: usize| {
+            let n = from.fill_buf()?.len().min(n);
+            from.consume(n);
+            Ok(n)
+        };
+        self.pass(n, next).map(|_| ())
     }
 }
 

@@ -22,6 +22,10 @@ pub trait Pack: Sized {
     fn put_all(all: &[Self], out: &mut Vec<u8>) {
         all.iter().for_each(|v| v.put(out));
     }
+
+    fn get_all(from: &mut Cut, n: usize) -> Option<Vec<Self>> {
+        (0..n).map(|_| Self::get(from)).collect()
+    }
 }
 
 macro_rules! numbers {
@@ -33,6 +37,18 @@ macro_rules! numbers {
 
             fn get(from: &mut Cut) -> Option<Self> {
                 from.array().map(Self::from_le_bytes)
+            }
+
+            fn put_all(all: &[Self], out: &mut Vec<u8>) {
+                let start = out.len();
+                out.resize(start + size_of_val(all), 0);
+                let places = out[start..].as_chunks_mut().0;
+                places.iter_mut().zip(all).for_each(|(place, v)| *place = v.to_le_bytes());
+            }
+
+            fn get_all(from: &mut Cut, n: usize) -> Option<Vec<Self>> {
+                let all = from.take(n.checked_mul(size_of::<Self>())?)?;
+                Some(all.as_chunks().0.iter().map(|b| Self::from_le_bytes(*b)).collect())
             }
         }
     )*};
@@ -114,7 +130,8 @@ impl<T: Pack> Pack for Vec<T> {
     }
 
     fn get(from: &mut Cut) -> Option<Self> {
-        (0..usize::get(from)?).map(|_| T::get(from)).collect()
+        let n = usize::get(from)?;
+        T::get_all(from, n)
     }
 }
 
@@ -285,17 +302,12 @@ impl Pack for Chunk {
         Some(match kind {
             0 => Chunk::Same(from.f64()?),
             1 => Chunk::Byte(scale()?, from.take(CHUNK)?.into()),
-            2 => Chunk::Short(scale()?, some(from, CHUNK)?),
-            3 => Chunk::Int(scale()?, some(from, CHUNK)?),
-            4 => Chunk::Single(some(from, CHUNK)?),
-            _ => Chunk::Double(some(from, CHUNK)?),
+            2 => Chunk::Short(scale()?, u16::get_all(from, CHUNK)?.into()),
+            3 => Chunk::Int(scale()?, u32::get_all(from, CHUNK)?.into()),
+            4 => Chunk::Single(f32::get_all(from, CHUNK)?.into()),
+            _ => Chunk::Double(f64::get_all(from, CHUNK)?.into()),
         })
     }
-}
-
-fn some<T: Pack>(from: &mut Cut, n: usize) -> Option<Box<[T]>> {
-    let mut data = Cut(from.take(n * size_of::<T>())?);
-    (0..n).map(|_| T::get(&mut data)).collect()
 }
 
 fn numbers_of(c: &Column) -> Option<&Arc<Numbers>> {
@@ -338,6 +350,10 @@ impl Iterator for Sender {
             match (FIELDS[self.field], &c.data) {
                 (Field::Chunks, _) => {
                     let chunks = numbers_of(c).map_or(&[][..], |v| v.chunks().0);
+                    if self.at < chunks.len() {
+                        // The last chunk may go beyond the size of a piece.
+                        out.reserve(numbers_of(c).map_or(0, |v| v.bytes()).min(PIECE + 9 * CHUNK));
+                    }
                     while out.len() < PIECE
                         && let Some(chunk) = chunks.get(self.at)
                     {

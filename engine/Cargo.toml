@@ -7,10 +7,14 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
-# The image library of the app needs it, too.
-flate2 = "1.1"
-ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
+
+# For checksums where there is no instruction for them. The image library of the app needs it, too.
+[target.'cfg(not(all(target_arch = "aarch64", target_feature = "crc")))'.dependencies]
+zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator"] }
+
+[dev-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [lints]
 workspace = true

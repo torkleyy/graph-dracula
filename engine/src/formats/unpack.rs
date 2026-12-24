@@ -1,118 +1,146 @@
 //! Compressed data and ZIP archives.
 
+use super::inflate::Inflated;
 use crate::cut::Cut;
 use crate::source::{Bytes, Packing};
-use std::io::{Chain, Cursor, Read};
+use crate::spare;
 
 /// More than a file can sensibly expand to, against sizes that are made up.
-const MOST: usize = 1100;
-
-/// The frames of a zstd file, one after the other.
-pub struct Frames<R: Read> {
-    rest: Option<R>,
-    frame: Option<Box<Frame<R>>>,
-}
-
-type Frame<R> = ruzstd::decoding::StreamingDecoder<Chain<Cursor<[u8; 4]>, R>, ruzstd::decoding::FrameDecoder>;
-
-impl<R: Read> Frames<R> {
-    pub fn new(from: R) -> Self {
-        Self { rest: Some(from), frame: None }
-    }
-
-    /// Passes over frames with something else than data. The rest is gone at the end.
-    fn open(&mut self) -> std::io::Result<()> {
-        while let Some(mut from) = self.rest.take() {
-            let (mut magic, mut n) = ([0; 4], 0);
-            while n < 4 {
-                match from.read(&mut magic[n..])? {
-                    0 => return Ok(()),
-                    more => n += more,
-                }
-            }
-            if u32::from_le_bytes(magic) >> 4 == 0x0184_D2A5 {
-                let mut size = [0; 4];
-                from.read_exact(&mut size)?;
-                std::io::copy(&mut from.by_ref().take(u32::from_le_bytes(size) as u64), &mut std::io::sink())?;
-                self.rest = Some(from);
-                continue;
-            }
-            let new = ruzstd::decoding::StreamingDecoder::new(Cursor::new(magic).chain(from));
-            self.frame = Some(Box::new(new.map_err(std::io::Error::other)?));
-            break;
-        }
-        Ok(())
-    }
-}
-
-impl<R: Read> Read for Frames<R> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            if let Some(f) = &mut self.frame {
-                let n = f.read(out)?;
-                if n > 0 || out.is_empty() {
-                    return Ok(n);
-                }
-                self.rest = self.frame.take().map(|f| f.into_inner().into_inner().1);
-            }
-            self.open()?;
-            if self.frame.is_none() {
-                return Ok(0);
-            }
-        }
-    }
-}
-
-/// Zstd data that must be complete.
-pub fn zstd_block(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    Frames::new(data).read_to_end(&mut out).ok()?;
-    Some(out)
-}
+pub const MOST: usize = 1100;
 
 pub fn gzip_block(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    flate2::bufread::MultiGzDecoder::new(data).read_to_end(&mut out).ok()?;
-    Some(out)
+    // The last four bytes tell the size, unless there are several parts.
+    let size = data.last_chunk().map_or(0, |b| u32::from_le_bytes(*b) as usize);
+    Inflated::gzip(data).all(size.min(data.len().saturating_mul(MOST))).ok()
 }
 
-/// Appends `n` bytes from `back` bytes before the end, which may overlap with what is written.
-fn repeat(out: &mut Vec<u8>, back: usize, n: usize) -> Option<()> {
-    let from = out.len().checked_sub(back).filter(|_| back > 0)?;
-    if back >= n {
-        out.extend_from_within(from..from + n);
-    } else {
-        for i in from..from + n {
-            out.push(out[i]);
+/// Copies are made 16 bytes at a time, so they may go so far beyond the end of what they are for.
+pub const PAD: usize = 32;
+
+/// Copies `n` bytes, always 16 at a time.
+///
+/// # Safety
+/// `PAD` bytes more than `n` can be read and written, and `to` is not less than 16 bytes behind `from`.
+#[inline(always)]
+pub unsafe fn copy(from: *const u8, to: *mut u8, n: usize) {
+    unsafe {
+        let mut i = 0;
+        loop {
+            let some = from.add(i).cast::<[u8; 16]>().read();
+            to.add(i).cast::<[u8; 16]>().write(some);
+            i += 16;
+            if i >= n {
+                return;
+            }
         }
     }
-    Some(())
+}
+
+/// Copies `n` bytes that may be followed by the first ones of their copy.
+///
+/// # Safety
+/// `PAD` bytes more than `n` can be written, and there are `back` bytes before `to`, but at least one.
+#[inline(always)]
+pub unsafe fn repeat(to: *mut u8, back: usize, n: usize) {
+    unsafe {
+        let from = to.sub(back);
+        if back >= 16 {
+            copy(from, to, n);
+            return;
+        }
+        // Eight at a time, from a distance that is a multiple of the real one.
+        let (mut i, mut far) = (0, back);
+        if back < 8 {
+            while i < 8 {
+                *to.add(i) = *from.add(i);
+                i += 1;
+            }
+            far = back * [0, 8, 4, 3, 2, 2, 2, 2][back];
+        }
+        while i < n {
+            let eight = to.add(i).sub(far).cast::<u64>().read_unaligned();
+            to.add(i).cast::<u64>().write_unaligned(eight);
+            i += 8;
+        }
+    }
+}
+
+/// What is being unpacked, which has a size that is known.
+struct Out {
+    /// With `PAD` bytes more.
+    data: Vec<u8>,
+    n: usize,
+    most: usize,
+}
+
+impl Out {
+    fn new(size: usize, packed: usize) -> Self {
+        let most = size.min(packed.saturating_mul(MOST));
+        Self { data: spare::take(most + PAD), n: 0, most }
+    }
+
+    fn room(&self) -> usize {
+        self.most - self.n
+    }
+
+    /// Moves the next bytes here.
+    #[inline(always)]
+    fn text(&mut self, from: &mut Cut, n: usize) -> Option<()> {
+        if n > self.room() {
+            return None;
+        }
+        match from.0.first_chunk::<16>() {
+            // Most are short.
+            Some(some) if n <= 16 => self.data.get_mut(self.n..)?.first_chunk_mut::<16>()?.copy_from_slice(some),
+            _ => self.data[self.n..self.n + n].copy_from_slice(from.0.get(..n)?),
+        }
+        from.take(n)?;
+        self.n += n;
+        Some(())
+    }
+
+    /// Appends `n` bytes from `back` bytes before the end, which may overlap with what is written.
+    #[inline(always)]
+    fn repeat(&mut self, back: usize, n: usize) -> Option<()> {
+        if back == 0 || back > self.n || n > self.room() {
+            return None;
+        }
+        // Both ends were just compared.
+        unsafe { repeat(self.data.as_mut_ptr().add(self.n), back, n) };
+        self.n += n;
+        Some(())
+    }
+
+    fn finish(mut self, size: usize) -> Option<Vec<u8>> {
+        self.data.truncate(self.n);
+        (self.n == size).then_some(self.data)
+    }
 }
 
 pub fn snappy(data: &[u8]) -> Option<Vec<u8>> {
     let mut c = Cut(data);
     let size = c.varint()? as usize;
-    let mut out = Vec::with_capacity(size.min(data.len().saturating_mul(MOST)));
+    let mut out = Out::new(size, data.len());
     while let Some(tag) = c.u8() {
         let long = (tag >> 2) as usize;
         let (back, n) = match tag & 3 {
             0 => {
                 let n =
                     if long < 60 { long } else { c.take(long - 59)?.iter().rev().fold(0, |n, b| n << 8 | *b as usize) };
-                out.extend_from_slice(c.take(n + 1)?);
+                out.text(&mut c, n + 1)?;
                 continue;
             }
             1 => ((tag as usize >> 5) << 8 | c.u8()? as usize, (long & 7) + 4),
             2 => (c.u16()? as usize, long + 1),
             _ => (c.size()?, long + 1),
         };
-        repeat(&mut out, back, n)?;
+        out.repeat(back, n)?;
     }
-    (out.len() == size).then_some(out)
+    out.finish(size)
 }
 
 /// Appends the content of an LZ4 block, which may refer to what is in `out` already.
-fn lz4_into(data: &[u8], out: &mut Vec<u8>) -> Option<()> {
+fn lz4_into(data: &[u8], out: &mut Out) -> Option<()> {
     let mut c = Cut(data);
     let long = |c: &mut Cut, short: u8| {
         let mut n = short as usize;
@@ -129,21 +157,21 @@ fn lz4_into(data: &[u8], out: &mut Vec<u8>) -> Option<()> {
     };
     while let Some(token) = c.u8() {
         let n = long(&mut c, token >> 4)?;
-        out.extend_from_slice(c.take(n)?);
+        out.text(&mut c, n)?;
         if c.0.is_empty() {
             break;
         }
         let back = c.u16()? as usize;
         let n = long(&mut c, token & 15)? + 4;
-        repeat(out, back, n)?;
+        out.repeat(back, n)?;
     }
     Some(())
 }
 
 pub fn lz4_block(data: &[u8], size: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(size.min(data.len().saturating_mul(MOST)));
+    let mut out = Out::new(size, data.len());
     lz4_into(data, &mut out)?;
-    (out.len() == size).then_some(out)
+    out.finish(size)
 }
 
 /// LZ4 blocks with their sizes, as Hadoop writes them.
@@ -165,15 +193,15 @@ pub fn lz4_frame(data: &[u8], size: usize) -> Option<Vec<u8>> {
     let flags = c.u8()?;
     // The largest block, the size and dictionary if present, and a checksum of the header.
     c.take(1 + if flags & 8 > 0 { 8 } else { 0 } + if flags & 1 > 0 { 4 } else { 0 } + 1)?;
-    let mut out = Vec::with_capacity(size.min(data.len().saturating_mul(MOST)));
+    let mut out = Out::new(size, data.len());
     loop {
         let n = c.u32()?;
         if n == 0 {
-            return (out.len() == size).then_some(out);
+            return out.finish(size);
         }
         let block = c.take((n & 0x7fff_ffff) as usize)?;
         if n >> 31 == 1 {
-            out.extend_from_slice(block);
+            out.text(&mut Cut(block), block.len())?;
         } else {
             lz4_into(block, &mut out)?;
         }
@@ -337,10 +365,22 @@ mod tests {
 
     #[test]
     fn copies_may_overlap() {
-        let mut out = b"abc".to_vec();
-        repeat(&mut out, 2, 5).unwrap();
-        assert_eq!(out, b"abcbcbcb");
-        assert!(repeat(&mut out, 9, 1).is_none() && repeat(&mut out, 0, 1).is_none());
+        for start in 1..40 {
+            for back in 1..=start {
+                for n in 0..70 {
+                    let mut want: Vec<u8> = (0..start as u8).collect();
+                    (0..n).for_each(|_| want.push(want[want.len() - back]));
+                    let mut out = Out::new(start + n, 100);
+                    out.text(&mut Cut(&want[..start]), start).unwrap();
+                    out.repeat(back, n).unwrap();
+                    assert!(out.repeat(1, 1).is_none() && out.text(&mut Cut(b"a"), 1).is_none());
+                    assert_eq!(out.finish(start + n).unwrap(), want, "{n} from {back} of {start}");
+                }
+            }
+        }
+        let mut out = Out::new(9, 9);
+        out.text(&mut Cut(b"abc"), 3).unwrap();
+        assert!(out.repeat(4, 1).is_none() && out.repeat(0, 1).is_none() && out.text(&mut Cut(b"abc"), 4).is_none());
     }
 
     #[test]

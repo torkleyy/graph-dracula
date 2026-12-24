@@ -6,7 +6,7 @@ use crate::{
     axis,
     config::{Side, Style},
     doc::{Channel, Doc, Range, XAxis},
-    draw::{self, Span, XMap},
+    draw::{self, Fade, Grid, Span, XMap},
     events,
     gpu::{Block, Gpu, Line, Scene},
     limits, names,
@@ -104,6 +104,7 @@ pub struct PlotState {
     /// Where the lanes have a text that is not cut: the plot, the number of the lane and the part of it, in points.
     texts: Vec<(usize, usize, RangeInclusive<f32>)>,
     scenes: HashMap<usize, Arc<Scene>>,
+    grid: Grid,
     touch: touch::State,
 }
 
@@ -409,7 +410,7 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     settle_views(doc, st, ui, env);
     let Some(x) = &doc.x else { return };
     let (values, curve) = (x.values.clone(), x.curve.clone());
-    let map = XMap::new(&values, doc.view, width, curve.as_deref());
+    let map = XMap::on(&mut st.grid, &values, doc.view, width, curve.as_deref());
 
     let cursor = hover.filter(|(t, _)| !matches!(t, Target::Y(..)));
     st.row = cursor.and_then(|(_, pos)| nearest_row(doc, &map, &rects, pos, x0, ppp));
@@ -1117,10 +1118,11 @@ fn build_scene(
         let mut color = fill(theme_ink(env.theme, c), 1.0);
         color[3] = dim(i);
         let from = scene.points.len();
-        draw::line(&mut scene.points, map, &cache.series, view, line_height as f64, c.style == Style::Step);
         let half_width = HALF_WIDTH * if focus == Some(i) { 1.4 } else { 1.0 } * ppp;
-        let strength =
-            if x_sorted(doc) { draw::fade(&mut scene.points[from..], map.width, 2.0 * half_width, ppp) } else { 1.0 };
+        let mut fade = x_sorted(doc).then(|| Fade::new(map.width, 2.0 * half_width, ppp));
+        let step = c.style == Style::Step;
+        draw::line(&mut scene.points, map, &cache.series, view, line_height as f64, step, fade.as_mut());
+        let strength = fade.map_or(1.0, |f| f.finish(&mut scene.points[from..]));
         let points = from..scene.points.len();
         let line = Line { points, color, half_width };
         // Dense lines go below the others.

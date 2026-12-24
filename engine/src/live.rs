@@ -6,6 +6,7 @@
 use crate::{
     csv::{self, Column, Data, Overrides, Table, cells, is_null, is_stamp, is_typed, number},
     formats,
+    marks::find,
     time::{Order, SEC, Stamp, fields},
 };
 use std::{collections::HashMap, io, sync::Arc};
@@ -122,8 +123,12 @@ pub struct Lines {
     received: Vec<i64>,
     /// When something arrived last, whether it was a row or not.
     last: i64,
+    /// The memory for the values of a line.
+    values: Named,
     /// The columns of lines with names.
     names: Vec<String>,
+    /// The same as they are in the lines.
+    keys: Vec<Vec<u8>>,
     columns: HashMap<Vec<u8>, usize>,
     /// The lines above the first row. A device that restarts sends them again.
     head: Vec<Vec<u8>>,
@@ -162,7 +167,9 @@ impl Default for Lines {
             text: Vec::new(),
             received: Vec::new(),
             last: i64::MIN,
+            values: Named::default(),
             names: Vec::new(),
+            keys: Vec::new(),
             columns: HashMap::new(),
             head: Vec::new(),
             shape: None,
@@ -193,13 +200,21 @@ impl Lines {
 
     /// Takes in whole lines that arrived at `at`.
     pub fn push(&mut self, at: i64, lines: &[u8]) {
-        let lines = || lines.split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty());
+        let mut all = Vec::new();
+        let mut from = 0;
+        while from < lines.len() {
+            let end = find(lines, from, |b| b == b'\n').unwrap_or(lines.len());
+            if !lines[from..end].trim_ascii().is_empty() {
+                all.push(&lines[from..end]);
+            }
+            from = end + 1;
+        }
         // The clock of the computer may have been set back.
         let at = at.max(self.last);
         let since = at.saturating_sub(self.last);
         let since = if since <= TOGETHER { since } else { 0 };
-        let count = lines().count() as i64;
-        for (i, line) in lines().enumerate() {
+        let count = all.len() as i64;
+        for (i, line) in all.into_iter().enumerate() {
             self.line(at - since + (since as i128 * (i as i128 + 1) / count as i128) as i64, line);
         }
         self.last = at;
@@ -207,14 +222,15 @@ impl Lines {
 
     fn line(&mut self, at: i64, line: &[u8]) {
         let wide = || b",;\t |".iter().any(|d| line.iter().filter(|b| *b == d).count() >= MOST_COLUMNS);
-        if is_garbled(line) || BOOT.iter().any(|b| line.starts_with(b)) || line.len() > MOST_COLUMNS && wide() {
+        let boot = |b: &&[u8]| b[0] == line[0] && line.starts_with(b);
+        if is_garbled(line) || BOOT.iter().any(boot) || line.len() > MOST_COLUMNS && wide() {
             self.garbled += 1;
             return self.leave_out(line);
         }
         let open = self.votes.0 + self.votes.1 < DECIDED;
-        let values = if open || self.form == Form::Named { values(line) } else { None };
+        let mut values = std::mem::take(&mut self.values);
+        let named = (open || self.form == Form::Named) && values.find(line);
         if open {
-            let named = values.is_some();
             self.votes.0 += named as usize;
             self.votes.1 += (!named && is_row(line)) as usize;
             let form = match self.votes {
@@ -227,7 +243,9 @@ impl Lines {
                 self.clear();
                 self.odd.0 = self.garbled;
                 for (at, line) in std::mem::take(&mut self.recent) {
-                    self.add(at, &line, self::values(&line));
+                    let mut values = Named::default();
+                    let named = values.find(&line);
+                    self.add(at, &line, named.then_some(&values));
                     self.recent.push((at, line));
                 }
             }
@@ -238,11 +256,12 @@ impl Lines {
         } else {
             self.recent = Vec::new();
         }
-        self.add(at, line, values);
+        self.add(at, line, named.then_some(&values));
+        self.values = values;
     }
 
     /// Adds a line, of which `values` are those with names.
-    fn add(&mut self, at: i64, line: &[u8], values: Option<Vec<Named>>) {
+    fn add(&mut self, at: i64, line: &[u8], values: Option<&Named>) {
         match (self.form, values) {
             (Form::Named, Some(values)) => self.add_named(at, values),
             (Form::Named, None) if line.starts_with(b"#") => {}
@@ -255,6 +274,7 @@ impl Lines {
         self.text.clear();
         self.received.clear();
         self.names.clear();
+        self.keys.clear();
         self.columns.clear();
         self.head.clear();
         self.misfits.clear();
@@ -268,30 +288,48 @@ impl Lines {
         self.odd.1 = csv::text(&line[..line.len().min(400)]).chars().filter(|c| !c.is_control()).take(80).collect();
     }
 
-    fn add_named(&mut self, at: i64, values: Vec<Named>) {
-        let mut row: Vec<Vec<u8>> = Vec::new();
-        for (name, value) in values {
-            let new = self.names.len();
-            let column = match self.columns.get(&name) {
-                Some(c) => *c,
-                None if new >= MOST_COLUMNS => continue,
-                None => {
-                    self.names.push(csv::text(&name));
-                    self.columns.insert(name, new);
-                    self.anew = true;
-                    new
-                }
-            };
-            row.resize(row.len().max(column + 1), Vec::new());
-            row[column] = value;
-        }
-        for (i, value) in row.iter().enumerate() {
+    fn add_named(&mut self, at: i64, values: &Named) {
+        let start = self.text.len();
+        // Mostly the values have the same order in each line, so that they are the cells of a row already.
+        let mut keys = self.keys.iter();
+        let mut in_order = true;
+        for (i, (name, value)) in values.iter().enumerate() {
+            in_order = keys.next().is_some_and(|k| k == name);
+            if !in_order {
+                break;
+            }
             if i > 0 {
                 self.text.push(b',');
             }
             write_cell(&mut self.text, value, b',', i == 0);
         }
-        if !row.is_empty() {
+        if !in_order {
+            self.text.truncate(start);
+            let mut row: Vec<&[u8]> = Vec::new();
+            for (name, value) in values.iter() {
+                let new = self.names.len();
+                let column = match self.columns.get(name) {
+                    Some(c) => *c,
+                    None if new >= MOST_COLUMNS => continue,
+                    None => {
+                        self.names.push(csv::text(name));
+                        self.keys.push(name.to_vec());
+                        self.columns.insert(name.to_vec(), new);
+                        self.anew = true;
+                        new
+                    }
+                };
+                row.resize(row.len().max(column + 1), &[]);
+                row[column] = value;
+            }
+            for (i, value) in row.iter().enumerate() {
+                if i > 0 {
+                    self.text.push(b',');
+                }
+                write_cell(&mut self.text, value, b',', i == 0);
+            }
+        }
+        if self.text.len() > start {
             self.text.push(b'\n');
             self.received.push(at);
         }
@@ -569,66 +607,91 @@ fn is_row(line: &[u8]) -> bool {
 
 /// Whether a line has values, and not only names or a message.
 pub fn is_data(line: &[u8]) -> bool {
-    is_row(line) || named(line, &mut |_, _| {})
+    is_row(line) || Named::default().find(line)
 }
 
-/// The name of a value, and the value.
-type Named = (Vec<u8>, Vec<u8>);
+/// The values of a line that comes with their names. All of them are in the same memory.
+#[derive(Default)]
+pub struct Named {
+    text: Vec<u8>,
+    /// Where each name and its value end.
+    ends: Vec<[usize; 2]>,
+}
 
-/// The values of a line that comes with their names.
-fn values(line: &[u8]) -> Option<Vec<Named>> {
-    let mut values = Vec::new();
-    let mut add = |name: &[u8], value: &[u8]| {
-        if values.len() < MOST_COLUMNS && name.len() <= LONGEST_NAME {
-            values.push((name.to_vec(), value.to_vec()));
+impl Named {
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.ends.clear();
+    }
+
+    pub fn add(&mut self, name: &[u8], value: &[u8]) {
+        if self.ends.len() < MOST_COLUMNS && name.len() <= LONGEST_NAME {
+            self.text.extend_from_slice(name);
+            let end = self.text.len();
+            self.text.extend_from_slice(value);
+            self.ends.push([end, self.text.len()]);
         }
-    };
-    named(line, &mut add).then_some(values)
-}
+    }
 
-/// Passes the values of a line and their names to `each`. False if it is no such line.
-fn named(line: &[u8], each: &mut impl FnMut(&[u8], &[u8])) -> bool {
-    let line = line.trim_ascii();
-    if line.starts_with(b"{") {
-        return formats::fields(line, each);
+    fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let mut from = 0;
+        self.ends.iter().map(move |[name, value]| {
+            let start = std::mem::replace(&mut from, *value);
+            (&self.text[start..*name], &self.text[*name..*value])
+        })
     }
-    let sign = |b: &u8| matches!(b, b':' | b'=');
-    if !line.iter().any(sign) {
-        return false;
+
+    /// Takes a line apart. False if it is no such line.
+    fn find(&mut self, line: &[u8]) -> bool {
+        self.clear();
+        let line = line.trim_ascii();
+        if line.starts_with(b"{") {
+            return formats::fields(line, self);
+        }
+        if !line.iter().any(is_sign) {
+            return false;
+        }
+        if b",;\t".iter().any(|d| line.contains(d) && self.pairs(line.split(|b| b == d))) {
+            return true;
+        }
+        // A value may stand apart from its name, as in `temp: 21.5 hum: 40`.
+        let (mut pieces, mut from, mut open) = (Vec::new(), 0, true);
+        for i in 0..line.len() {
+            match line[i] {
+                b' ' if !open => {
+                    pieces.push(&line[from..i]);
+                    (from, open) = (i + 1, true);
+                }
+                b' ' => {}
+                c => open = is_sign(&c),
+            }
+        }
+        pieces.push(&line[from..]);
+        self.pairs(pieces.into_iter())
     }
-    let pair = |piece: &[u8]| -> Option<(Vec<u8>, Vec<u8>)> {
-        let (name, value) = piece.split_at(piece.iter().position(sign)?);
-        let (name, value) = (name.trim_ascii(), value[1..].trim_ascii());
-        // The digits of a clock have no name.
-        let named = name.iter().any(|b| b.is_ascii_alphabetic() || *b >= 0x80);
-        (named && !value.is_empty()).then(|| (name.to_vec(), value.to_vec()))
-    };
-    let mut pairs = |pieces: Vec<&[u8]>| {
-        let pieces = pieces.into_iter().filter(|p| !p.trim_ascii().is_empty());
-        let Some(all) = pieces.map(pair).collect::<Option<Vec<_>>>() else { return false };
-        let found = all.iter().any(|(_, v)| number(v, b'.').is_some());
-        if found {
-            all.iter().for_each(|(name, value)| each(name, value));
+
+    /// Adds values with names in front of them. False if there are others, or none is a number.
+    fn pairs<'a>(&mut self, pieces: impl Iterator<Item = &'a [u8]>) -> bool {
+        self.clear();
+        let mut found = false;
+        for piece in pieces.filter(|p| !p.trim_ascii().is_empty()) {
+            let Some(sign) = piece.iter().position(is_sign) else { return false };
+            let (name, value) = (piece[..sign].trim_ascii(), piece[sign + 1..].trim_ascii());
+            // The digits of a clock have no name.
+            let named = name.iter().any(|b| b.is_ascii_alphabetic() || *b >= 0x80);
+            if !named || value.is_empty() {
+                return false;
+            }
+            found = found || number(value, b'.').is_some();
+            self.add(name, value);
         }
         found
-    };
-    if b",;\t".iter().any(|d| line.contains(d) && pairs(line.split(|b| b == d).collect())) {
-        return true;
     }
-    // A value may stand apart from its name, as in `temp: 21.5 hum: 40`.
-    let (mut pieces, mut from, mut open) = (Vec::new(), 0, true);
-    for i in 0..line.len() {
-        match line[i] {
-            b' ' if !open => {
-                pieces.push(&line[from..i]);
-                (from, open) = (i + 1, true);
-            }
-            b' ' => {}
-            c => open = sign(&c),
-        }
-    }
-    pieces.push(&line[from..]);
-    pairs(pieces)
+}
+
+/// Whether this is what stands between a name and its value.
+fn is_sign(b: &u8) -> bool {
+    matches!(b, b':' | b'=')
 }
 
 #[cfg(test)]
@@ -821,7 +884,7 @@ mod tests {
         assert!(matches!(&t.columns[2].data, Data::Text { labels, .. } if **labels == ["a, \"b\" #"]));
         // These have no names.
         for line in ["12:30:05,7", "2025-12-24T15:04:05", "IP: 192.168.1.5", "a:1,2", "{\"a\":1", "x"] {
-            assert!(!named(line.as_bytes(), &mut |_, _| {}), "{line}");
+            assert!(!Named::default().find(line.as_bytes()), "{line}");
         }
     }
 

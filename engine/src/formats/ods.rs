@@ -15,6 +15,7 @@ use std::{cell::RefCell, collections::VecDeque};
 
 /// Sheets are not longer than this.
 const ROWS: usize = 1 << 20;
+const COLUMNS: usize = 1 << 14;
 
 /// `PT10H30M05.5S` as `10:30:05.5`.
 fn clock(duration: &str) -> Option<String> {
@@ -40,15 +41,14 @@ fn clock(duration: &str) -> Option<String> {
 }
 
 /// The text of a cell, one line for each paragraph, without its comments.
-fn text(x: &mut Xml) -> Vec<u8> {
-    let mut out = Vec::new();
+fn text(x: &mut Xml, out: &mut Vec<u8>) {
     let mut depth = 1;
     while let Some(token) = x.next() {
         match token {
             Token::Open(t) => {
                 match t.name {
                     b"annotation" | b"shapes" | b"frame" if !t.empty => {
-                        x.text(&[]);
+                        x.close();
                         continue;
                     }
                     b"s" => out.resize(out.len() + t.number(b"c").unwrap_or(1).min(1000), b' '),
@@ -68,30 +68,44 @@ fn text(x: &mut Xml) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
-fn cell(grid: &mut Grid, column: usize, tag: &Tag, text: &[u8]) {
-    let get = |name: &[u8]| tag.text(name);
-    match tag.get(b"value-type").as_deref() {
-        Some(b"float" | b"percentage" | b"currency") => match get(b"value") {
-            Some(v) if v.len() <= 16 => grid.number(column, v.as_bytes()),
-            Some(v) => {
-                let v = v.parse().map_or(v, super::excel::digits);
-                grid.number(column, v.as_bytes());
-            }
-            None => grid.cell(column, text),
-        },
-        Some(b"date") => grid.cell(column, get(b"date-value").unwrap_or_default().as_bytes()),
-        Some(b"time") => {
-            let time = get(b"time-value").and_then(|t| clock(&t));
-            grid.cell(column, time.as_deref().map_or(text, str::as_bytes));
+/// Adds the cell of a tag, and goes behind its end. False if there is nothing in it.
+fn cell(grid: &mut Grid, column: usize, tag: &Tag, x: &mut Xml, inner: &mut Vec<u8>) -> bool {
+    let kind = tag.get(b"value-type");
+    let value = match kind.as_deref() {
+        Some(b"float" | b"percentage" | b"currency") => tag.get(b"value"),
+        Some(b"date") => Some(tag.get(b"date-value").unwrap_or_default()),
+        Some(b"time") => tag.text(b"time-value").and_then(|t| clock(&t)).map(|t| t.into_bytes().into()),
+        Some(b"boolean") => Some(tag.get(b"boolean-value").unwrap_or_default()),
+        _ => None,
+    };
+    if let Some(v) = value {
+        // The text says the same.
+        if !tag.empty {
+            x.close();
         }
-        Some(b"boolean") => grid.cell(column, get(b"boolean-value").unwrap_or_default().as_bytes()),
-        // An error such as #N/A is written as text or as a number.
-        _ if text.starts_with(b"#") && tag.get(b"formula").is_some() => {}
-        _ => grid.cell(column, get(b"string-value").as_deref().map_or(text, str::as_bytes)),
+        if !matches!(kind.as_deref(), Some(b"float" | b"percentage" | b"currency")) {
+            grid.cell(column, &v);
+        } else if let Some(v) = std::str::from_utf8(&v).ok().filter(|v| v.len() > 16).and_then(|v| v.parse().ok()) {
+            grid.number(column, &super::excel::digits(v, &mut 0, &mut [0; 32]));
+        } else {
+            grid.number(column, &v);
+        }
+        return true;
     }
+    inner.clear();
+    if !tag.empty {
+        text(x, inner);
+    }
+    match kind.as_deref() {
+        None if inner.is_empty() => return false,
+        Some(b"float" | b"percentage" | b"currency" | b"time") => grid.cell(column, inner),
+        // An error such as #N/A is written as text or as a number.
+        _ if inner.starts_with(b"#") && tag.get(b"formula").is_some() => {}
+        _ => grid.cell(column, tag.get(b"string-value").as_deref().unwrap_or(inner)),
+    }
+    true
 }
 
 /// What comes one after the other in the file.
@@ -105,7 +119,7 @@ enum Part {
 fn parts(xml: &[u8]) -> Vec<Part> {
     let (mut out, mut grid) = (Vec::new(), Grid::default());
     let (mut at, mut filled, mut times) = (0usize, false, 1);
-    let mut x = Xml::new(xml);
+    let (mut x, mut inner) = (Xml::new(xml), Vec::new());
     while let Some(token) = x.next() {
         match token {
             Token::Open(t) => match t.name {
@@ -113,14 +127,17 @@ fn parts(xml: &[u8]) -> Vec<Part> {
                 b"table-row" => (at, filled, times) = (0, false, t.number(b"number-rows-repeated").unwrap_or(1)),
                 b"table-cell" | b"covered-table-cell" => {
                     let count = t.number(b"number-columns-repeated").unwrap_or(1);
-                    let text = if t.empty { Vec::new() } else { text(&mut x) };
-                    if t.get(b"value-type").is_some() || !text.is_empty() {
-                        filled = true;
-                        (at..at.saturating_add(count).min(1 << 14)).for_each(|c| cell(&mut grid, c, &t, &text));
+                    let before = grid.mark();
+                    filled |= cell(&mut grid, at, &t, &mut x, &mut inner);
+                    let most = COLUMNS.saturating_sub(at).min(count);
+                    if most == 0 {
+                        grid.forget(before);
+                    } else if grid.mark() != before {
+                        grid.repeat_cell(most - 1);
                     }
                     at = at.saturating_add(count);
                 }
-                b"shapes" | b"forms" if !t.empty => _ = x.text(&[]),
+                b"shapes" | b"forms" if !t.empty => x.close(),
                 _ => {}
             },
             Token::Close(b"table-row") if filled => {

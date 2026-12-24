@@ -1,6 +1,7 @@
 //! A reader for the XML in office files. It ignores namespaces, which some programs spell out and others do not.
 
 use crate::{
+    marks::{first, marks, near},
     par,
     source::{Bytes, Text, block},
 };
@@ -19,9 +20,14 @@ pub enum Token<'a> {
 pub struct Tag<'a> {
     pub name: &'a [u8],
     attributes: &'a [u8],
+    /// Where the first quotes are in the attributes, always two for each. More than these are looked for.
+    quotes: [u32; QUOTES],
+    count: usize,
     /// `<a/>`, so no `Close` follows.
     pub empty: bool,
 }
+
+const QUOTES: usize = 16;
 
 fn find(d: &[u8], what: &[u8]) -> Option<usize> {
     let first = *what.first()?;
@@ -44,7 +50,7 @@ fn closes(d: &[u8], at: usize, name: &[u8]) -> bool {
 
 /// Cuts XML behind elements with a name, for each core or a little more.
 pub fn split<'d>(d: &'d [u8], name: &[u8]) -> Vec<&'d [u8]> {
-    let size = d.len().div_ceil((d.len() >> 19).clamp(1, par::cores()));
+    let size = d.len().div_ceil((d.len() >> 20).clamp(1, par::free()));
     let (mut parts, mut from) = (Vec::new(), 0);
     while from < d.len() {
         let end = (from + size..=d.len()).find(|at| d[at - 1] == b'>' && closes(d, *at, name)).unwrap_or(d.len());
@@ -104,6 +110,30 @@ impl<'a> Xml<'a> {
         Self { rest: data }
     }
 
+    /// What was not read yet.
+    pub fn rest(&self) -> &'a [u8] {
+        self.rest
+    }
+
+    /// Passes over some bytes that were read in another way.
+    pub fn pass(&mut self, n: usize) {
+        self.rest = &self.rest[n..];
+    }
+
+    /// Goes behind the end of the element that was just opened.
+    pub fn close(&mut self) {
+        let mut depth = 1;
+        while depth > 0
+            && let Some(t) = self.next()
+        {
+            match t {
+                Token::Open(t) => depth += !t.empty as usize,
+                Token::Close(_) => depth -= 1,
+                Token::Text(_) => {}
+            }
+        }
+    }
+
     /// The text up to the end of the element that was just opened, without that of elements in `skip`.
     pub fn text(&mut self, skip: &[&[u8]]) -> Vec<u8> {
         let (mut out, mut depth, mut skipped) = (Vec::new(), 1, None);
@@ -141,48 +171,119 @@ impl<'a> Iterator for Xml<'a> {
         loop {
             let d = self.rest;
             if d.first()? != &b'<' {
-                let end = d.iter().position(|c| *c == b'<').unwrap_or(d.len());
+                let start = first(d, 0, |c| c == b'<' || c == b'&').unwrap_or(0);
+                let end = d[start..].iter().position(|c| *c == b'<').map_or(d.len(), |n| start + n);
                 self.rest = &d[end..];
-                return Some(Token::Text(unescape(&d[..end])));
+                let text = &d[..end];
+                return Some(Token::Text(if end == start { Cow::Borrowed(text) } else { unescape(text) }));
             }
-            if let Some(data) = d.strip_prefix(b"<![CDATA[") {
-                let end = find(data, b"]]>")?;
-                self.rest = &data[end + 3..];
-                return Some(Token::Text(Cow::Borrowed(&data[..end])));
-            }
-            if d.starts_with(b"<!--") {
-                self.rest = &d[find(d, b"-->")? + 3..];
-                continue;
-            }
-            // A `>` in quotes does not end the tag.
-            let (mut end, mut quote) = (1, 0);
-            loop {
-                match *d.get(end)? {
-                    b'>' if quote == 0 => break,
-                    c @ (b'"' | b'\'') if quote == 0 => quote = c,
-                    c if c == quote => quote = 0,
-                    _ => {}
+            match d.get(1) {
+                Some(b'!') => {
+                    if let Some(data) = d.strip_prefix(b"<![CDATA[") {
+                        let end = find(data, b"]]>")?;
+                        self.rest = &data[end + 3..];
+                        return Some(Token::Text(Cow::Borrowed(&data[..end])));
+                    }
+                    if d.starts_with(b"<!--") {
+                        self.rest = &d[find(d, b"-->")? + 3..];
+                        continue;
+                    }
                 }
-                end += 1;
+                // It has no attributes.
+                Some(b'/') => {
+                    let end = first(d, 2, |c| c == b'>').or_else(|| d.iter().position(|c| *c == b'>'))?;
+                    self.rest = &d[end + 1..];
+                    return Some(Token::Close(local(d[2..end].trim_ascii_end())));
+                }
+                _ => {}
             }
+            let (mut quotes, mut count) = ([0; QUOTES], 0);
+            let end = tag_end(d, &mut quotes, &mut count)?;
             self.rest = &d[end + 1..];
             let tag = &d[1..end];
-            match tag.first() {
-                None | Some(b'?' | b'!') => continue,
-                Some(b'/') => return Some(Token::Close(local(tag[1..].trim_ascii_end()))),
-                _ => {}
+            if matches!(tag.first(), None | Some(b'?' | b'!')) {
+                continue;
             }
             let empty = tag.ends_with(b"/");
             let tag = &tag[..tag.len() - empty as usize];
+            // No name is longer than what comes before the first quote.
             let name = tag.iter().position(u8::is_ascii_whitespace).unwrap_or(tag.len());
-            return Some(Token::Open(Tag { name: local(&tag[..name]), attributes: &tag[name..], empty }));
+            let from = name as u32 + 1;
+            quotes.iter_mut().for_each(|q| *q = q.saturating_sub(from));
+            return Some(Token::Open(Tag {
+                name: local(&tag[..name]),
+                attributes: &tag[name..],
+                quotes,
+                count,
+                empty,
+            }));
+        }
+    }
+}
+
+/// Where the tag at the start ends, and the quotes in it. A `>` between them does not end the tag.
+#[inline(always)]
+fn tag_end(d: &[u8], quotes: &mut [u32; QUOTES], count: &mut usize) -> Option<usize> {
+    let (mut at, mut quote) = (0, 0);
+    loop {
+        let [ends, double, single] = marks(&near(d, at), *b">\"'");
+        let mut left = ends | double | single;
+        while left != 0 {
+            // Between quotes, only the same one is of interest.
+            let some = match quote {
+                0 => left,
+                b'"' => left & double,
+                _ => left & single,
+            };
+            if some == 0 {
+                break;
+            }
+            let place = some.trailing_zeros();
+            left &= !1 << place;
+            let i = at + place as usize;
+            if quote == 0 && d[i] == b'>' {
+                return Some(i);
+            }
+            quote = if quote == 0 { d[i] } else { 0 };
+            if let Some(q) = quotes.get_mut(*count) {
+                *q = i as u32;
+            }
+            *count += 1;
+        }
+        at += 64;
+        if at >= d.len() {
+            return None;
         }
     }
 }
 
 impl<'a> Tag<'a> {
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, name: &[u8]) -> Option<Cow<'a, [u8]>> {
+        if self.count > QUOTES {
+            return self.find(name);
+        }
+        let d = self.attributes;
+        for q in self.quotes[..self.count & !1].as_chunks::<2>().0 {
+            let [start, end] = q.map(|q| q as usize);
+            // Almost no one writes blanks around the `=`.
+            let Some(equals) = start.checked_sub(1).filter(|e| d.get(*e) == Some(&b'=')) else {
+                return self.find(name);
+            };
+            let Some(from) = equals.checked_sub(name.len()) else { continue };
+            if d[from..equals] == *name {
+                if from == 0 || d[from - 1] == b':' || d[from - 1].is_ascii_whitespace() {
+                    return Some(unescape(&d[start + 1..end]));
+                }
+            } else if d[equals - 1].is_ascii_whitespace() {
+                return self.find(name);
+            }
+        }
+        None
+    }
+
+    /// The same for unusual ones.
+    fn find(&self, name: &[u8]) -> Option<Cow<'a, [u8]>> {
         let mut rest = self.attributes;
         loop {
             let equals = rest.iter().position(|c| *c == b'=')?;
@@ -201,12 +302,29 @@ impl<'a> Tag<'a> {
         self.get(name).map(|v| String::from_utf8_lossy(&v).into_owned())
     }
 
+    #[inline(always)]
     pub fn number(&self, name: &[u8]) -> Option<usize> {
-        std::str::from_utf8(&self.get(name)?).ok()?.trim().parse().ok()
+        whole(&self.get(name)?)
     }
 }
 
+/// A whole number, which may have blanks around it.
+pub fn whole(text: &[u8]) -> Option<usize> {
+    if let [first, rest @ ..] = text
+        && rest.len() < 16
+        && text.iter().all(u8::is_ascii_digit)
+    {
+        return Some(rest.iter().fold((first - b'0') as usize, |n, c| n * 10 + (c - b'0') as usize));
+    }
+    std::str::from_utf8(text).ok()?.trim().parse().ok()
+}
+
+#[inline(always)]
 fn unescape(s: &[u8]) -> Cow<'_, [u8]> {
+    if s.contains(&b'&') { resolve(s) } else { Cow::Borrowed(s) }
+}
+
+fn resolve(s: &[u8]) -> Cow<'_, [u8]> {
     if !s.contains(&b'&') {
         return Cow::Borrowed(s);
     }

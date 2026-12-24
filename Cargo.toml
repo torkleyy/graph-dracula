@@ -78,10 +78,8 @@ strip = true
 opt-level = "z"
 [profile.release.package.engine]
 opt-level = 3
-# These unpack files.
-[profile.release.package.miniz_oxide]
-opt-level = 3
-[profile.release.package.ruzstd]
+# This unpacks files.
+[profile.release.package.zlib-rs]
 opt-level = 3
 
 # For the web version. Its tools have to see which features of WebAssembly are in use, and strip the rest themselves.
