@@ -242,7 +242,13 @@ impl Runs {
     /// Goes on with the values from row `from` on.
     pub fn grow(&mut self, values: &Numbers, from: usize, sparse: bool, map: impl Fn(usize, f64) -> f64) {
         let mut last = self.value.last().copied().unwrap_or(f64::INFINITY);
+        let mut before = f64::NAN;
         let mut next = |i: usize, raw: f64| {
+            // Numbers that are the same may only differ in bits that they have rounded.
+            if raw == before && raw.abs() <= EXACT {
+                return;
+            }
+            before = raw;
             let v = if raw.is_nan() { raw } else { map(i, raw) };
             if v == last || (v.is_nan() && (last.is_nan() || sparse)) {
                 return;
@@ -253,7 +259,7 @@ impl Runs {
         };
         let mut at = from;
         while at < values.len() {
-            // States mostly last for long. Numbers that are the same may only differ in bits that they have rounded.
+            // States mostly last for long.
             if let Some((v, end)) = values.same(at).filter(|(v, _)| v.is_nan() || v.abs() <= EXACT) {
                 next(at, v);
                 at = end;

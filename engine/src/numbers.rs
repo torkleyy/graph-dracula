@@ -63,7 +63,8 @@ impl Chunk {
             *places = p;
             let scale = Scale { base: lo, per: POWERS[p] };
             // The cast turns an empty cell into 0, so it needs its own number.
-            let stored = |v: &f64, none: u32| if v.is_nan() { none } else { ((v * scale.per).round_ties_even() - lo) as u32 };
+            let stored =
+                |v: &f64, none: u32| if v.is_nan() { none } else { ((v * scale.per).round_ties_even() - lo) as u32 };
             match hi - lo {
                 0.0..255.0 => return Self::Byte(scale, values.iter().map(|v| stored(v, 255) as u8).collect()),
                 255.0..65_535.0 => {
@@ -254,10 +255,10 @@ impl Numbers {
 
     pub fn is_sorted(&self) -> bool {
         let (mut last, mut sorted) = (f64::NEG_INFINITY, true);
-        for v in self.iter() {
-            sorted &= last <= v;
-            last = v;
-        }
+        self.each(0..self.len(), |_, v| {
+            sorted &= last <= v[0] && v.array_windows().all(|[a, b]| a <= b);
+            last = v[v.len() - 1];
+        });
         sorted
     }
 
