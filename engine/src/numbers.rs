@@ -57,8 +57,10 @@ impl Chunk {
             return Self::Same(f64::NAN);
         }
         let single = || values.iter().all(|v| *v as f32 as f64 == *v || v.is_nan());
-        let others = (0..POWERS.len()).filter(|p| *p != *places);
-        let found = std::iter::once(*places).chain(others).find_map(|p| Some((p, whole(values, POWERS[p])?)));
+        // More than they have make the numbers larger, after a single value with many of them.
+        let fewer = places.checked_sub(1).is_some_and(|p| whole(values, POWERS[p]).is_some());
+        let likely = (!fewer).then_some(*places);
+        let found = likely.into_iter().chain(0..POWERS.len()).find_map(|p| Some((p, whole(values, POWERS[p])?)));
         if let Some((p, (lo, hi))) = found {
             *places = p;
             let scale = Scale { base: lo, per: POWERS[p] };
@@ -376,26 +378,33 @@ impl Builder {
 
 /// The numbers of rows in the middle of a column. Several of them can be made at the same time, to be joined afterwards.
 pub struct Strip {
-    /// Up to where the first chunk begins.
+    /// Up to where the first chunk begins, and how many of these are still missing.
     head: Vec<f64>,
+    missing: usize,
     chunks: Vec<Chunk>,
     tail: Vec<f64>,
+    places: usize,
 }
 
 impl Strip {
     /// `row` is the one of the first value.
-    pub fn new(row: usize, values: impl IntoIterator<Item = f64>) -> Self {
+    pub fn new(row: usize) -> Self {
+        let missing = (CHUNK - row % CHUNK) % CHUNK;
+        Self { head: Vec::new(), missing, chunks: Vec::new(), tail: Vec::new(), places: 0 }
+    }
+
+    pub fn extend(&mut self, values: impl IntoIterator<Item = f64>) {
         let mut values = values.into_iter();
-        let head = values.by_ref().take((CHUNK - row % CHUNK) % CHUNK).collect();
-        let (mut chunks, mut tail, mut places) = (Vec::new(), Vec::with_capacity(CHUNK), 0);
+        let before = self.head.len();
+        self.head.extend(values.by_ref().take(self.missing));
+        self.missing -= self.head.len() - before;
         for v in values {
-            tail.push(v);
-            if tail.len() == CHUNK {
-                chunks.push(Chunk::new(&tail, &mut places));
-                tail.clear();
+            self.tail.push(v);
+            if self.tail.len() == CHUNK {
+                self.chunks.push(Chunk::new(&self.tail, &mut self.places));
+                self.tail.clear();
             }
         }
-        Self { head, chunks, tail }
     }
 
     /// Passes all values to `each`, some at a time.
@@ -457,6 +466,14 @@ mod tests {
     }
 
     #[test]
+    fn one_long_number_makes_only_its_chunk_larger() {
+        let long = |i: usize| if i == 5 { 0.123_456_789 } else { (i % 200) as f64 / 10.0 };
+        let n: Numbers = (0..CHUNK * 20).map(long).collect();
+        assert!(matches!(n.chunks[0], Chunk::Int(..) | Chunk::Double(_)));
+        assert!(n.chunks[1..].iter().all(|c| matches!(c, Chunk::Byte(..))));
+    }
+
+    #[test]
     fn nothing_is_lost() {
         let values = mixed(100_000);
         let n = Numbers::from(values.clone());
@@ -492,7 +509,11 @@ mod tests {
     fn strips_join_wherever_they_were_cut() {
         let values = mixed(60_000);
         for size in [1000, 4096, 7001, 60_000] {
-            let strips = values.chunks(size).enumerate().map(|(i, v)| Strip::new(i * size, v.iter().copied()));
+            let strips = values.chunks(size).enumerate().map(|(i, v)| {
+                let mut s = Strip::new(i * size);
+                v.chunks(size / 3 + 1).for_each(|v| s.extend(v.iter().copied()));
+                s
+            });
             assert!(same(Strip::join(strips).iter(), &values), "{size}");
         }
     }

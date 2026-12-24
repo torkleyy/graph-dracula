@@ -532,11 +532,15 @@ fn further_headings(before: &[String], raw: Vec<String>) -> (Vec<String>, Vec<Op
         if name.is_empty() {
             name = format!("Column {}", c + 1);
         }
-        let n = seen.entry(name.clone()).or_insert(0);
-        *n += 1;
-        if *n > 1 {
-            name = format!("{name} ({n})");
+        let mut n = seen.get(&name).copied().unwrap_or(0) + 1;
+        let first = name.clone();
+        while n > 1 && seen.contains_key(&name) {
+            name = format!("{first} ({n})");
+            n += 1;
         }
+        // The next number is likely free.
+        seen.insert(first, n.max(2) - 1);
+        seen.entry(name.clone()).or_insert(1);
         (name, unit)
     };
     raw.into_iter().enumerate().map(one).unzip()
@@ -1480,6 +1484,17 @@ mod tests {
                 assert_eq!(count(part, byte), part.iter().filter(|b| **b == byte).count(), "{byte} from {from}");
             }
         }
+    }
+
+    #[test]
+    fn names_are_different() {
+        let names = |before: &[&str], raw: &[&str]| {
+            let own = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            further_headings(&own(before), own(raw)).0
+        };
+        assert_eq!(names(&[], &["a", "a [V]", "", "a", "b"]), ["a", "a (2)", "Column 3", "a (3)", "b"]);
+        assert_eq!(names(&["a", "a (2)"], &["a", "b", "a"]), ["a (3)", "b", "a (4)"]);
+        assert_eq!(names(&[], &["a (2)", "a", "a"]), ["a (2)", "a", "a (3)"]);
     }
 
     #[test]

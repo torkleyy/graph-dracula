@@ -200,6 +200,11 @@ pub struct Zip<'a> {
     entries: Vec<Entry>,
 }
 
+/// What to say about a file in an archive that cannot be unpacked.
+pub fn unusual(name: &str) -> String {
+    format!("“{name}” is damaged or packed in an unusual way.")
+}
+
 impl<'a> Zip<'a> {
     /// `bytes` must not be packed again.
     pub fn open(bytes: Bytes<'a>) -> Result<Self, String> {
@@ -309,7 +314,7 @@ impl<'a> Zip<'a> {
             _ => None,
         };
         let (Some(start), Some(packing)) = (start, packing) else {
-            return Err(format!("“{name}” is damaged or packed in an unusual way."));
+            return Err(unusual(name));
         };
         let bytes = self.bytes.part(start, e.packed);
         Ok(match packing {
@@ -322,10 +327,7 @@ impl<'a> Zip<'a> {
     pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {
         let (bytes, mut notes) = (self.bytes(name)?, Vec::new());
         let content = bytes.whole(Some(self.entry(name)?.size), &mut notes);
-        content
-            .ok()
-            .filter(|_| notes.is_empty())
-            .ok_or_else(|| format!("“{name}” is damaged or packed in an unusual way."))
+        content.ok().filter(|_| notes.is_empty()).ok_or_else(|| unusual(name))
     }
 }
 

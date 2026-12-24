@@ -6,7 +6,10 @@ use crate::{
     par,
     time::{DAY, Order, SEC, Stamp},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 /// What the values of a column stand for.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -84,7 +87,7 @@ fn decimals_of(some: impl Iterator<Item = f64>, single: bool) -> u8 {
     some.filter(|v| v.is_finite()).map(places).max().unwrap_or(0).min(9) as u8
 }
 
-/// The values of a column in one group.
+/// The values of a column in some groups that follow each other.
 enum Piece {
     Times(Vec<i64>),
     Numbers {
@@ -96,46 +99,76 @@ enum Piece {
     },
 }
 
-/// `row` is the first one of the group.
-fn piece(meaning: Meaning, row: usize, cells: Cells) -> Piece {
-    let Cells { values, valid } = cells;
-    let empty = |i: usize| valid.as_ref().is_some_and(|v| !v[i]);
-    let times = |mut v: Vec<i64>, ns: &dyn Fn(i64) -> i64| {
-        v.iter_mut().enumerate().for_each(|(i, v)| *v = if empty(i) { i64::MIN } else { ns(*v) });
-        Piece::Times(v)
-    };
-    let scale = match meaning {
-        Meaning::Decimal(places) => 10f64.powi(places as i32),
-        Meaning::Duration(per_second) => per_second as f64,
-        _ => 1.0,
-    };
-    match (values, meaning) {
-        (Values::Whole(v), Meaning::Moment(per_second, _) | Meaning::Clock(per_second)) => {
-            times(v, &|v| nanoseconds(v, per_second))
+impl Piece {
+    /// `row` is the first one of the groups.
+    fn new(meaning: Meaning, row: usize) -> Self {
+        match meaning {
+            Meaning::Moment(..) | Meaning::Day | Meaning::Clock(_) => Self::Times(Vec::new()),
+            _ => Self::Numbers { values: Strip::new(row), exact: None, decimals: 0, is_empty: true },
         }
-        (Values::Whole(v), Meaning::Day) => times(v, &|v| v.checked_mul(DAY).unwrap_or(i64::MIN)),
-        (Values::Whole(v), _) => {
-            let float = |v: i64| if meaning == Meaning::Unsigned { v as u64 as f64 } else { v as f64 };
-            let large = |(i, v): (usize, &i64)| !empty(i) && float(*v).abs() > csv::EXACT;
-            let bits = |(i, v): (usize, &i64)| if empty(i) { 0 } else { *v as u64 };
-            let exact = scale == 1.0 && v.iter().enumerate().any(large);
-            let exact = exact.then(|| v.iter().enumerate().map(bits).collect());
-            numbers(row, v.len(), |i| if empty(i) { f64::NAN } else { float(v[i]) / scale }, meaning, exact)
-        }
-        (Values::Real(v), _) => {
-            numbers(row, v.len(), |i| if empty(i) { f64::NAN } else { v[i] / scale }, meaning, None)
-        }
-        (Values::Text(t), _) => numbers(row, t.places.len(), |_| f64::NAN, meaning, None),
     }
-}
 
-fn numbers(row: usize, n: usize, get: impl Fn(usize) -> f64, meaning: Meaning, exact: Option<Vec<u64>>) -> Piece {
-    let decimals = match meaning {
-        Meaning::Decimal(places) => places.min(9),
-        _ => decimals_of((0..n).step_by((n / 500).max(1)).map(&get), meaning == Meaning::Single),
-    };
-    let is_empty = (0..n).all(|i| get(i).is_nan());
-    Piece::Numbers { values: Strip::new(row, (0..n).map(get)), exact, decimals, is_empty }
+    /// Adds the next group.
+    fn add(&mut self, meaning: Meaning, cells: Cells) {
+        let Cells { values, valid } = cells;
+        let empty = |i: usize| valid.as_ref().is_some_and(|v| !v[i]);
+        let per_day = |v: i64| v.checked_mul(DAY).unwrap_or(i64::MIN);
+        let ns: &dyn Fn(i64) -> i64 = match meaning {
+            Meaning::Moment(per_second, _) | Meaning::Clock(per_second) => &move |v| nanoseconds(v, per_second),
+            _ => &per_day,
+        };
+        let (all, exact, decimals, is_empty) = match self {
+            Self::Times(all) => {
+                let Values::Whole(mut v) = values else { return };
+                v.iter_mut().enumerate().for_each(|(i, v)| *v = if empty(i) { i64::MIN } else { ns(*v) });
+                if all.is_empty() {
+                    *all = v
+                } else {
+                    all.extend_from_slice(&v)
+                }
+                return;
+            }
+            Self::Numbers { values, exact, decimals, is_empty } => (values, exact, decimals, is_empty),
+        };
+        let scale = match meaning {
+            Meaning::Decimal(places) => 10f64.powi(places as i32),
+            Meaning::Duration(per_second) => per_second as f64,
+            _ => 1.0,
+        };
+        let mut numbers = |n: usize, get: &dyn Fn(usize) -> f64| {
+            let some = match meaning {
+                Meaning::Decimal(places) => places.min(9),
+                _ => decimals_of((0..n).step_by((n / 500).max(1)).map(get), meaning == Meaning::Single),
+            };
+            *decimals = some.max(*decimals);
+            *is_empty = *is_empty && (0..n).all(|i| get(i).is_nan());
+        };
+        match values {
+            Values::Whole(v) => {
+                let float = |v: i64| if meaning == Meaning::Unsigned { v as u64 as f64 } else { v as f64 };
+                let large = |(i, v): (usize, &i64)| !empty(i) && float(*v).abs() > csv::EXACT;
+                let bits = |(i, v): (usize, &i64)| if empty(i) { 0 } else { *v as u64 };
+                if scale == 1.0 && exact.is_none() && v.iter().enumerate().any(large) {
+                    // Those before are small enough to be exact.
+                    let mut before = Vec::new();
+                    all.each(|v| before.extend(v.iter().map(|v| *v as i64 as u64)));
+                    *exact = Some(before);
+                }
+                if let Some(exact) = exact {
+                    exact.extend(v.iter().enumerate().map(bits));
+                }
+                let get = |i: usize| if empty(i) { f64::NAN } else { float(v[i]) / scale };
+                numbers(v.len(), &get);
+                all.extend((0..v.len()).map(get));
+            }
+            Values::Real(v) => {
+                let get = |i: usize| if empty(i) { f64::NAN } else { v[i] / scale };
+                numbers(v.len(), &get);
+                all.extend((0..v.len()).map(get));
+            }
+            Values::Text(t) => all.extend(t.places.iter().map(|_| f64::NAN)),
+        }
+    }
 }
 
 /// Joins the parts of a column in their order.
@@ -191,6 +224,8 @@ fn join(name: String, unit: Option<String>, meaning: Meaning, rows: usize, piece
 
 /// The table with those columns that can be plotted.
 pub fn table(source: &'static str, columns: Vec<(String, Meaning)>, groups: &impl Groups) -> Result<Table, String> {
+    /// So many rows are read at once if the groups are smaller.
+    const RUN: usize = 1 << 17;
     let (columns, mut skipped): (Vec<_>, Vec<_>) =
         columns.into_iter().enumerate().partition(|(_, (_, meaning))| *meaning != Meaning::Other);
     // The parts of a list have the same name.
@@ -221,14 +256,26 @@ pub fn table(source: &'static str, columns: Vec<(String, Meaning)>, groups: &imp
 
     // Large columns are read in parts, so that a table with few of them uses all cores, too.
     let numeric: Vec<usize> = (0..names.len()).filter(|c| meanings[*c] != Meaning::Text).collect();
-    let mut pieces = par::map(numeric.len() * sizes.len(), |i| {
-        let (column, group) = (numeric[i / sizes.len()], i % sizes.len());
-        get(group, column).map(|cells| piece(meanings[column], starts[group], cells))
+    // Small groups are read together, since each part takes some memory of its own.
+    let mut runs: Vec<(Range<usize>, usize)> = Vec::new();
+    for (group, n) in sizes.iter().enumerate() {
+        match runs.last_mut() {
+            Some((run, rows)) if *rows + n <= RUN => (run.end, *rows) = (group + 1, *rows + n),
+            _ => runs.push((group..group + 1, *n)),
+        }
+    }
+    let mut pieces = par::map(numeric.len() * runs.len(), |i| {
+        let (column, run) = (numeric[i / runs.len()], runs[i % runs.len()].0.clone());
+        let mut piece = Piece::new(meanings[column], starts[run.start]);
+        for group in run {
+            piece.add(meanings[column], get(group, column)?);
+        }
+        Ok::<_, String>(piece)
     })
     .into_iter();
     let mut parts: Vec<Mutex<Vec<Piece>>> = names.iter().map(|_| Mutex::default()).collect();
     for c in &numeric {
-        *parts[*c].get_mut().unwrap() = pieces.by_ref().take(sizes.len()).collect::<Result<_, _>>()?;
+        *parts[*c].get_mut().unwrap() = pieces.by_ref().take(runs.len()).collect::<Result<_, _>>()?;
     }
     let columns = par::map(names.len(), |c| {
         let (name, unit) = (names[c].clone(), units[c].clone());
@@ -279,5 +326,53 @@ mod tests {
         assert_eq!(big([0x01, 0x00].into_iter()), 256.0);
         assert_eq!(big([0xff, 0xfe].into_iter()), -2.0);
         assert_eq!(big((-123_456_789_012i128).to_be_bytes().into_iter()), -123_456_789_012.0);
+    }
+
+    /// The same rows in groups of some size.
+    struct Split(Vec<usize>);
+
+    impl Groups for Split {
+        fn sizes(&self) -> &[usize] {
+            &self.0
+        }
+
+        fn cells(&self, group: usize, column: usize) -> Result<Cells, String> {
+            let start: usize = self.0[..group].iter().sum();
+            let rows = start..start + self.0[group];
+            let values = match column {
+                0 => Values::Whole(rows.clone().map(|i| i as i64).collect()),
+                1 => Values::Real(rows.clone().map(|i| (i % 301) as f64 / 4.0).collect()),
+                // Only some of them are too large for f64.
+                _ => {
+                    Values::Whole(rows.clone().map(|i| if i < 7000 { i as i64 } else { i64::MAX - i as i64 }).collect())
+                }
+            };
+            Ok(Cells { values, valid: (column > 0).then(|| rows.map(|i| i % 7 != 3).collect()) })
+        }
+    }
+
+    #[test]
+    fn small_groups_are_like_large_ones() {
+        let load = |sizes: Vec<usize>| {
+            let columns = [("t", Meaning::Moment(1, None)), ("v", Meaning::Number), ("id", Meaning::Number)];
+            let t = table("Test", columns.map(|(n, m)| (n.to_owned(), m)).to_vec(), &Split(sizes)).unwrap();
+            let one = |c: &Column| {
+                let values: Vec<u64> = match &c.data {
+                    Data::Time { ns, .. } => ns.iter().map(|v| *v as u64).collect(),
+                    Data::Number(v) => v.iter().map(f64::to_bits).collect(),
+                    _ => panic!(),
+                };
+                (values, c.exact.clone(), c.decimals)
+            };
+            t.columns.iter().map(one).collect::<Vec<_>>()
+        };
+        let whole = load(vec![300_000]);
+        assert_eq!(
+            (whole[1].0[1], whole[2].1.as_ref().unwrap()[299_999]),
+            (0.25f64.to_bits(), i64::MAX as u64 - 299_999)
+        );
+        assert!(whole == load(vec![1000; 300]));
+        assert!(whole == load([vec![1; 5000], vec![295_000]].concat()));
+        assert!(whole == load([vec![90_000, 0, 41_999, 8001], vec![160_000]].concat()));
     }
 }

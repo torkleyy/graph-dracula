@@ -11,7 +11,7 @@ use crate::{
     par,
     source::{Bytes, CUT_OFF},
 };
-use std::{cell::RefCell, collections::VecDeque, sync::atomic::AtomicIsize};
+use std::{cell::RefCell, collections::VecDeque};
 
 /// Sheets are not longer than this.
 const ROWS: usize = 1 << 20;
@@ -102,8 +102,7 @@ enum Part {
     Close,
 }
 
-/// `left` is how many cells may be there only because they are repeated.
-fn parts(xml: &[u8], left: &AtomicIsize) -> Vec<Part> {
+fn parts(xml: &[u8]) -> Vec<Part> {
     let (mut out, mut grid) = (Vec::new(), Grid::default());
     let (mut at, mut filled, mut times) = (0usize, false, 1);
     let mut x = Xml::new(xml);
@@ -126,7 +125,7 @@ fn parts(xml: &[u8], left: &AtomicIsize) -> Vec<Part> {
             },
             Token::Close(b"table-row") if filled => {
                 grid.end_row();
-                grid.repeat_row(times.clamp(1, ROWS) - 1, left);
+                grid.repeat_row(times.clamp(1, ROWS) - 1);
             }
             Token::Close(b"table-row") => grid.blank_row(),
             Token::Close(b"table") => {
@@ -144,12 +143,14 @@ fn parts(xml: &[u8], left: &AtomicIsize) -> Vec<Part> {
 struct Reader<'a> {
     xml: Pieces<'a>,
     next: VecDeque<Part>,
+    /// How many cells of the sheet may still be there only because they are repeated.
+    left: isize,
     ended: bool,
 }
 
 impl<'a> Reader<'a> {
     fn new(content: &Bytes<'a>) -> Result<Self, String> {
-        Ok(Self { xml: Pieces::new(content, b"table-row")?, next: VecDeque::new(), ended: false })
+        Ok(Self { xml: Pieces::new(content, b"table-row")?, next: VecDeque::new(), left: MOST_CELLS, ended: false })
     }
 
     fn part(&mut self) -> Result<Option<Part>, String> {
@@ -158,8 +159,13 @@ impl<'a> Reader<'a> {
                 let cut_off = self.xml.is_cut_off() && !std::mem::replace(&mut self.ended, true);
                 return Ok(cut_off.then(|| Part::Rows(Grid::note(CUT_OFF))));
             };
-            let (pieces, left) = (xml::split(&xml, b"table-row"), AtomicIsize::new(MOST_CELLS));
-            for part in par::map(pieces.len(), |i| parts(pieces[i], &left)).into_iter().flatten() {
+            let pieces = xml::split(&xml, b"table-row");
+            for mut part in par::map(pieces.len(), |i| parts(pieces[i])).into_iter().flatten() {
+                match &mut part {
+                    Part::Open(_) => self.left = MOST_CELLS,
+                    Part::Rows(g) => *g = std::mem::take(g).unfold(&mut self.left),
+                    Part::Close => {}
+                }
                 match (self.next.back_mut(), part) {
                     (_, Part::Rows(g)) if g.is_empty() => {}
                     (Some(Part::Rows(all)), Part::Rows(g)) => all.append(g),

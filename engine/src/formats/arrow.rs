@@ -571,10 +571,17 @@ fn stream(file: &Bytes, notes: &mut Vec<String>) -> Result<Option<Content>, Stri
 }
 
 /// Dictionaries by their numbers.
-type Words = HashMap<i64, Arc<Part>>;
+/// Which dictionary each number stands for.
+type Words = HashMap<i64, usize>;
 
 /// Keeps a dictionary for the rows that come next.
-fn dictionary(file: &Bytes, m: &Message, owners: &HashMap<i64, &Field>, known: &mut Words) -> Option<()> {
+fn dictionary(
+    file: &Bytes,
+    m: &Message,
+    owners: &HashMap<i64, &Field>,
+    known: &mut Arc<Words>,
+    all: &mut Vec<Part>,
+) -> Option<()> {
     let head = m.head()?;
     let (id, content) = (head.i64(0), head.table(1)?);
     let owner = owners.get(&id)?;
@@ -585,9 +592,13 @@ fn dictionary(file: &Bytes, m: &Message, owners: &HashMap<i64, &Field>, known: &
     let (name, children) = (String::new(), Vec::new());
     let f = Field { name, stored: owner.stored.clone(), meaning: owner.meaning, words: None, children };
     let new = Batch::new(content, file, m.body).field(&f, 0, None)?;
-    match known.get_mut(&id) {
-        Some(old) if head.u8(2) == Some(1) => extend(Arc::make_mut(old), new)?,
-        _ => _ = known.insert(id, Arc::new(new)),
+    match known.get(&id) {
+        // The rows before do not need the new words, but those that they need stay in their places.
+        Some(old) if head.u8(2) == Some(1) => extend(&mut all[*old], new)?,
+        _ => {
+            Arc::make_mut(known).insert(id, all.len());
+            all.push(new);
+        }
     }
     Some(())
 }
@@ -600,6 +611,7 @@ struct File<'a> {
     rows: Vec<usize>,
     /// The dictionaries for each batch, which may change in between.
     words: Vec<Arc<Words>>,
+    dictionaries: Vec<Part>,
 }
 
 impl File<'_> {
@@ -619,7 +631,7 @@ impl File<'_> {
             let f = inside?;
             if !f.is_struct() {
                 return Some(match &f.words {
-                    Some((id, _)) => Some(self.words[batch].get(id)?),
+                    Some((id, _)) => Some(&self.dictionaries[*self.words[batch].get(id)?]),
                     None => None,
                 });
             }
@@ -670,10 +682,10 @@ pub fn load(bytes: &Bytes) -> Result<Table, String> {
     with_words(&fields, &mut owners);
 
     let (mut batches, mut rows, mut words) = (Vec::new(), Vec::new(), Vec::new());
-    let mut known: Arc<Words> = Arc::default();
+    let (mut known, mut dictionaries) = (Arc::<Words>::default(), Vec::new());
     for m in messages {
         if m.kind == 2 {
-            dictionary(bytes, &m, &owners, Arc::make_mut(&mut known)).ok_or(DAMAGED)?;
+            dictionary(bytes, &m, &owners, &mut known, &mut dictionaries).ok_or(DAMAGED)?;
         } else if m.kind == 3 {
             let n: usize = m.head().and_then(|h| h.i64(0).try_into().ok()).ok_or(DAMAGED)?;
             if n > 0 {
@@ -686,7 +698,7 @@ pub fn load(bytes: &Bytes) -> Result<Table, String> {
     let all = rows.iter().try_fold(0usize, |a, b| a.checked_add(*b)).filter(|n| *n <= u32::MAX as usize);
     all.ok_or(DAMAGED)?;
     drop(owners);
-    let mut table = typed::table("Arrow", columns, &File { bytes, fields, batches, rows, words })?;
+    let mut table = typed::table("Arrow", columns, &File { bytes, fields, batches, rows, words, dictionaries })?;
     table.notes.extend(notes);
     Ok(table)
 }

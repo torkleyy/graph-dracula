@@ -2,10 +2,7 @@
 //! in the same way.
 
 use crate::csv::{self, Block, Blocks, Overrides, Table};
-use std::{
-    cell::RefCell,
-    sync::atomic::{AtomicIsize, Ordering::Relaxed},
-};
+use std::cell::RefCell;
 
 /// Separates the cells; no one types it.
 const BREAK: u8 = 0x1f;
@@ -14,7 +11,7 @@ pub const MOST_CELLS: isize = 1 << 25;
 /// A table should start this early.
 const HEAD: usize = 100;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Grid {
     text: Vec<u8>,
     /// The column of each filled cell, and where its text ends.
@@ -24,6 +21,8 @@ pub struct Grid {
     numbers: Vec<bool>,
     /// The number of filled cells up to the end of each row.
     rows: Vec<usize>,
+    /// Rows that come several times, and how often again.
+    repeats: Vec<(usize, usize)>,
     /// Some numbers are not text in the file, so they have a decimal point.
     points: bool,
     /// The names of the columns up to here if they are known. The first row has them otherwise, or a later one.
@@ -98,6 +97,11 @@ impl Grid {
         self.rows.is_empty() && self.notes.is_empty()
     }
 
+    /// No rows yet, but the names of the columns.
+    pub fn named(names: Vec<String>) -> Self {
+        Self { names: Some(names), ..Default::default() }
+    }
+
     /// Only a message.
     pub fn note(text: &str) -> Self {
         Self { notes: vec![text.to_owned()], ..Default::default() }
@@ -122,24 +126,46 @@ impl Grid {
         }
     }
 
-    /// Repeats the last row, for which `left` cells may be added.
-    pub fn repeat_row(&mut self, times: usize, left: &AtomicIsize) {
-        let Some(last) = self.rows.len().checked_sub(1) else { return };
-        for _ in 0..times {
-            let filled = self.filled(last) as isize;
-            if left.fetch_sub(filled, Relaxed) < filled {
-                self.notes.push("The sheet has too many cells, so the end is missing".into());
-                break;
-            }
-            for i in self.cells(last) {
-                let text = self.span(i);
-                self.columns.push(self.columns[i]);
-                self.text.extend_from_within(text);
-                self.ends.push(self.text.len());
-                self.numbers.push(self.numbers[i]);
-            }
-            self.end_row();
+    /// Repeats the last row, which has no effect before `unfold`.
+    pub fn repeat_row(&mut self, times: usize) {
+        if let Some(last) = self.rows.len().checked_sub(1)
+            && times > 0
+        {
+            self.repeats.push((last, times));
         }
+    }
+
+    /// The grid with the rows that are repeated, for which `left` cells may be added.
+    pub fn unfold(mut self, left: &mut isize) -> Self {
+        if self.repeats.is_empty() {
+            return self;
+        }
+        let mut repeats = std::mem::take(&mut self.repeats).into_iter().peekable();
+        let (names, notes) = (self.names.take(), std::mem::take(&mut self.notes));
+        let mut out = Self { names, notes, points: self.points, ..Default::default() };
+        for row in 0..self.rows.len() {
+            out.copy_row(&self, row);
+            let times = repeats.next_if(|r| r.0 == row).map_or(0, |r| r.1);
+            for _ in 0..times {
+                *left -= self.filled(row) as isize;
+                if *left < 0 {
+                    note(&mut out.notes, ["The sheet has too many cells, so the end is missing".to_owned()]);
+                    break;
+                }
+                out.copy_row(&self, row);
+            }
+        }
+        out
+    }
+
+    fn copy_row(&mut self, from: &Self, row: usize) {
+        for i in from.cells(row) {
+            self.text.extend_from_slice(&from.text[from.span(i)]);
+            self.columns.push(from.columns[i]);
+            self.ends.push(self.text.len());
+            self.numbers.push(from.numbers[i]);
+        }
+        self.end_row();
     }
 
     fn cells(&self, row: usize) -> std::ops::Range<usize> {
@@ -444,7 +470,6 @@ mod tests {
         assert_eq!(**labels, ["a \"b\"\nc", "x"]);
     }
 
-    /// Columns that begin late or turn out to be something else than at the start.
     #[test]
     fn parts_keep_their_notes() {
         let mut all = Grid::note("a");
@@ -453,6 +478,22 @@ mod tests {
         assert_eq!(all.notes, ["a", "b"]);
     }
 
+    #[test]
+    fn rows_are_repeated() {
+        let mut g = Grid::default();
+        for (i, times) in [2, 0, 1].into_iter().enumerate() {
+            g.number(0, i.to_string().as_bytes());
+            g.cell(i, b"x");
+            g.end_row();
+            g.repeat_row(times);
+        }
+        let (mut left, mut few) = (100, 4);
+        let (all, some) = (g.clone().unfold(&mut left), g.unfold(&mut few));
+        assert_eq!((all.rows, all.text, left), (vec![2, 4, 6, 8, 10, 12], b"0x0x0x1x2x2x".to_vec(), 94));
+        assert_eq!((some.rows.len(), some.notes.len()), (5, 1));
+    }
+
+    /// Columns that begin late or turn out to be something else than at the start.
     #[test]
     fn long_sheets_come_in_parts() {
         struct Parts(usize);

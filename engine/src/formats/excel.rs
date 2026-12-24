@@ -3,7 +3,7 @@
 use super::{
     grid::{Grid, Sheet, Strings},
     is_wanted,
-    unpack::Zip,
+    unpack::{self, Zip},
     xml::{self, Pieces, Token, Xml},
 };
 use crate::{
@@ -172,7 +172,7 @@ fn looks(styles: &[u8]) -> Vec<Look> {
     out
 }
 
-fn strings(bytes: &Bytes) -> Result<Strings, String> {
+fn strings(bytes: &Bytes, name: &str) -> Result<Strings, String> {
     let one = |xml: &[u8]| {
         let (mut x, mut out) = (Xml::new(xml), Strings::default());
         while let Some(t) = x.next() {
@@ -189,7 +189,8 @@ fn strings(bytes: &Bytes) -> Result<Strings, String> {
         let parts = xml::split(&xml, b"si");
         par::map(parts.len(), |i| one(parts[i])).into_iter().for_each(|s| all.append(s));
     }
-    Ok(all)
+    // Cells would be empty that are not.
+    if pieces.is_cut_off() { Err(unpack::unusual(name)) } else { Ok(all) }
 }
 
 /// The rows of a sheet, of which each core reads some.
@@ -343,7 +344,7 @@ pub fn sheets<'a>(zip: &Zip<'a>, main: &str, wanted: &[String]) -> Result<(Book,
         book.looks = looks(&xml(&l.path)?);
     }
     if let Some(l) = other("/sharedStrings") {
-        book.strings = strings(&zip.bytes(&l.path)?)?;
+        book.strings = strings(&zip.bytes(&l.path)?, &l.path)?;
     }
     let list = list.into_iter().map(|(name, path)| Ok((name, zip.bytes(&path)?)));
     Ok((book, list.collect::<Result<_, String>>()?))

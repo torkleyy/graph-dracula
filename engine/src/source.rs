@@ -63,6 +63,16 @@ struct Disk {
     path: std::path::PathBuf,
     file: Mutex<Option<Arc<std::fs::File>>>,
     size: u64,
+    identity: (u64, u64),
+}
+
+/// Stays the same when a file is written to, but not when another one takes its place.
+#[cfg(not(target_arch = "wasm32"))]
+fn identity(about: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    return (std::os::unix::fs::MetadataExt::dev(about), std::os::unix::fs::MetadataExt::ino(about));
+    #[cfg(windows)]
+    return (std::os::windows::fs::MetadataExt::creation_time(about), 0);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +83,9 @@ impl Disk {
             return Ok(f.clone());
         }
         let new = Arc::new(std::fs::File::open(&self.path)?);
+        if identity(&new.metadata()?) != self.identity {
+            return Err(io::Error::other("it was replaced in the meantime."));
+        }
         *file = Some(new.clone());
         Ok(new)
     }
@@ -121,7 +134,7 @@ pub fn open(path: &std::path::Path) -> io::Result<Box<dyn Source + Send>> {
     let about = file.metadata()?;
     if about.is_file() {
         let (path, file) = (path.to_owned(), Mutex::new(Some(Arc::new(file))));
-        return Ok(Box::new(Disk { path, file, size: about.len() }));
+        return Ok(Box::new(Disk { path, file, size: about.len(), identity: identity(&about) }));
     }
     // Of a pipe, nothing can be read twice.
     let mut all = Vec::new();
@@ -152,15 +165,27 @@ pub struct Bytes<'a> {
     size: u64,
     /// The outermost one comes first.
     packed: Vec<Packing>,
+    /// How many bytes are read at once.
+    step: usize,
 }
 
 impl<'a> Bytes<'a> {
     pub fn new(file: &'a dyn Source) -> Self {
-        Self { from: 0, size: file.size(), root: Root::File(file), packed: Vec::new() }
+        Self { from: 0, size: file.size(), root: Root::File(file), packed: Vec::new(), step: STEP }
     }
 
     pub fn own(content: impl Source + Send + 'a) -> Self {
-        Self { from: 0, size: content.size(), root: Root::Own(Arc::new(content)), packed: Vec::new() }
+        Self { from: 0, size: content.size(), root: Root::Own(Arc::new(content)), packed: Vec::new(), step: STEP }
+    }
+
+    /// The same bytes, but fewer of them at once, for many streams at the same time.
+    pub fn in_steps(mut self, step: usize) -> Self {
+        self.step = step.clamp(1 << 12, STEP);
+        self
+    }
+
+    pub fn step(&self) -> usize {
+        self.step
     }
 
     /// Whether this is the file itself.
@@ -213,7 +238,7 @@ impl<'a> Bytes<'a> {
     fn stream_from(&self, at: u64) -> Stream<'a> {
         let trouble = Arc::new(OnceLock::new());
         let plain = Plain { bytes: self.clone(), at, now: Cow::Borrowed(&[]), used: 0, trouble: trouble.clone() };
-        let from = self.packed.iter().fold(Box::new(plain) as Box<dyn BufRead + 'a>, |from, p| match p {
+        let from = self.packed.iter().fold(Box::new(plain) as Box<dyn BufRead + Send + 'a>, |from, p| match p {
             Packing::Gzip => Box::new(BufReader::with_capacity(1 << 16, flate2::bufread::MultiGzDecoder::new(from))),
             Packing::Deflate => Box::new(BufReader::with_capacity(1 << 16, flate2::bufread::DeflateDecoder::new(from))),
             Packing::Zstd => Box::new(BufReader::with_capacity(1 << 16, Frames::new(from))),
@@ -285,7 +310,7 @@ struct Plain<'a> {
 impl BufRead for Plain<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.used == self.now.len() {
-            let n = self.bytes.size.saturating_sub(self.at).min(STEP as u64) as usize;
+            let n = self.bytes.size.saturating_sub(self.at).min(self.bytes.step as u64) as usize;
             let from = self.bytes.from + self.at;
             let read = match &self.bytes.root {
                 Root::File(f) => f.read(from, n),
@@ -318,7 +343,7 @@ impl Read for Plain<'_> {
 
 /// Bytes one after the other, up to the end or to where they are damaged.
 pub struct Stream<'a> {
-    from: Box<dyn BufRead + 'a>,
+    from: Box<dyn BufRead + Send + 'a>,
     trouble: Arc<OnceLock<String>>,
     any: bool,
     ended: bool,
@@ -535,6 +560,11 @@ pub mod tests {
         file.rest();
         assert_eq!((file.size(), &*file.read(2, 3).unwrap(), &*file.read(4, 9).unwrap()), (6, &b"cde"[..], &b"ef"[..]));
         file.rest();
+        // Another file with this name, which exists at the same time as the first one.
+        let other = path.with_extension("new");
+        std::fs::write(&other, "ghijkl").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert!(file.read(0, 1).is_err());
         std::fs::remove_file(&path).unwrap();
         assert!(file.read(0, 1).is_err());
     }
