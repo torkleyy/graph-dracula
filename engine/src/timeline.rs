@@ -28,6 +28,8 @@ pub struct Stats {
     pub changes: usize,
     /// Distinct values, counted up to 33.
     pub distinct: usize,
+    seen: [f64; 33],
+    last: f64,
 }
 
 impl Stats {
@@ -41,9 +43,16 @@ impl Stats {
             counter: true,
             changes: 0,
             distinct: 0,
+            seen: [0.0; 33],
+            last: f64::NAN,
         };
-        let mut seen = [0.0; 33];
-        let mut last = f64::NAN;
+        s.extend(values);
+        s
+    }
+
+    /// Takes further values into account.
+    fn extend(&mut self, values: &[f64]) {
+        let (mut last, s) = (self.last, self);
         for &v in values.iter().filter(|v| !v.is_nan()) {
             if v.is_infinite() {
                 (s.integer, s.counter) = (false, false);
@@ -63,12 +72,12 @@ impl Stats {
             s.min = s.min.min(v);
             s.max = s.max.max(v);
             s.integer &= v.fract() == 0.0;
-            if s.distinct < seen.len() && !seen[..s.distinct].contains(&v) {
-                seen[s.distinct] = v;
+            if s.distinct < s.seen.len() && !s.seen[..s.distinct].contains(&v) {
+                s.seen[s.distinct] = v;
                 s.distinct += 1;
             }
         }
-        s
+        s.last = last;
     }
 
     pub fn two_state(&self) -> bool {
@@ -122,8 +131,23 @@ fn rises_evenly(v: &[f64]) -> bool {
 
 /// The column (or pair) that holds time, or else one that looks like an x axis.
 pub fn detect_x(t: &Table, stats: &[Stats]) -> Option<XSource> {
+    let even = |i: &usize| match &t.columns[*i].data {
+        Data::Number(v) => stats[*i].increasing && stats[*i].filled == t.rows && rises_evenly(v),
+        _ => false,
+    };
+    // The number of the row says less than any other column.
+    let index = |i: &usize| stats[*i].counter && stats[*i].min <= 1.0;
+    let evenly = || {
+        let found: Vec<usize> = (0..t.columns.len()).filter(even).collect();
+        found.iter().find(|i| !index(i)).or(found.first()).map(|i| XSource::Column(*i))
+    };
+    detect_time(t, stats, t.columns.len()).or_else(evenly)
+}
+
+/// The column (or pair) that holds time, among the first `columns` ones.
+pub fn detect_time(t: &Table, stats: &[Stats], columns: usize) -> Option<XSource> {
     let (mut best, mut date, mut clock) = (None, None, None);
-    for (i, c) in t.columns.iter().enumerate() {
+    for (i, c) in t.columns[..columns].iter().enumerate() {
         let Data::Time { ns, stamp, .. } = &c.data else { continue };
         let filled = ns.iter().filter(|v| **v != i64::MIN).count();
         let backwards = ns.windows(2).filter(|w| w[1] < w[0]).count();
@@ -150,17 +174,7 @@ pub fn detect_x(t: &Table, stats: &[Stats]) -> Option<XSource> {
         let named = names_time(&c.name) || tokens(&c.name).first().is_some_and(|n| UNITS.contains(&n.as_str()));
         runs && named
     };
-    if let Some(i) = (0..t.columns.len()).find(numeric).or(date) {
-        return Some(XSource::Column(i));
-    }
-    let even = |i: &usize| match &t.columns[*i].data {
-        Data::Number(v) => stats[*i].increasing && stats[*i].filled == t.rows && rises_evenly(v),
-        _ => false,
-    };
-    // The number of the row says less than any other column.
-    let index = |i: &usize| stats[*i].counter && stats[*i].min <= 1.0;
-    let found: Vec<usize> = (0..t.columns.len()).filter(even).collect();
-    found.iter().find(|i| !index(i)).or(found.first()).map(|i| XSource::Column(*i))
+    (0..columns).find(numeric).or(date).map(XSource::Column)
 }
 
 pub fn median_step(x: &[f64]) -> f64 {
@@ -245,6 +259,13 @@ pub fn axis_of(t: &Table, x: Option<&str>) -> join::Axis {
 
 pub fn statistics(t: &Table) -> Vec<Stats> {
     par::map(t.columns.len(), |i| Stats::new(plain_values(&t.columns[i].data).map_or(&[], |v| v)))
+}
+
+/// Updates the statistics after rows were added, of which `from` is the first.
+pub fn extend_statistics(stats: &mut [Stats], t: &Table, from: usize) {
+    for (s, c) in stats.iter_mut().zip(&t.columns) {
+        s.extend(plain_values(&c.data).and_then(|v| v.get(from..)).unwrap_or_default());
+    }
 }
 
 /// Lets the time go on wherever a clock was set back, and tells so.

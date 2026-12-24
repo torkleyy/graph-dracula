@@ -2,7 +2,8 @@
 
 use crate::{
     ask::{self, Ask},
-    config::{self, Config, Settings},
+    config::{self, Config, Settings, SourceConfig},
+    connect::{self, Connect},
     doc::{Doc, Failure, Input, Open, Range},
     events,
     gpu::Gpu,
@@ -10,8 +11,10 @@ use crate::{
     limits, names,
     plots::{self, Env, PlotState},
     source::{self, Feed, Request},
+    stream::{Address, State, Stream},
     theme::{self, Choice, Theme},
-    watch::{Stamp, Watch},
+    time::SEC,
+    watch::{End, Stamp, Watch},
     zone::Zone,
 };
 use eframe::{
@@ -43,9 +46,12 @@ const MOUSE: [(&str, &str); 11] = [
     ("Click a name, its swatch", "Edit or hide the channel"),
     ("Drag a name", "Move it to another plot"),
 ];
-const KEYS: [(&str, &str); 10] = [
+/// Rows that arrived over a longer time than this do not go away without a question.
+const PRECIOUS: i64 = 60 * SEC;
+const KEYS: [(&str, &str); 11] = [
     ("O", "Open files"),
     ("⇧O", "Join files into one timeline"),
+    ("L", "Open a live stream"),
     ("W", "Close the file"),
     ("R", "Reload the file and configs"),
     ("S", "Save the view as a config"),
@@ -59,8 +65,13 @@ const KEYS: [(&str, &str); 10] = [
 /// A file may have several tables, such as the sheets of a workbook.
 type Loaded = mpsc::Receiver<(Stamp, Result<Vec<Doc>, Failure>)>;
 
+/// The lines that were added to a file, if nothing else has changed.
+type Tail = mpsc::Receiver<(Stamp, Option<(Vec<u8>, End)>)>;
+
 enum Body {
     Loading(Instant, Loaded),
+    /// For the first rows of a stream.
+    Waiting,
     Failed(String),
     Ready(Box<Doc>),
 }
@@ -81,6 +92,8 @@ struct Tab {
     config: Option<PathBuf>,
     /// What to load from a server instead of files.
     source: Option<Request>,
+    /// What sends the rows while they are shown.
+    stream: Option<Stream>,
     /// The view, and since when it has been at rest.
     rest: (Range, f64),
     /// The file as it was when it was read.
@@ -89,6 +102,8 @@ struct Tab {
     failing: bool,
     /// The changed file while it is read, and the revision of the document at that time.
     next: Option<(u64, Loaded)>,
+    /// Or only its new lines while they are read.
+    tail: Option<Tail>,
 }
 
 impl Tab {
@@ -103,11 +118,18 @@ impl Tab {
             plots: PlotState::default(),
             config,
             source: None,
+            stream: None,
             rest: ((0.0, 0.0), 0.0),
             stamp: None,
             failing: false,
             next: None,
+            tail: None,
         }
+    }
+
+    /// Whether the rows are from files.
+    fn has_files(&self) -> bool {
+        self.source.is_none() && self.stream.is_none()
     }
 
     fn inputs(&self) -> Vec<Input> {
@@ -119,12 +141,12 @@ impl Tab {
     }
 
     fn files(&self) -> Vec<PathBuf> {
-        if self.source.is_some() { Vec::new() } else { self.inputs().into_iter().map(|i| i.path).collect() }
+        if !self.has_files() { Vec::new() } else { self.inputs().into_iter().map(|i| i.path).collect() }
     }
 
     /// Whether this shows a table of the file, and nothing else.
     fn is_from(&self, path: &Path) -> bool {
-        self.joined.is_empty() && self.source.is_none() && self.path == path
+        self.joined.is_empty() && self.has_files() && self.path == path
     }
 
     /// Reads the files again. What a server has sent is asked for again only if it has to be `fresh`.
@@ -147,6 +169,8 @@ impl Tab {
     fn title(&self) -> String {
         if let Some(s) = &self.source {
             return s.title();
+        } else if let Some(s) = &self.stream {
+            return s.name.clone();
         }
         let file = title(&self.path);
         match (self.joined.len(), self.sheet()) {
@@ -158,6 +182,18 @@ impl Tab {
 
     fn doc(&self) -> Option<&Doc> {
         if let Body::Ready(doc) = &self.body { Some(doc) } else { None }
+    }
+
+    /// Lays out all rows of the stream anew.
+    fn read_stream(&mut self, how: &Open) {
+        let Some(stream) = &mut self.stream else { return };
+        stream.lines.start_over();
+        self.body = match Doc::stream(&mut stream.lines, &self.path, how, None) {
+            Ok(Some(doc)) => Body::Ready(Box::new(doc)),
+            Ok(None) => Body::Waiting,
+            Err(e) => Body::Failed(e),
+        };
+        self.plots = PlotState::default();
     }
 
     fn first_open(&self) -> Open {
@@ -173,6 +209,14 @@ enum Act {
     Join(Vec<u64>),
     /// Opens the joined files on their own.
     Split(usize),
+}
+
+/// What would lose rows that were not saved.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    /// The tab with this number.
+    Tab(u64),
+    App,
 }
 
 /// Files that were opened at once, and may belong together.
@@ -215,6 +259,8 @@ pub struct App {
     /// The configs that load from a server.
     sources: Vec<Config>,
     ask: Option<Ask>,
+    connect: Option<Connect>,
+    leaving: Option<Leaving>,
     watch: Watch,
     copying: Copying,
     /// The finished picture comes from the renderer.
@@ -231,7 +277,13 @@ fn title(path: &Path) -> String {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>, config: Option<PathBuf>, join: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext,
+        files: Vec<PathBuf>,
+        streams: Vec<Address>,
+        config: Option<PathBuf>,
+        join: bool,
+    ) -> Self {
         cc.egui_ctx.set_fonts(theme::fonts());
         // Zooming the interface would fight with zooming the plots.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -253,6 +305,8 @@ impl App {
             offer: None,
             sources: Vec::new(),
             ask: None,
+            connect: None,
+            leaving: None,
             watch: Watch::new(&cc.egui_ctx),
             copying: Copying::No,
             picture: Arc::default(),
@@ -263,8 +317,11 @@ impl App {
             script: crate::script::Script::from_env(),
         };
         app.find_sources();
+        for address in &streams {
+            app.open_stream(&cc.egui_ctx, address.clone(), None, config.clone());
+        }
         if files.is_empty()
-            && let Some(path) = config
+            && let Some(path) = config.clone().filter(|_| streams.is_empty())
         {
             match Config::load(&path) {
                 Ok(c) if c.source.is_some() => app.open_source(&cc.egui_ctx, &c, false),
@@ -345,6 +402,9 @@ impl App {
 
     /// Loads from a server, after a dialog if there is something to choose.
     fn open_source(&mut self, ctx: &egui::Context, config: &Config, again: bool) {
+        if let Some(Ok(address)) = config.source.as_ref().and_then(source::stream) {
+            return self.open_stream(ctx, address, Some(config.name.clone()), config.path.clone());
+        }
         self.ask = Ask::new(config, self.settings.sources.get(&config.name), again);
         if let Some(request) = self.ask.as_ref().and_then(Ask::settled) {
             self.ask = None;
@@ -364,6 +424,68 @@ impl App {
         self.next_id += 1;
         self.tabs.push(Tab { body, ..tab });
         self.active = self.tabs.len() - 1;
+    }
+
+    /// Opens a live stream, which has the name of its config, if any.
+    fn open_stream(&mut self, ctx: &egui::Context, address: Address, name: Option<String>, config: Option<PathBuf>) {
+        if let Some(i) = self.tabs.iter().position(|t| t.stream.as_ref().is_some_and(|s| s.address == address)) {
+            self.active = i;
+            return;
+        }
+        if name.is_none() && address != Address::Input {
+            self.settings.remember_stream(&address.to_string());
+        }
+        let name = name.unwrap_or_else(|| address.title());
+        let path = config::dir().join(name.replace(['/', '\\', ':'], "_"));
+        let stream = Some(Stream::open(address, name, ctx));
+        self.tabs.push(Tab { stream, ..Tab::new(self.next_id, path, config, Body::Waiting) });
+        self.next_id += 1;
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Shows the rows that have arrived since.
+    fn receive(&mut self, ctx: &egui::Context) {
+        let held = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let how = tab.first_open();
+            let Some(stream) = &mut tab.stream else { continue };
+            let on = i == self.active;
+            if on && held {
+                // The plots must not move away under a pointer that drags something.
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                continue;
+            }
+            if !stream.receive() {
+                continue;
+            }
+            let start = Instant::now();
+            if let Body::Ready(doc) = &mut tab.body
+                && let Some(more) = stream.lines.more(&doc.table)
+            {
+                tab.plots.land(doc);
+                if !doc.grow(more) {
+                    stream.lines.start_over();
+                }
+            }
+            if stream.lines.is_stale() {
+                // The channels must not change under an open editor or a dragged name.
+                stream.behind = !tab.plots.names.is_idle();
+                if let Body::Ready(doc) = &mut tab.body {
+                    tab.plots.land(doc);
+                }
+                let old = if let Body::Ready(doc) = &tab.body { Some(&**doc) } else { None };
+                let new = if stream.behind { Ok(None) } else { Doc::stream(&mut stream.lines, &tab.path, &how, old) };
+                match new {
+                    Ok(Some(new)) => {
+                        tab.plots.focus = None;
+                        tab.body = Body::Ready(Box::new(new));
+                    }
+                    Ok(None) => {}
+                    Err(e) => tab.body = Body::Failed(e),
+                }
+            }
+            stream.shown(start.elapsed(), on);
+        }
     }
 
     /// Asks the server for more once the view rests beyond what is there.
@@ -397,12 +519,12 @@ impl App {
 
     fn act(&mut self, ctx: &egui::Context, act: Act) {
         match act {
-            Act::Close(i) => self.close(i),
+            Act::Close(i) => self.leave(i),
             Act::CloseOthers(i) => {
                 let id = self.tabs[i].id;
                 (0..self.tabs.len()).rev().for_each(|k| {
                     if self.tabs[k].id != id {
-                        self.close(k);
+                        self.leave(k);
                     }
                 });
             }
@@ -436,10 +558,10 @@ impl App {
     /// The tabs with the same columns as this one, if there are several.
     fn alike(&self, i: usize) -> Vec<u64> {
         let Some(doc) = self.tabs[i].doc() else { return Vec::new() };
-        if self.tabs[i].source.is_some() {
+        if !self.tabs[i].has_files() {
             return Vec::new();
         }
-        let alike = self.tabs.iter().filter(|t| t.source.is_none() && t.doc().is_some_and(|d| d.joins_with(doc)));
+        let alike = self.tabs.iter().filter(|t| t.has_files() && t.doc().is_some_and(|d| d.joins_with(doc)));
         let alike: Vec<u64> = alike.map(|t| t.id).collect();
         if alike.len() > 1 { alike } else { Vec::new() }
     }
@@ -537,6 +659,93 @@ impl App {
         }
     }
 
+    /// Closes a tab, after a question if that would lose something.
+    fn leave(&mut self, i: usize) {
+        if self.tabs[i].stream.as_ref().is_some_and(|s| s.lines.unsaved() > PRECIOUS) {
+            (self.active, self.leaving) = (i, Some(Leaving::Tab(self.tabs[i].id)));
+        } else {
+            self.close(i);
+        }
+    }
+
+    /// Lets the user save the rows of a stream as a file. Returns whether that is done.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_rows(&mut self, ctx: &egui::Context, i: usize) -> bool {
+        let tab = &mut self.tabs[i];
+        let (Some(stream), Body::Ready(doc)) = (&mut tab.stream, &tab.body) else { return false };
+        let t = crate::time::fields(Zone::Local.local(source::now()));
+        let name = stream.name.replace(['/', '\\', ':'], "_");
+        let name = format!("{name} {}-{:02}-{:02} {:02}-{:02}.csv", t.year, t.month, t.day, t.hour, t.min);
+        let dialog = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(name);
+        let Some(path) = dialog.save_file() else { return false };
+        // Looking up the offset for every row would take most of the time. It changes at a full quarter of an hour.
+        let mut known = (i64::MIN, 0);
+        let offset = |ns: i64| {
+            let quarter = ns.div_euclid(900 * SEC);
+            if known.0 != quarter {
+                known = (quarter, Zone::Local.offset(ns));
+            }
+            known.1
+        };
+        let file = std::fs::File::create(&path);
+        let saved = file.and_then(|f| stream.lines.save(&doc.table, &mut std::io::BufWriter::new(f), offset));
+        let text = match &saved {
+            Ok(()) => format!("Saved {}", path.display()),
+            Err(e) => format!("Could not save {}: {e}", path.display()),
+        };
+        self.toast = Some((text, ctx.input(|i| i.time) + 4.0));
+        saved.is_ok()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn save_rows(&mut self, _: &egui::Context, _: usize) -> bool {
+        false
+    }
+
+    /// Asks what to do with rows that would be lost.
+    fn leaving_dialog(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let precious = |t: &Tab| t.stream.as_ref().is_some_and(|s| s.lines.unsaved() > PRECIOUS);
+        // Nobody is there to answer a scripted run.
+        let asks = !cfg!(feature = "script") && self.tabs.iter().any(precious);
+        if asks && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.leaving = Some(Leaving::App);
+        }
+        let Some(leaving) = self.leaving else { return };
+        let of = |t: &Tab| precious(t) && (leaving == Leaving::App || leaving == Leaving::Tab(t.id));
+        let Some(i) = self.tabs.iter().position(of) else {
+            // All are saved.
+            self.leaving = None;
+            match leaving {
+                Leaving::App => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Leaving::Tab(id) => _ = self.tabs.iter().position(|t| t.id == id).map(|i| self.close(i)),
+            }
+            return;
+        };
+        let (name, rows) = (self.tabs[i].title(), self.tabs[i].doc().map_or(0, |d| d.table.rows));
+        let (mut save, mut discard, mut cancel) = (false, false, false);
+        let modal = dialog(ctx, "leaving").show(ctx, |ui| {
+            ui.set_width(380.0);
+            let head = format!("Save the rows of {name}?");
+            ui.label(RichText::new(head).font(layout::semibold(16.0)).color(theme.text));
+            ui.add_space(2.0);
+            ui.label(format!("{} rows have arrived and are in no file yet.", crate::axis::grouped(rows as f64, 0)));
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                save = ui.add(primary(theme, "Save …")).clicked();
+                discard = ui.add(Button::new("Discard").min_size(vec2(72.0, 28.0))).clicked();
+                cancel = ui.add(Button::new("Cancel").min_size(vec2(72.0, 28.0))).clicked();
+            });
+        });
+        if save {
+            self.save_rows(ctx, i);
+        } else if discard {
+            self.close(i);
+        } else if cancel || modal.should_close() {
+            self.leaving = None;
+        }
+    }
+
     fn close(&mut self, i: usize) {
         let _tab = self.tabs.remove(i);
         #[cfg(target_arch = "wasm32")]
@@ -571,6 +780,7 @@ impl App {
             };
         }
         self.follow_changes(ctx);
+        self.receive(ctx);
     }
 
     /// Reads files again that were written since, and keeps the view.
@@ -579,7 +789,7 @@ impl App {
         let mut arrived = Vec::new();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let how = tab.first_open();
-            if matches!(tab.body, Body::Loading(..)) {
+            if matches!(tab.body, Body::Loading(..)) || tab.stream.is_some() {
                 continue;
             }
             // The channels must not change under an open editor or a dragged name.
@@ -588,8 +798,29 @@ impl App {
                 continue;
             }
             let revision = if let Body::Ready(doc) = &tab.body { doc.revision } else { 0 };
+            let mut whole = false;
+            if let Some(rx) = &tab.tail {
+                let found = match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    found => found.ok(),
+                };
+                tab.tail = None;
+                if let (Some((stamp, Some((lines, end)))), Body::Ready(doc)) = (found, &mut tab.body) {
+                    tab.plots.land(doc);
+                    whole = !doc.append(&lines, end);
+                    tab.stamp = if whole { tab.stamp } else { stamp };
+                } else {
+                    whole = true;
+                }
+            }
             let Some((started, rx)) = &tab.next else {
-                if changed.contains(&tab.files()) {
+                let new = !whole && changed.contains(&tab.files());
+                if new
+                    && let Body::Ready(doc) = &tab.body
+                    && let Some(end) = &doc.end
+                {
+                    tab.tail = Some(read_tail(ctx, tab.path.clone(), end.clone()));
+                } else if new || whole {
                     let how = if let Body::Ready(d) = &tab.body { Open::Again(Box::new(d.arrangement())) } else { how };
                     tab.next = Some((revision, tab.load(ctx, how, false)));
                 }
@@ -635,17 +866,21 @@ impl App {
             self.arrive(i, stamp, docs);
         }
         self.load_more(ctx);
-        let idle = |t: &&Tab| t.source.is_none() && t.next.is_none() && !matches!(t.body, Body::Loading(..));
+        let idle =
+            |t: &&Tab| t.has_files() && t.next.is_none() && t.tail.is_none() && !matches!(t.body, Body::Loading(..));
         self.watch.set(self.tabs.iter().filter(idle).map(|t| (t.files(), t.stamp)).collect());
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.save_as.is_some() || self.show_controls || self.ask.is_some() {
+        let asking = self.ask.is_some() || self.connect.is_some() || self.leaving.is_some();
+        if self.save_as.is_some() || self.show_controls || asking {
             return;
         }
         let press = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
         if !WEB && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
             self.open_dialog(ctx, true);
+        } else if !WEB && press(Key::L) {
+            self.connect = Some(Connect::new(ctx, &self.settings.streams));
         } else if press(Key::O) {
             self.open_dialog(ctx, false);
         }
@@ -659,7 +894,7 @@ impl App {
             self.active = (self.active + 1) % count;
         }
         if press(Key::W) {
-            self.close(self.active);
+            self.leave(self.active);
         } else if !WEB && press(Key::R) {
             self.reload(ctx);
         } else if press(Key::Y) {
@@ -728,14 +963,17 @@ impl App {
             Body::Ready(d) => d.config.path.clone().map_or(Open::Matching, Open::Config),
             _ => tab.first_open(),
         };
+        if tab.stream.is_some() {
+            return tab.read_stream(&how);
+        }
         tab.body = Body::Loading(Instant::now(), tab.load(ctx, how, true));
-        (tab.plots, tab.next, tab.failing) = (PlotState::default(), None, false);
+        (tab.plots, tab.next, tab.tail, tab.failing) = (PlotState::default(), None, None, false);
     }
 
-    /// What the button in the bar opens. Without sources, there is nothing to choose.
+    /// What the button in the bar opens. In the browser, there is nothing to choose.
     fn open_menu(&mut self, ui: &mut Ui, theme: &Theme) {
         let ctx = ui.ctx().clone();
-        if self.sources.is_empty() {
+        if WEB {
             if ui.button("Open").on_hover_text(shortcut("O")).clicked() {
                 self.open_dialog(&ctx, false);
             }
@@ -746,6 +984,12 @@ impl App {
             ui.set_min_width(210.0);
             if ui.add(Button::new("Files …").shortcut_text(shortcut("O"))).clicked() {
                 self.open_dialog(&ctx, false);
+            }
+            if ui.add(Button::new("Live stream …").shortcut_text(shortcut("L"))).clicked() {
+                self.connect = Some(Connect::new(&ctx, &self.settings.streams));
+            }
+            if self.sources.is_empty() {
+                return;
             }
             ui.separator();
             heading(ui, theme, "Sources");
@@ -778,6 +1022,7 @@ impl App {
             let mut act = None;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.menus(ui, theme);
+                self.live_menu(ui, theme);
                 if let Some(Tab { body: Body::Ready(doc), source, next, .. }) = self.tabs.get(self.active) {
                     status(doc, source.is_some() && next.is_some(), ui, theme);
                 }
@@ -819,6 +1064,56 @@ impl App {
                 self.act(&ctx, act);
             }
         });
+    }
+
+    /// What a stream does, and what to do with it. Laid out from the right.
+    fn live_menu(&mut self, ui: &mut Ui, theme: &Theme) {
+        let ctx = ui.ctx().clone();
+        let Some(Tab { stream: Some(stream), body, plots, .. }) = self.tabs.get_mut(self.active) else { return };
+        let state = stream.state();
+        let (word, color, text) = match &state {
+            State::Open(text) => ("Live", theme.ink(theme::Ink::parse("green").unwrap()), text),
+            State::Waiting(text) => ("Waiting", theme.warning(), text),
+            State::Ended(text) => ("Ended", theme.overlay, text),
+        };
+        let mut save = false;
+        let menu = ui.menu_button(RichText::new(format!("● {word}")).color(color), |ui| {
+            ui.set_min_width(210.0);
+            ui.set_max_width(300.0);
+            let faint = |t: &str| egui::Label::new(RichText::new(t).size(12.0).color(theme.subtext)).wrap();
+            ui.add(faint(text));
+            let rate = stream.lines.rate(source::now());
+            if rate >= 1.0 {
+                ui.add(faint(&format!("{} rows per second", crate::axis::grouped(rate.round(), 0))));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            if let (n @ 1.., last) = &stream.lines.odd {
+                let lines = if *n == 1 { "line has".to_owned() } else { format!("{n} lines have") };
+                ui.add(faint(&format!("{lines} no values: {last}")));
+            }
+            ui.separator();
+            let ready = matches!(body, Body::Ready(_));
+            save = ui.add_enabled(ready, Button::new("Save the rows as CSV …")).clicked();
+            if matches!(state, State::Ended(_)) {
+                if stream.address != Address::Input && ui.button("Connect again").clicked() {
+                    stream.go_on(&ctx);
+                }
+            } else if ui.button("Stop").on_hover_text("Keeps the rows that have arrived").clicked() {
+                stream.stop();
+            }
+        });
+        menu.response.on_hover_text(text);
+        if let Body::Ready(doc) = body
+            && doc.x.as_ref().is_some_and(|x| x.sorted())
+            && !doc.follows()
+            && ui.button("Latest ⇥").on_hover_text("Go to the latest rows and follow them").clicked()
+        {
+            let (end, span) = (doc.full_view().1, doc.view.1 - doc.view.0);
+            plots::look_at(doc, plots, (end - span, end));
+        }
+        if save {
+            self.save_rows(&ctx, self.active);
+        }
     }
 
     fn tab_menu(&self, ui: &mut Ui, i: usize) -> Option<Act> {
@@ -943,9 +1238,13 @@ impl App {
                 doc.apply(c);
             } else {
                 let how = c.path.map_or(Open::Automatic, Open::Config);
-                tab.body = Body::Loading(Instant::now(), tab.load(ui.ctx(), how, false));
+                if tab.stream.is_some() {
+                    tab.read_stream(&how);
+                } else {
+                    tab.body = Body::Loading(Instant::now(), tab.load(ui.ctx(), how, false));
+                }
             }
-            (tab.plots, tab.next) = (PlotState::default(), None);
+            (tab.plots, tab.next, tab.tail) = (PlotState::default(), None, None);
         } else if reload {
             self.reload(&ui.ctx().clone());
         }
@@ -953,7 +1252,7 @@ impl App {
 
     fn save_dialog(&mut self, ctx: &egui::Context, theme: &Theme) {
         let Some(name) = &mut self.save_as else { return };
-        let Some(Tab { body: Body::Ready(doc), .. }) = self.tabs.get_mut(self.active) else { return };
+        let Some(Tab { body: Body::Ready(doc), stream, .. }) = self.tabs.get_mut(self.active) else { return };
         let mut done = false;
         let mut save = false;
         let mut found = false;
@@ -1002,6 +1301,10 @@ impl App {
         });
         if save && possible {
             let mut c = doc.to_config(name.trim());
+            // It opens the stream again from the start page.
+            if let Some(address) = stream.as_ref().map(|s| &s.address).filter(|a| **a != Address::Input) {
+                c.source.get_or_insert_with(|| SourceConfig { url: vec![address.to_string()], ..Default::default() });
+            }
             let text = match c.save(&target) {
                 Ok(()) => {
                     c.path = Some(target.clone());
@@ -1043,9 +1346,23 @@ impl App {
         }
     }
 
+    fn connect_dialog(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(connect) = &mut self.connect else { return };
+        let modal = dialog(ctx, "connect").show(ctx, |ui| connect.show(ui, theme, primary(theme, "Open")));
+        let closed = modal.should_close();
+        if closed || modal.inner.is_some() {
+            self.connect = None;
+        }
+        if let Some(connect::Answer::Open(address)) = modal.inner {
+            self.open_stream(ctx, address, None, None);
+        }
+    }
+
     fn overlays(&mut self, ctx: &egui::Context, theme: &Theme) {
         self.save_dialog(ctx, theme);
         self.source_dialog(ctx, theme);
+        self.connect_dialog(ctx, theme);
+        self.leaving_dialog(ctx, theme);
         if self.show_controls {
             let modal = dialog(ctx, "controls").show(ctx, |ui| {
                 ui.set_width(430.0);
@@ -1129,7 +1446,11 @@ impl App {
         let rows = files.len() as f32;
         let sources = self.sources.len() as f32;
         let height = if sources > 0.0 { 44.0 + sources * ROW } else { 0.0 };
-        let height = height + 260.0 + if rows > 0.0 { 44.0 + rows * ROW } else { 0.0 } + if WEB { 54.0 } else { 0.0 };
+        let height = height
+            + 260.0
+            + if WEB { 0.0 } else { 22.0 }
+            + if rows > 0.0 { 44.0 + rows * ROW } else { 0.0 }
+            + if WEB { 54.0 } else { 0.0 };
         ui.vertical_centered(|ui| {
             ui.add_space(((ui.available_height() - height) * 0.42).max(8.0));
             ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::Vec2::splat(LOGO as f32)));
@@ -1151,14 +1472,21 @@ impl App {
             if join.on_hover_text(hint).clicked() {
                 self.open_dialog(&ui.ctx().clone(), true);
             }
+            if !WEB {
+                let live = RichText::new("Live stream …").size(12.0).color(theme.subtext);
+                let live = ui.add(Button::new(live).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if live.on_hover_text("Plots what a serial port, TCP or UDP sends").clicked() {
+                    self.connect = Some(Connect::new(ui.ctx(), &self.settings.streams));
+                }
+            }
             if sources > 0.0 {
                 ui.add_space(26.0);
                 ui.label(RichText::new("Sources").font(medium(12.0)).color(theme.overlay));
                 ui.add_space(2.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for c in &self.sources {
-                    let server = c.source.as_ref().and_then(|s| source::origin(s.url.first()?)).unwrap_or_default();
-                    let server = server.split_once("://").map_or(server, |s| s.1);
+                    let url = c.source.as_ref().and_then(|s| s.url.first()).map_or("", String::as_str);
+                    let server = source::origin(url).and_then(|o| o.split_once("://")).map_or(url, |s| s.1);
                     if entry(ui, theme, ROW, &c.name, server) {
                         ask = Some(c.clone());
                     }
@@ -1350,6 +1678,18 @@ fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loade
     rx
 }
 
+/// Reads what was added to a file.
+fn read_tail(ctx: &egui::Context, path: PathBuf, end: End) -> Tail {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let stamp = crate::watch::stamp(std::slice::from_ref(&path));
+        let _ = tx.send((stamp, end.more(&path)));
+        ctx.request_repaint();
+    });
+    rx
+}
+
 fn is_mac() -> bool {
     #[cfg(target_arch = "wasm32")]
     return crate::web::is_mac();
@@ -1408,7 +1748,9 @@ fn status(doc: &Doc, loading: bool, ui: &mut Ui, theme: &Theme) {
             zone => format!("UTC{}", String::from(zone)),
         });
     }
-    parts.push(format!("loaded in {} ms", doc.load_time.as_millis()));
+    if !doc.live {
+        parts.push(format!("loaded in {} ms", doc.load_time.as_millis()));
+    }
     parts.extend(doc.remarks.iter().cloned());
     let faint = |t: String| egui::Label::new(RichText::new(t).size(12.0).color(theme.overlay));
     ui.add_space(8.0);
@@ -1491,6 +1833,7 @@ impl eframe::App for App {
                 Body::Loading(..) => {
                     ui.centered_and_justified(|ui| ui.add(egui::Spinner::new().size(28.0).color(theme.accent())));
                 }
+                Body::Waiting => tab.stream.iter().for_each(|s| s.show_waiting(ui, theme)),
                 Body::Failed(e) => (again, close) = failure(ui, theme, &tab_title, &place, e),
                 Body::Ready(doc) if doc.x.is_none() => names::choose_x(doc, ui, theme),
                 Body::Ready(doc) => plots::show(doc, &mut tab.plots, ui, &env, &mut column),

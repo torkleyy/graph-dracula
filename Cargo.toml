@@ -23,6 +23,8 @@ web-time = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = "0.18"
+# Without its default, which needs another library on Linux only to list the ports.
+serialport = { version = "4.10", default-features = false }
 sys-locale = "0.3.2"
 
 # For configs that load from a server. macOS and Windows bring the encryption along.

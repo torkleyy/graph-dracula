@@ -5,6 +5,7 @@ mod app;
 mod ask;
 mod axis;
 mod config;
+mod connect;
 mod doc;
 mod events;
 mod gpu;
@@ -18,6 +19,7 @@ mod report;
 #[cfg(feature = "script")]
 mod script;
 mod source;
+mod stream;
 mod theme;
 mod watch;
 #[cfg(target_arch = "wasm32")]
@@ -25,7 +27,7 @@ mod web;
 mod zone;
 
 // Everything that goes through all the rows, see engine/Cargo.toml. These read as if they were modules of the app.
-use engine::{csv, draw, expr, formats, join, par, series, time, timeline};
+use engine::{csv, draw, expr, formats, join, live, par, series, time, timeline};
 
 #[cfg(not(target_arch = "wasm32"))]
 use eframe::egui;
@@ -34,13 +36,20 @@ use std::{path::PathBuf, process::ExitCode};
 
 #[cfg(not(target_arch = "wasm32"))]
 const USAGE: &str = "\
-Usage: graph-dracula [--join] [--config FILE] [FILE or folder …]
+Usage: graph-dracula [--join] [--config FILE] [FILE, folder or live stream …]
 
   --join          show the files as one timeline, as is done with those in a folder
   --config FILE   use this config instead of choosing one by its [match] rules;
                   without files, load from the [source] that it names
   --version       print the version
-  --help          print this text";
+  --help          print this text
+
+Live streams, of which each line is a row:
+  tcp://HOST:PORT                     connect to a server
+  tcp://:PORT                         wait for connections
+  udp://:PORT                         wait for datagrams
+  serial:///dev/ttyUSB0?baud=115200   a serial port; on Windows serial://COM3
+  -                                   the standard input";
 
 /// Ends the app because of a wrong option.
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,7 +65,7 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> ExitCode {
-    let mut files = Vec::new();
+    let (mut files, mut streams) = (Vec::new(), Vec::new());
     let mut config = None;
     let mut join = false;
     let mut args = std::env::args_os().skip(1).peekable();
@@ -81,7 +90,11 @@ fn main() -> ExitCode {
                 None => return refuse("--config needs a file"),
             },
             Some(o) if o.starts_with("--") => return refuse(&format!("Unknown option {o}")),
-            _ => files.push(PathBuf::from(a)),
+            text => match text.and_then(stream::Address::parse) {
+                Some(Ok(address)) => streams.push(address),
+                Some(Err(e)) => return refuse(&e),
+                None => files.push(PathBuf::from(a)),
+            },
         }
     }
     let viewport = egui::ViewportBuilder::default()
@@ -92,7 +105,10 @@ fn main() -> ExitCode {
     #[cfg(feature = "script")]
     let viewport = viewport.with_active(false);
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
-    let app = Box::new(|cc: &eframe::CreationContext| Ok(Box::new(app::App::new(cc, files, config, join)) as Box<_>));
+    let app =
+        Box::new(
+            |cc: &eframe::CreationContext| Ok(Box::new(app::App::new(cc, files, streams, config, join)) as Box<_>),
+        );
     match eframe::run_native("Graph Dracula", options, app) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

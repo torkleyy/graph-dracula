@@ -17,6 +17,8 @@ use grid::Grid;
 use std::borrow::Cow;
 use unpack::Zip;
 
+pub(crate) use {json::fields, typed::decimals};
+
 /// The endings that are offered when choosing files. Those that more likely are tables come first.
 pub const ENDINGS: [&str; 20] = [
     "csv", "tsv", "parquet", "pq", "arrow", "feather", "ipc", "xlsx", "xlsm", "xls", "ods", "jsonl", "ndjson", "dat",
@@ -45,6 +47,11 @@ pub struct Part<'a> {
 }
 
 impl Part<'_> {
+    /// Whether the file itself is the text of the table.
+    pub fn is_plain(&self) -> bool {
+        matches!(&self.content, Content::Text(Cow::Borrowed(_)))
+    }
+
     pub fn load(&self, overrides: &Overrides) -> Result<Table, String> {
         let mut table = match &self.content {
             Content::Text(b) => csv::load(b, overrides),

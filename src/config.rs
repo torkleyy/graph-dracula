@@ -670,6 +670,9 @@ pub struct Settings {
     /// What was chosen last for the sources, by the name of their config.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, BTreeMap<String, String>>,
+    /// The addresses of live streams that were opened last, one of each kind.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<String>,
 }
 
 impl Settings {
@@ -687,6 +690,12 @@ impl Settings {
         crate::web::save_settings(&s);
         #[cfg(not(target_arch = "wasm32"))]
         let _ = fs::create_dir_all(dir()).and_then(|()| fs::write(dir().join("settings.toml"), s));
+    }
+
+    pub fn remember_stream(&mut self, address: &str) {
+        let kind = |a: &str| (a.split(':').next().map(str::to_owned), a.contains("://:"));
+        self.streams.retain(|s| kind(s) != kind(address));
+        self.streams.push(address.to_owned());
     }
 
     pub fn remember(&mut self, path: &Path) {

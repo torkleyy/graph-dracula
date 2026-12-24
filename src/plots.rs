@@ -665,7 +665,13 @@ fn act(doc: &mut Doc, st: &mut PlotState, ui: &Ui, rects: &[PlotRects], x_axis: 
     if factor != 1.0 {
         if moves_x {
             let at = unlerp((x_axis.left() as f64, x_axis.right() as f64), pos.x as f64);
-            doc.view = limit_x(doc, zoom(doc.view, at, factor));
+            let end = doc.full_view().1;
+            doc.view = if doc.live && x_sorted(doc) && doc.follows() {
+                // The latest rows stay in view, or it would no longer go along with them.
+                limit_x(doc, (end - (end - doc.view.0) * factor, end + (doc.view.1 - end) * factor))
+            } else {
+                limit_x(doc, zoom(doc.view, at, factor))
+            };
         }
         for (p, s) in y_axes.iter().filter(|_| moves_y) {
             let lines = rects_of(rects, *p).lines;

@@ -1,6 +1,6 @@
 # Licenses that cargo-about may choose for the notices in the release archives and on the website. All of them go with
 # the GPL.
-accepted = ["Apache-2.0", "MIT", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "ISC", "Zlib", "Unicode-3.0"]
+accepted = ["Apache-2.0", "MIT", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "ISC", "MPL-2.0", "Zlib", "Unicode-3.0"]
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
