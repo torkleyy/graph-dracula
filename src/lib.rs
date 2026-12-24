@@ -1,5 +1,4 @@
-//! Graph Dracula: a fast viewer for time series in CSV and other files.
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! Graph Dracula: a fast viewer for time series in CSV and other files. The program itself is in `start`.
 
 mod app;
 mod ask;
@@ -62,12 +61,12 @@ fn refuse(problem: &str) -> ExitCode {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn main() {
+pub fn main() {
     web::start();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     let (mut files, mut streams) = (Vec::new(), Vec::new());
     let mut config = None;
     let mut join = false;
@@ -107,7 +106,10 @@ fn main() -> ExitCode {
         .with_drag_and_drop(true);
     #[cfg(feature = "script")]
     let viewport = viewport.with_active(false);
-    let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
+    // The app brings its own way to them, see `theme::SystemFonts`.
+    let system_font_fallback = false;
+    let renderer = eframe::Renderer::Glow;
+    let options = eframe::NativeOptions { viewport, renderer, system_font_fallback, ..Default::default() };
     let app =
         Box::new(
             |cc: &eframe::CreationContext| Ok(Box::new(app::App::new(cc, files, streams, config, join)) as Box<_>),

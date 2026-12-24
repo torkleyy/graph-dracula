@@ -60,6 +60,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "app"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "eframe",
+ "egui_system_font_provider",
+ "engine",
+ "js-sys",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "rfd",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serialport",
+ "socket2",
+ "sys-locale",
+ "toml",
+ "ureq",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -489,7 +513,6 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "egui_glow",
- "egui_system_font_provider",
  "glow",
  "glutin",
  "glutin-winit",
@@ -998,23 +1021,7 @@ dependencies = [
 name = "graph-dracula"
 version = "0.2.0"
 dependencies = [
- "chrono",
- "eframe",
- "engine",
- "js-sys",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "rfd",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serialport",
- "socket2",
- "sys-locale",
- "toml",
- "ureq",
- "web-sys",
- "web-time",
+ "app",
 ]
 
 [[package]]

@@ -269,6 +269,19 @@ pub fn semibold(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name("semibold".into()))
 }
 
+/// Asks the system for a font with a character that ours lack. Finding out which fonts there are takes a good part of the
+/// time that the app needs to start, so it waits for the first such character.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct SystemFonts(std::sync::OnceLock<egui_system_font_provider::SystemFontProvider>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl egui::FontProvider for SystemFonts {
+    fn font_for(&self, request: &egui::FallbackRequest<'_>) -> Option<egui::FontInsert> {
+        self.0.get_or_init(Default::default).font_for(request)
+    }
+}
+
 /// Three weights of a subset of IBM Plex Sans. Its digits all have the same width.
 pub fn fonts() -> egui::FontDefinitions {
     let mut f = egui::FontDefinitions::empty();

@@ -1,0 +1,18 @@
+# The program. All of it is in the library ../src, which is optimised for size. The crate that is linked decides whether
+# the compiler still makes the loops of ../engine work on many values at once, so it has to be another one: see the release
+# profile in ../Cargo.toml.
+[package]
+name = "graph-dracula"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+script = ["app/script"]
+
+[dependencies]
+app = { path = ".." }
+
+[lints]
+workspace = true

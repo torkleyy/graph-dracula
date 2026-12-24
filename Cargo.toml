@@ -1,6 +1,7 @@
+# Everything but the start of the program, which is in `start` and has its name.
 [package]
-name = "graph-dracula"
-version = "0.2.0"
+name = "app"
+version.workspace = true
 edition = "2024"
 description = "Fast viewer for time series in CSV, Excel, Parquet and other files"
 license = "GPL-3.0-or-later"
@@ -12,7 +13,7 @@ publish = false
 script = []
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "system_fonts", "clipboard", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "clipboard", "wayland", "x11"] }
 # Only for the rules of the local time zone.
 chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
 engine = { path = "engine" }
@@ -22,6 +23,8 @@ toml = "1.2"
 web-time = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# What the `system_fonts` feature of eframe uses, but only once a font is needed.
+egui_system_font_provider = "0.38.1"
 rfd = "0.18"
 # Without its default, which needs another library on Linux only to list the ports.
 serialport = { version = "4.10", default-features = false }
@@ -47,10 +50,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = ["Blob", "BlobPropertyBag", "DedicatedWorkerGlobalScope", "Document", "Element", "Event", "File", "FileList", "FileReaderSync", "HtmlCanvasElement", "HtmlElement", "HtmlInputElement", "MediaQueryList", "MessageEvent", "Navigator", "Response", "Url", "Window", "Worker", "WorkerOptions", "WorkerType"] }
 
+[workspace.package]
+version = "0.2.0"
+
 [workspace]
-members = ["engine"]
-# Commands such as `cargo test` cover both.
-default-members = [".", "engine"]
+members = ["engine", "start"]
+# Commands such as `cargo test` cover all.
+default-members = [".", "engine", "start"]
 
 [lints]
 workspace = true
@@ -66,18 +72,23 @@ opt-level = 1
 opt-level = 2
 
 [profile.release]
-# For the interface. The engine, which goes through all the rows, is built for speed below.
-opt-level = "s"
+# With `lto`, this also goes for the last steps of all crates, such as to let the loops of the engine work on many values
+# at once. It is for `start` and `engine`.
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
 
+# The interface.
+[profile.release.package.app]
+opt-level = "s"
 # The dependencies only draw the interface; this saves another 0.5 MB over "s" and costs up to 0.1 ms per frame.
 [profile.release.package."*"]
 opt-level = "z"
-[profile.release.package.engine]
-opt-level = 3
+# Lays out texts and turns shapes into triangles, for each frame.
+[profile.release.package.epaint]
+opt-level = "s"
 # This unpacks files.
 [profile.release.package.zlib-rs]
 opt-level = 3
