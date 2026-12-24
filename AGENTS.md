@@ -8,6 +8,8 @@
 cargo test                                                  # includes the samples and the README config
 cargo fmt                                                   # CI checks the formatting
 cargo clippy --all-targets --features script                # must be free of warnings
+# The same as in CI, whose stable Rust has other lints. RUSTFLAGS= leaves out flags that only nightly knows.
+RUSTFLAGS= cargo +stable clippy --all-targets --features script --target-dir target/stable
 cargo build --release                                       # about 90 s; use the dev build for UI checks
 cargo check --target x86_64-pc-windows-gnu --target-dir target/win
 ```
