@@ -264,7 +264,7 @@ mod tests {
     fn growing_is_like_starting_over() {
         let value = |i: usize| match i {
             _ if i % 7 == 3 || (900..1000).contains(&i) => f64::NAN,
-            1500..1700 if i % 2 == 0 => f64::NAN,
+            1500..1700 if i.is_multiple_of(2) => f64::NAN,
             _ => (i * 7919 % 1000) as f64,
         };
         let all: Vec<f64> = (0..9000).map(value).collect();

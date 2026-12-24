@@ -1994,7 +1994,7 @@ mod tests {
         let line = |i: usize| {
             let status = [1, 3, 3, 9, 8][i / 700 % 5] | if i > 6000 { 32 } else { 0 };
             let mode = ["off", "heat", "cool"][i / 500 % 3];
-            let rare = if i % 10 == 0 { (i % 77).to_string() } else { String::new() };
+            let rare = if i.is_multiple_of(10) { (i % 77).to_string() } else { String::new() };
             format!("{:.1},{status},{mode},{rare}\n", (i as f64 / 50.0).sin() * 20.0)
         };
         let lines: Vec<String> = std::iter::once("temp,flags,mode,rare\n".into()).chain((0..8000).map(line)).collect();
