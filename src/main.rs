@@ -10,7 +10,6 @@ mod doc;
 mod events;
 mod gpu;
 mod icon;
-mod layout;
 mod limits;
 mod names;
 mod plots;

@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-const FIELD: f32 = 270.0;
+const FIELD: f32 = 300.0;
 const RATES: [u32; 11] =
     [9600, 19_200, 38_400, 57_600, 115_200, 230_400, 250_000, 460_800, 500_000, 921_600, 2_000_000];
 
@@ -97,8 +97,8 @@ impl Connect {
     }
 
     pub fn show(&mut self, ui: &mut Ui, theme: &Theme, open: Button) -> Option<Answer> {
-        ui.set_width(400.0);
-        ui.label(RichText::new("Live stream").font(crate::layout::semibold(16.0)).color(theme.text));
+        ui.set_width(430.0);
+        ui.label(RichText::new("Live stream").font(crate::theme::semibold(16.0)).color(theme.text));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let kinds = [
@@ -130,7 +130,7 @@ impl Connect {
                     ui.horizontal(|ui| {
                         let text = TextEdit::singleline(&mut self.baud).margin(vec2(8.0, 4.0));
                         ui.add(text.desired_width(FIELD - 90.0));
-                        ui.menu_button("Usual", |ui| {
+                        ui.menu_button("Common", |ui| {
                             for rate in RATES {
                                 if ui.button(rate.to_string()).clicked() {
                                     self.baud = rate.to_string();

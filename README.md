@@ -17,9 +17,11 @@ A small, fast viewer for time series in CSV, Excel, Parquet and other files. Run
 - **A list of events**: when each error, state or bit began and how long it lasted. A click goes there.
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
-- **Two layouts**: Tracks with names and values beside each plot, and Instrument with large readouts.
+- **Names and values next to the lines**: in a column beside the plots or, to make these wider, in a row above each.
+- **Live streams** from a serial port, TCP, UDP or another program. See [Live streams](#live-streams).
 - **Loads from servers, too**, if a config names an address that answers with CSV.
-- **Follows the file.** When it changes, the plots update and keep your zoom and arrangement.
+- **Follows the file.** When it changes, the plots update and keep your zoom and arrangement. If a text file only got
+  longer, just the new lines are read.
 - **Copies the view as an image**, ready to paste into a chat or a report.
 - **Catppuccin** themes: Latte, Frappé, Macchiato and Mocha, or following the system.
 
@@ -61,9 +63,11 @@ go by name. Rows with the same time become one, so it also works for devices tha
 | Any of these on an axis | Only that axis |
 | ⌘/Ctrl + O, W, R | Open, close, reload |
 | ⌘/Ctrl + Shift + O | Join files into one timeline |
+| ⌘/Ctrl + L | Open a live stream |
 | ⌘/Ctrl + S, C | Save the view as a config, copy it as an image |
 | ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
 | ⌘/Ctrl + E | List the events |
+| ⌘/Ctrl + B | Names beside or above the plots |
 | Ctrl + Tab | Next file, with Shift the previous one |
 | Right-click an axis | Type exact limits; ignore outliers; time zone and clock of the x axis |
 | Right-click a plot | Hide it |
@@ -77,8 +81,8 @@ Over time, scrolling and dragging move x only, so that the lines stay in view; z
 box. On curves, such as force over displacement, they move both. There, right drag and Shift +
 left drag zoom to a box as well; a flat or narrow one selects a range.
 
-**View** has the layouts and themes. Hidden channels and new formulas are under **+ more** below the names in
-Tracks, and under **Channels** in the top bar in Instrument.
+**View** has the themes. Hidden channels and new formulas are under **+ more** below the names or, if these stand
+above the plots, under **Channels** in the top bar.
 
 ## Formats
 
@@ -98,6 +102,36 @@ hidden sheets. `--join` and the menu of a tab put them on one timeline as well. 
 `motor.temp`. Lists and binary data in Parquet and Arrow files are left out, which a message says.
 
 Not supported are Brotli and LZO in Parquet files, binary Excel workbooks (`.xlsb`) and files with a password.
+
+## Live streams
+
+**Open › Live stream …** plots what a device or a program sends while it arrives. Or name it on the command line:
+
+| Address | Rows come from |
+| --- | --- |
+| `serial:///dev/ttyUSB0?baud=9600`, `serial://COM3` | a serial port, by default at 115200 baud |
+| `tcp://192.168.1.20:9000` | a server to connect to |
+| `tcp://:9000` | devices that connect to this port |
+| `udp://:9000` | datagrams to this port |
+| `-` | the standard input, as in `my-logger \| graph-dracula -` |
+
+Every line of text is a row. The app finds out which of these it is:
+
+```
+time,temp,hum                       CSV; the header is optional
+21.5,40
+temp:21.5,hum:40                    names and values, as for the plotter of the Arduino IDE
+{"motor": {"temp": 21.5}}           JSON, one object per line
+```
+
+The x axis is the time in the rows, if there is one with a date or that only rises, or else the time at which they
+arrived. The view goes along with the latest rows until you move away from them; **Latest** in the top bar goes back.
+Zooming keeps them in view.
+
+All rows stay in memory until you close the tab. **Live › Save the rows as CSV …** in the top bar writes them to a file.
+Lines without values, such as a greeting, are left out. A lost connection is opened again as soon as possible.
+
+Anyone in your network can send to a port that waits for TCP or UDP, as long as the tab is open.
 
 ## Configs
 
@@ -202,6 +236,22 @@ system = { url = "https://influx.example/query?db=plant&q=SHOW TAG VALUES WITH K
 - `latest` is an address that answers with the last row, for servers whose data does not reach until now.
 - `body` is sent along as a POST. `insecure = true` accepts any certificate, for servers that signed their own. Secrets
   are asked for anew then, as anyone could pose as the server.
+
+### Live streams with a config
+
+The `url` of a source may also be the address of a [live stream](#live-streams), which then has nothing else under
+`[source]`:
+
+```toml
+name = "Test bench"
+
+[source]
+url = "udp://:9000"
+
+[[channel]]
+column = "temp"
+unit = "°C"
+```
 
 ### Formulas
 

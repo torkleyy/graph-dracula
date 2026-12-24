@@ -656,11 +656,12 @@ pub struct Settings {
     pub theme: crate::theme::Choice,
     /// Keep the y axes fitted to the visible x range.
     pub fit_y: bool,
-    pub layout: crate::layout::Layout,
     /// Show the list of events.
     pub events: bool,
-    /// Width of the names in the layout with a column.
+    /// Width of the column with the names.
     pub names_width: Option<f32>,
+    /// The names stand above the plots instead of in a column.
+    pub names_folded: bool,
     /// Width and height of the window when it was closed.
     pub window: Option<[f32; 2]>,
     pub recent: Vec<PathBuf>,
@@ -715,8 +716,8 @@ mod tests {
 
     #[test]
     fn settings_of_older_versions_load() {
-        let s: Settings = toml::from_str("theme = \"mocha\"\nlayout = \"paper\"").unwrap();
-        assert!(s.theme == crate::theme::Choice::Mocha && s.layout == crate::layout::Layout::Tracks);
+        let s: Settings = toml::from_str("theme = \"mocha\"\nlayout = \"instrument\"").unwrap();
+        assert!(s.theme == crate::theme::Choice::Mocha && !s.names_folded);
     }
 
     #[test]

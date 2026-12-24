@@ -114,8 +114,10 @@ pub fn short(port: &str) -> &str {
 pub fn ports() -> Vec<(String, String)> {
     use serialport::SerialPortType::UsbPort;
     let mut all = serialport::available_ports().unwrap_or_default();
-    // On macOS, each port has a second name that waits for a modem to answer.
-    all.retain(|p| !p.port_name.starts_with("/dev/tty.") || !cfg!(target_os = "macos"));
+    // On macOS, each port has a second name that waits for a modem to answer, and some belong to the system.
+    const OWN: [&str; 3] = ["Bluetooth-Incoming-Port", "debug-console", "wlan-debug"];
+    let useful = |name: &str| !name.starts_with("/dev/tty.") && !OWN.contains(&short(name));
+    all.retain(|p| !cfg!(target_os = "macos") || useful(&p.port_name));
     all.sort_by_key(|p| (!matches!(p.port_type, UsbPort(_)), p.port_name.clone()));
     let what = |p: &serialport::SerialPortInfo| match &p.port_type {
         UsbPort(usb) => usb.product.clone().unwrap_or_else(|| "USB".into()),
@@ -504,7 +506,7 @@ impl Stream {
         };
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.34);
-            ui.label(RichText::new(&self.name).font(crate::layout::semibold(20.0)).color(theme.text));
+            ui.label(RichText::new(&self.name).font(crate::theme::semibold(20.0)).color(theme.text));
             ui.add_space(4.0);
             ui.colored_label(color, text);
             ui.colored_label(theme.subtext, hint);

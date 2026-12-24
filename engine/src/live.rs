@@ -48,6 +48,8 @@ pub struct Lines {
     head: Vec<Vec<u8>>,
     /// The separator and number of columns, and the decimal separator if there is only one column, of numbers.
     shape: Option<(u8, usize, Option<u8>)>,
+    /// There are numbers, but no line has said yet what they are.
+    unnamed: bool,
     /// The bytes and lines that the table has.
     read: (usize, usize),
     anew: bool,
@@ -72,6 +74,7 @@ impl Default for Lines {
             columns: HashMap::new(),
             head: Vec::new(),
             shape: None,
+            unnamed: false,
             read: (0, 0),
             anew: true,
             look: 0,
@@ -140,7 +143,8 @@ impl Lines {
         self.names.clear();
         self.columns.clear();
         self.head.clear();
-        (self.shape, self.read, self.anew, self.saved) = (None, (0, 0), true, 0);
+        (self.shape, self.unnamed) = (None, false);
+        (self.read, self.anew, self.saved) = ((0, 0), true, 0);
     }
 
     fn leave_out(&mut self, line: &[u8]) {
@@ -192,6 +196,17 @@ impl Lines {
         if odd {
             return self.leave_out(line);
         }
+        if let Some((delimiter, columns, _)) = self.shape
+            && self.unnamed
+            && is_header(line, delimiter, columns)
+        {
+            // The device was running already. Now it has started again, and says what it sends.
+            self.text.splice(0..0, [line, b"\n"].concat());
+            self.received.insert(0, self.received[0]);
+            self.saved += (self.saved > 0) as usize;
+            (self.unnamed, self.anew) = (false, true);
+            return;
+        }
         self.text.extend_from_slice(line);
         self.text.push(b'\n');
         self.received.push(at);
@@ -224,6 +239,8 @@ impl Lines {
             let number = matches!(t.columns[..], [Column { data: Data::Number(_), .. }]).then_some(f.decimal);
             (f.delimiter, t.columns.len(), number)
         });
+        let numbers = t.columns.iter().any(|c| matches!(c.data, Data::Number(_)));
+        self.unnamed = numbers && self.how.header.is_none() && t.format.as_ref().is_some_and(|f| !f.header);
         (self.read, self.anew) = ((self.text.len(), lines), false);
         self.look = if t.rows < SETTLED { t.rows * 2 } else { usize::MAX };
         let taken = |n: &str| t.columns.iter().any(|c| c.name == n);
@@ -254,7 +271,9 @@ impl Lines {
     pub fn rate(&self, now: i64) -> f64 {
         const SPAN: i64 = 3;
         let from = self.received.partition_point(|t| *t < now - SPAN * SEC);
-        (self.received.len() - from) as f64 / SPAN as f64
+        // It may have begun only just now.
+        let since = self.received.first().map_or(0, |t| now - t).clamp(SEC, SPAN * SEC);
+        (self.received.len() - from) as f64 * SEC as f64 / since as f64
     }
 
     /// How long rows have been arriving that were not saved.
@@ -338,6 +357,12 @@ fn is_row(line: &[u8]) -> bool {
         all += 1;
     }
     typed > 0 && typed * 2 >= all
+}
+
+/// Whether a line has a name for each column.
+fn is_header(line: &[u8], delimiter: u8, columns: usize) -> bool {
+    let is_name = |c: &[u8]| !c.trim_ascii().is_empty() && !is_typed(c, b'.') && !is_typed(c, b',');
+    delimiter != b' ' && line.split(|b| *b == delimiter).filter(|c| is_name(c)).count() == columns
 }
 
 /// Whether a line has values, and not only names or a message.
@@ -450,6 +475,28 @@ mod tests {
         let (l, t) = fed(&format!("{start}10,1\n20,2\nlow memory\n30,3\n{start}10,4\n# note\n20,5"));
         assert_eq!((names(&t), numbers(&t, 1).len()), (vec!["ms", "temp", "Received"], 5));
         assert_eq!(l.odd, (1, "low memory".to_owned()));
+    }
+
+    #[test]
+    fn a_header_that_comes_late() {
+        let (l, t) = fed("10,1,on\n20,2,off\n30,3,on\nBooting\nms,temp,fan\n10,4,on\n20,5,off");
+        assert_eq!((names(&t), t.rows), (vec!["ms", "temp", "fan", "Received"], 5));
+        assert_eq!((numbers(&t, 1)[3], l.odd.0), (Some(4.0), 1));
+        let Data::Time { ns, .. } = &t.columns[3].data else { panic!() };
+        assert_eq!(**ns, [SEC, 2 * SEC, 3 * SEC, 6 * SEC, 7 * SEC]);
+        // An empty cell is no name.
+        assert_eq!(fed("1,on\n2,off\n,off\n3,off").1.rows, 4);
+    }
+
+    #[test]
+    fn rows_per_second() {
+        let mut l = Lines::default();
+        (0..500).for_each(|i| l.push(i * SEC / 100, b"1"));
+        assert!((l.rate(5 * SEC) - 100.0).abs() < 1.0);
+        assert_eq!(l.rate(60 * SEC), 0.0);
+        let mut l = Lines::default();
+        (0..150).for_each(|i| l.push(i * SEC / 100, b"1"));
+        assert!((l.rate(SEC * 3 / 2) - 100.0).abs() < 1.0);
     }
 
     #[test]

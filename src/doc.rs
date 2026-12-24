@@ -1956,6 +1956,8 @@ mod tests {
         let c = examples.next().unwrap();
         assert_eq!((c.plots.len(), c.channels.len(), c.lookups.len()), (1, 4, 1));
         assert_eq!(examples.next().unwrap().source.unwrap().choices.len(), 1);
+        let live = crate::source::stream(&examples.next().unwrap().source.unwrap());
+        assert_eq!(live, Some(Ok(crate::stream::Address::Udp(9000))));
     }
 
     fn find<'a>(d: &'a Doc, name: &str) -> &'a Channel {
