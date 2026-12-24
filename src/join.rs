@@ -236,7 +236,8 @@ fn merge(axes: &[Axis], ranges: Vec<Option<(i64, i64)>>) -> (Vec<Place>, usize) 
         all.extend(ns.iter().enumerate().map(|(row, t)| (*t, k as u32, row as u32)));
         places.push(Place { rows: vec![0; ns.len()], shift: 0.0, range });
     }
-    all.sort_unstable();
+    // The rows of each file mostly are in order already, which only the stable sort makes use of.
+    all.sort();
     let mut next = 0;
     for same in all.chunk_by(|a, b| a.0 == b.0) {
         // A file may have several rows with the same time, which stay apart.

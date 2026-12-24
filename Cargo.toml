@@ -51,14 +51,16 @@ opt-level = 1
 opt-level = 2
 
 [profile.release]
+# Most of the code is the interface. This saves 0.8 MB over 3, for 10 to 20 % more work while loading and zooming.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
 
-# The dependencies only draw the interface; this saves 1 MB and costs no measurable time.
+# The dependencies only draw the interface; this saves another 0.5 MB over "s" and costs up to 0.1 ms per frame.
 [profile.release.package."*"]
-opt-level = "s"
+opt-level = "z"
 # Except for these, which unpack files.
 [profile.release.package.miniz_oxide]
 opt-level = 3

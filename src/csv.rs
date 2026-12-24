@@ -145,6 +145,7 @@ struct Reader<'a> {
     delimiter: u8,
 }
 
+#[inline(always)]
 fn trim(mut b: &[u8]) -> &[u8] {
     while let [b' ' | b'\r' | b'\t', rest @ ..] = b {
         b = rest;

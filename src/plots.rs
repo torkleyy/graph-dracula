@@ -235,7 +235,7 @@ pub fn free_y(doc: &mut Doc, st: &mut PlotState) {
 }
 
 /// Fits the y axes that the user did not move, and plays the animation after a jump.
-fn settle_views(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, width: u32) {
+fn settle_views(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env) {
     let now = ui.input(|i| i.time);
     if let Some(from) = st.jump.take() {
         let to = View::of(doc);
@@ -255,13 +255,9 @@ fn settle_views(doc: &mut Doc, st: &mut PlotState, ui: &Ui, env: &Env, width: u3
         doc.view = mix(g.from.x, g.to.x);
     }
     let Some(x) = &doc.x else { return };
-    let sorted = x.sorted;
     // Fits to where the glide ends, or the scale would move twice.
     let end = st.glide.as_ref().map_or(doc.view, |g| g.to.x);
-    let rows = (env.fit_y && sorted).then(|| {
-        let map = XMap::new(&x.values, end, width, sorted);
-        (map.first, map.last)
-    });
+    let rows = (env.fit_y && x.sorted()).then(|| draw::rows_in(&x.values, end));
     for p in 0..doc.plots.len() {
         for side in [Side::Left, Side::Right] {
             let k = side as usize;
@@ -322,10 +318,10 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let hover = interact(doc, st, ui, env.theme, &rects, x_axis).filter(|_| !env.clean);
 
     let width = ((x1 - x0) * ppp).round() as u32;
-    settle_views(doc, st, ui, env, width);
+    settle_views(doc, st, ui, env);
     let Some(x) = &doc.x else { return };
-    let values = x.values.clone();
-    let map = XMap::new(&values, doc.view, width, x.sorted);
+    let (values, curve) = (x.values.clone(), x.curve.clone());
+    let map = XMap::new(&values, doc.view, width, curve.as_deref());
 
     let cursor = hover.filter(|(t, _)| !matches!(t, Target::Y(..)));
     st.row = cursor.and_then(|(_, pos)| nearest_row(doc, &map, &rects, pos, x0, ppp));
@@ -427,7 +423,7 @@ fn paint_cards(ui: &Ui, env: &Env, m: &Metrics, rects: &[PlotRects], panel: Rect
 }
 
 fn x_sorted(doc: &Doc) -> bool {
-    doc.x.as_ref().is_some_and(|x| x.sorted)
+    doc.x.as_ref().is_some_and(XAxis::sorted)
 }
 
 fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, m: &Metrics, snap: impl Fn(f32) -> f32) -> Vec<PlotRects> {
@@ -705,9 +701,7 @@ impl ZoomBox {
 /// The sample next to the pointer. On curves (unsorted x) distance counts in both directions.
 fn nearest_row(doc: &Doc, map: &XMap, rects: &[PlotRects], pos: Pos2, x0: f32, ppp: f32) -> Option<usize> {
     let px = ((pos.x - x0) * ppp) as f64;
-    if x_sorted(doc) {
-        return map.nearest(px);
-    }
+    let Some(curve) = map.curve else { return map.nearest(px) };
     let r = rects.iter().find(|r| r.lines.contains(pos))?;
     let p = r.plot;
     let mut best = (f64::INFINITY, None);
@@ -716,10 +710,18 @@ fn nearest_row(doc: &Doc, map: &XMap, rects: &[PlotRects], pos: Pos2, x0: f32, p
         let view = doc.plots[p].axes[c.side as usize].view;
         let scale = r.lines.height() as f64 / (view.1 - view.0);
         let dy = (pos.y - r.lines.top()) as f64;
-        for (i, v) in cache.series.values.iter().enumerate() {
-            let d = ((map.px(map.x[i]) - px) / ppp as f64).hypot((view.1 - v) * scale - dy);
-            if d < best.0 {
-                best = (d, Some(i));
+        let away = |x: f64, y: f64| ((map.px(x) - px) / ppp as f64, (view.1 - y) * scale - dy);
+        for ((rows, xs), (_, ys)) in curve.blocks().zip(cache.series.blocks()) {
+            // No row of a block is closer than the box around it.
+            let ((left, top), (right, bottom)) = (away(xs.0, ys.1), away(xs.1, ys.0));
+            if left.max(-right).max(0.0).hypot(top.max(-bottom).max(0.0)) >= best.0 {
+                continue;
+            }
+            for i in rows {
+                let (dx, dy) = away(map.x[i], cache.series.values[i]);
+                if dx.hypot(dy) < best.0 {
+                    best = (dx.hypot(dy), Some(i));
+                }
             }
         }
     }
@@ -983,11 +985,8 @@ fn build_scene(
         let from = scene.points.len();
         draw::line(&mut scene.points, map, &cache.series, view, line_height as f64, c.style == Style::Step);
         let half_width = m.half_width * if focus == Some(i) { 1.4 } else { 1.0 } * ppp;
-        let strength = if doc.x.as_ref().is_some_and(|x| x.sorted) {
-            draw::fade(&mut scene.points[from..], map.width, 2.0 * half_width, ppp)
-        } else {
-            1.0
-        };
+        let strength =
+            if x_sorted(doc) { draw::fade(&mut scene.points[from..], map.width, 2.0 * half_width, ppp) } else { 1.0 };
         let points = from..scene.points.len();
         if !m.column && x_sorted(doc) {
             let [r, g, b, a] = color;
@@ -1214,7 +1213,7 @@ fn paint_cursor(doc: &Doc, st: &PlotState, ui: &Ui, env: &Env, rects: &[PlotRect
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::Config, csv, theme::Choice};
+    use crate::{config::Config, csv, series::Series, theme::Choice};
     use egui::{Event, Modifiers, PointerButton, RawInput};
 
     /// A window without a screen.
@@ -1382,7 +1381,8 @@ mod tests {
             [((100.0, 100.0), (true, true)), ((100.0, 3.0), (true, false)), ((3.0, 100.0), (false, true))]
         {
             let mut r = Rig::new();
-            r.doc.x.as_mut().unwrap().sorted = false;
+            let x = r.doc.x.as_mut().unwrap();
+            x.curve = Some(Arc::new(Series::new(x.values.clone())));
             assert_eq!(drag(&mut r, PointerButton::Secondary, Modifiers::NONE, by.into()), zooms, "{by:?}");
         }
     }

@@ -1,7 +1,7 @@
 //! Values of one channel plus a min/max pyramid, so that both drawing and
 //! auto-ranging cost O(pixels) instead of O(rows).
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 const BLOCK: usize = 32;
 const FANOUT: usize = 16;
@@ -36,14 +36,14 @@ impl Series {
             levels.push(next);
         }
         let range = join(levels.last().unwrap());
-        let (mut valid, mut alone) = (0usize, 0usize);
-        let mut before = false;
-        for (i, v) in values.iter().enumerate() {
-            let ok = !v.is_nan();
-            let after = values.get(i + 1).is_some_and(|v| !v.is_nan());
-            valid += ok as usize;
-            alone += (ok && !before && !after) as usize;
-            before = ok;
+        let valid = values.iter().filter(|v| !v.is_nan()).count();
+        let mut alone = 0;
+        if valid < values.len() {
+            let empty = |i: usize| values.get(i).is_none_or(|v| v.is_nan());
+            let edges =
+                [0, values.len() - 1].into_iter().filter(|i| !empty(*i) && empty(i.wrapping_sub(1)) && empty(i + 1));
+            let inner = values.windows(3).filter(|w| !w[1].is_nan() & w[0].is_nan() & w[2].is_nan());
+            alone = inner.count() + edges.count();
         }
         Self { sparse: valid > 1 && alone * 2 > valid, values, levels, range }
     }
@@ -68,6 +68,42 @@ impl Series {
             (a, b) = (up_a, up_b);
         }
         out
+    }
+
+    /// Short stretches of rows, each with its lowest and highest finite value, or `(inf, -inf)`.
+    pub fn blocks(&self) -> impl Iterator<Item = (Range<usize>, MinMax)> {
+        let rows = |b: usize| b * BLOCK..((b + 1) * BLOCK).min(self.values.len());
+        self.levels[0].iter().enumerate().map(move |(b, range)| (rows(b), *range))
+    }
+
+    /// The first row in `rows` with a finite value. Blocks without one are skipped at once.
+    pub fn first_finite(&self, rows: Range<usize>) -> Option<usize> {
+        let mut i = rows.start;
+        while i < rows.end {
+            if i.is_multiple_of(BLOCK) && self.levels[0][i / BLOCK] == EMPTY {
+                i += BLOCK;
+            } else if self.values[i].is_finite() {
+                return Some(i);
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
+
+    /// The last row in `rows` with a finite value.
+    pub fn last_finite(&self, rows: Range<usize>) -> Option<usize> {
+        let mut end = rows.end;
+        while end > rows.start {
+            if end.is_multiple_of(BLOCK) && self.levels[0][end / BLOCK - 1] == EMPTY {
+                end -= BLOCK;
+            } else if self.values[end - 1].is_finite() {
+                return Some(end - 1);
+            } else {
+                end -= 1;
+            }
+        }
+        None
     }
 
     /// Like `min_max`, but without values that are far away from nearly all others.
@@ -100,6 +136,14 @@ impl Series {
     pub fn held(&self, i: usize) -> Option<usize> {
         let first = if self.sparse { i.saturating_sub(99_999) } else { i };
         (first..(i + 1).min(self.values.len())).rev().find(|i| !self.values[*i].is_nan())
+    }
+}
+
+#[cfg(test)]
+impl Series {
+    /// Makes every block look as if it could have any value.
+    pub fn forget_blocks(&mut self) {
+        self.levels[0].fill((-1e9, 1e9));
     }
 }
 
@@ -169,6 +213,20 @@ mod tests {
             let (lo, hi) = (a.min(b), a.max(b));
             let want = fold(&values[lo.min(20_011)..hi.min(20_011)]);
             assert_eq!(s.min_max(lo, hi), want, "{lo}..{hi}");
+        }
+    }
+
+    #[test]
+    fn finds_the_values_between_empty_cells() {
+        let mut values = vec![f64::NAN; 1000];
+        (values[70], values[71], values[500], values[999]) = (1.0, 2.0, f64::INFINITY, 3.0);
+        let s = Series::new(Arc::new(values.clone()));
+        for lo in 0..=1000 {
+            for hi in (lo..=1000).step_by(7).chain([1000]) {
+                let first = (lo..hi).find(|i| values[*i].is_finite());
+                let last = (lo..hi).rev().find(|i| values[*i].is_finite());
+                assert_eq!((s.first_finite(lo..hi), s.last_finite(lo..hi)), (first, last), "{lo}..{hi}");
+            }
         }
     }
 
