@@ -1235,7 +1235,7 @@ impl App {
                     if ui.add(fit).on_hover_text(what).clicked() {
                         self.toggle_fit();
                     }
-                    ui.menu_button("Names", |ui| {
+                    theme::menu(ui, "Names", |ui| {
                         ui.set_min_width(190.0);
                         let now = self.settings.place(self.narrow);
                         for (place, name) in [
