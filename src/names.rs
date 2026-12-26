@@ -1,4 +1,4 @@
-//! The names of the channels: in a column next to the plots or, if that is folded, above them. A swatch
+//! The names of the channels: in a column next to the plots or, if that is folded, above or in them. A swatch
 //! shows or hides its channel, a click on a name opens the editor, and dragging a name moves the
 //! channel to another plot.
 
@@ -7,7 +7,7 @@ use crate::{
     config::{BitDetails, Side, Style, Text},
     doc::{Channel, Doc, Source, Use},
     expr,
-    plots::{PlotRects, PlotState, describe_at},
+    plots::{PlotRects, PlotState, describe, describe_at},
     theme::{ACCENTS, Ink, Theme, medium, semibold},
     timeline::XSource,
 };
@@ -408,6 +408,113 @@ pub fn readouts(
             medium(13.0),
             theme.overlay,
         );
+    }
+}
+
+// ---------------------------------------------------------------- the legend
+
+/// Room that a value of a line needs, whichever it is.
+pub fn value_width(doc: &Doc, ui: &Ui, c: &Channel, font: &FontId) -> f32 {
+    let Some(cache) = c.shown().filter(|_| c.style.on_axis()) else { return 0.0 };
+    let (lo, hi) = cache.series.range;
+    let ends = [lo, hi].into_iter().filter(|v| v.is_finite());
+    let width = |v| ui.painter().layout_no_wrap(describe(doc, c, v), font.clone(), Color32::WHITE).size().x;
+    ends.map(width).fold(0.0, f32::max)
+}
+
+pub struct Values {
+    /// Whether they stand next to the names.
+    pub shown: bool,
+    /// The row to show while the pointer is elsewhere.
+    pub rest: Option<usize>,
+}
+
+/// Names in the upper corners of the plot, on the side of their axis. A picture leaves out what is hidden, and so does a
+/// plot without the room for it.
+#[allow(clippy::too_many_arguments)]
+pub fn legend(
+    doc: &mut Doc,
+    st: &mut PlotState,
+    ui: &Ui,
+    theme: &Theme,
+    p: usize,
+    r: &PlotRects,
+    values: Values,
+    picture: bool,
+) {
+    const VALUE: f32 = 160.0;
+    let row_height = if st.names.touch { 26.0 } else { 19.0 };
+    let room = ((r.lines.height() - 24.0) / row_height) as usize;
+    if room == 0 {
+        return;
+    }
+    let painter = ui.painter().clone();
+    let font = medium(12.0);
+    let color = if st.row.is_some() { theme.text } else { theme.overlay };
+    let row = st.row.or(values.rest).filter(|_| values.shown);
+    let list = |side: Side, row: Option<usize>| {
+        let mut members = lines_on(doc, p, side);
+        if picture || members.len() > room {
+            members.retain(|i| doc.channels[*i].visible);
+        }
+        let missing = if members.len() > room { members.len() + 1 - room } else { 0 };
+        members.truncate(members.len() - missing);
+        let (mut widest, mut value_room) = (40.0f32, 0.0f32);
+        let mut texts = Vec::new();
+        for i in members {
+            let c = &doc.channels[i];
+            let ink = if !c.visible { theme.overlay } else { theme.text };
+            let name = cut(ui, c.name.clone(), FontId::proportional(12.0), ink, r.lines.width() * 0.25);
+            let row = row.filter(|_| c.shown().is_some());
+            let value = row.map(|row| cut(ui, describe_at(doc, c, Some(row)), font.clone(), color, VALUE));
+            if let Some(value) = &value {
+                value_room = value_room.max(value.size().x + 14.0);
+                value_room = value_room.max(value_width(doc, ui, c, &font).min(VALUE) + 14.0);
+            }
+            widest = widest.max(name.size().x);
+            texts.push((i, name, ink, value));
+        }
+        let lines = texts.len() + missing.min(1);
+        let size = vec2((widest + value_room + 36.0).ceil(), row_height * lines as f32 + 8.0);
+        (texts, missing, size)
+    };
+    let sides = [Side::Left, Side::Right];
+    let mut cards = sides.map(|side| list(side, row));
+    let taken: f32 = cards.iter().filter(|c| !c.0.is_empty()).map(|c| c.2.x + 8.0).sum();
+    if taken + 8.0 > r.lines.width() {
+        // The names alone always fit next to each other.
+        cards = sides.map(|side| list(side, None));
+    }
+    for (side, (texts, missing, size)) in sides.into_iter().zip(cards).filter(|(_, c)| !c.0.is_empty()) {
+        let left = match side {
+            Side::Left => r.lines.left() + 8.0,
+            Side::Right => r.lines.right() - 8.0 - size.x,
+        };
+        let card = Rect::from_min_size(pos2(left, r.lines.top() + 8.0), size);
+        // The lines still shimmer through.
+        painter.rect(card, 7.0, theme.plot().gamma_multiply(0.88), Stroke::new(1.0, theme.edge()), StrokeKind::Inside);
+        let line = |n: usize| {
+            let at = card.min + vec2(4.0, 4.0 + row_height * n as f32);
+            Rect::from_min_size(at, vec2(size.x - 8.0, row_height))
+        };
+        let end = line(texts.len()).left_center() + vec2(20.0, 0.0);
+        for (n, (i, name, ink, value)) in texts.into_iter().enumerate() {
+            let row = line(n);
+            let at = pos2(row.left() + 9.0, row.center().y);
+            if react(doc, st, ui, row, Some(at), ("legend", i), i) || st.near == Some(i) {
+                painter.rect_filled(row, 5.0, theme.edge().gamma_multiply(0.7));
+            }
+            let c = &doc.channels[i];
+            swatch(ui, theme, c, at, 8.0, st.names.fresh == Some(i) && c.is_blank());
+            painter.galley(pos2(row.left() + 20.0, at.y - name.size().y / 2.0), name, ink);
+            if let Some(value) = value {
+                painter.galley(pos2(row.right() - 7.0 - value.size().x, at.y - value.size().y / 2.0), value, color);
+            }
+        }
+        if missing > 0 {
+            let text = format!("+ {missing} more");
+            painter.text(end, Align2::LEFT_CENTER, text, FontId::proportional(12.0), theme.overlay);
+        }
     }
 }
 

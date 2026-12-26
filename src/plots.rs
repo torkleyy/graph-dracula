@@ -1,5 +1,6 @@
 //! The stacked plots: layout, pan and zoom, painting and the cursor readout.
 
+mod tooltip;
 mod touch;
 
 use crate::{
@@ -153,6 +154,10 @@ pub struct Env<'a> {
     pub fit_y: bool,
     /// The names stand above the plots instead of in a column.
     pub folded: bool,
+    /// Then they stand in the plots as a legend.
+    pub legend: bool,
+    /// The values stand next to the pointer, too.
+    pub tooltip: bool,
     /// The last input came from a finger, which cannot hover and needs more room.
     pub touch: bool,
     /// The names of lanes stand above these, too, as there is no room beside them.
@@ -384,7 +389,8 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let x1 = snap(full.right() - if has_right { right } else { MARGIN }).max(x0 + 40.0);
     let strip = if has_events { STRIP } else { 0.0 };
     let panel = full.with_min_x(full.left() + names);
-    let fit = Fit { folded: env.folded, compact: env.compact, touch: env.touch, strip };
+    let legend = env.folded && env.legend;
+    let fit = Fit { folded: env.folded, legend, compact: env.compact, touch: env.touch, strip };
     let rects = arrange(doc, panel, x0, x1, fit, snap);
     let x_axis = Rect::from_min_max(pos2(x0, full.bottom() - X_AXIS), pos2(x1, full.bottom()));
     // What does not fit is scrolled, above the x axis.
@@ -461,18 +467,29 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     // Names come after the plots, since they react to the pointer first.
     let rest = x_sorted(doc).then(|| map.nearest(map.width)).flatten();
     let resting = rest.filter(|_| !env.clean);
+    let next = |ui: &Ui| ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0);
+    let first = next(inner);
     for r in &rects {
         let p = r.plot;
+        if legend {
+            let values = names::Values { shown: !env.tooltip, rest: resting };
+            names::legend(doc, st, inner, env.theme, p, r, values, env.clean);
+        }
         if env.compact {
-            names::grid(doc, st, inner, env.theme, p, r, resting);
+            if !legend {
+                names::grid(doc, st, inner, env.theme, p, r, resting);
+            }
             names::captions(doc, st, inner, env.theme, r, CAPTION, resting);
         } else if env.folded {
-            names::readouts(doc, st, inner, env.theme, p, r, resting);
+            if !legend {
+                names::readouts(doc, st, inner, env.theme, p, r, resting);
+            }
         } else {
             let x = egui::Rangef::new(full.left(), full.left() + names - 10.0);
             names::track(doc, st, inner, env.theme, p, r, x, resting);
         }
     }
+    let legends = if legend { first..next(inner) } else { 0..0 };
     if !env.folded && !env.clean {
         let foot = Rect::from_min_size(pos2(full.left(), full.bottom() - 40.0), vec2(names - 10.0, 40.0));
         names::foot(doc, st, ui, env.theme, foot, rest);
@@ -501,11 +518,29 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     let unchanged = shown.eq(rects.iter().map(|r| r.plot));
     let on_plot = matches!(hover, Some((Target::Plot(_), _))) || env.touch;
     if on_plot && st.zoom_box.is_none() && unchanged {
-        let pill = paint_cursor(doc, st, ui, inner, env, &rects, &map, ppp, x_axis, full);
+        // It would be in the way of whatever the pointer does there.
+        let busy = !st.names.is_idle() || egui::Popup::is_any_open(ui.ctx()) || ui.input(|i| i.pointer.any_down());
+        let told = hover.filter(|_| env.tooltip && !busy);
+        let told = told.and_then(|(t, pos)| if let Target::Plot(p) = t { Some((p, pos)) } else { None });
+        let pill = paint_cursor(doc, st, ui, inner, env, &rects, &map, ppp, x_axis, full, told.map(|t| t.0));
+        if let Some((p, pos)) = told {
+            tooltip::paint(doc, st, ui, env, p, pos, x_axis.top());
+        }
         if let Some(pill) = pill.filter(|_| env.touch) {
             touch::drag_cursor(st, ui, &map, x0, pill);
         }
     }
+    // The legends stand above the line at the pointer.
+    ui.ctx().graphics_mut(|g| {
+        let all = g.entry(ui.layer_id());
+        for i in legends {
+            let mut moved = None;
+            all.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                moved = Some((s.clip_rect, std::mem::replace(&mut s.shape, egui::Shape::Noop)));
+            });
+            moved.into_iter().for_each(|(clip, shape)| _ = all.add(clip, shape));
+        }
+    });
     if st.touch.over > 0.0 && !env.clean {
         // How much there is above and below.
         let track = inner.clip_rect().shrink2(vec2(0.0, 8.0));
@@ -550,6 +585,7 @@ fn x_sorted(doc: &Doc) -> bool {
 #[derive(Clone, Copy, Default)]
 struct Fit {
     folded: bool,
+    legend: bool,
     compact: bool,
     /// They may get higher than what is there.
     touch: bool,
@@ -558,7 +594,7 @@ struct Fit {
 }
 
 fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, fit: Fit, snap: impl Fn(f32) -> f32) -> Vec<PlotRects> {
-    let Fit { folded, compact, touch, strip } = fit;
+    let Fit { folded, legend, compact, touch, strip } = fit;
     let lanes: Vec<Vec<(usize, usize)>> = (0..doc.plots.len())
         .map(|p| {
             let on = doc.channels.iter().enumerate().filter(|(_, c)| c.on(p) && c.style != Style::Events);
@@ -575,7 +611,7 @@ fn arrange(doc: &Doc, full: Rect, x0: f32, x1: f32, fit: Fit, snap: impl Fn(f32)
     let shown: Vec<usize> = (0..doc.plots.len()).filter(|p| !doc.plots[*p].hidden).collect();
     let lane_count: usize = shown.iter().map(|p| lanes[*p].len()).sum();
     let named = |p: usize| doc.channels.iter().any(|c| c.on(p) && c.visible && c.style.on_axis());
-    let header = |p: usize| match named(p) {
+    let header = |p: usize| match named(p) && !legend {
         true if compact => names::grid_height(doc, p),
         true if folded => names::READOUTS,
         _ => HEADER,
@@ -1321,6 +1357,7 @@ fn pill_center(x: f32, half: f32, full: Rect, env: &Env) -> f32 {
 }
 
 /// A line through all plots at the pointer, with a dot on every line and the time below. Returns where that is.
+/// The values of the plot that is `told` stand on a card.
 #[allow(clippy::too_many_arguments)]
 fn paint_cursor(
     doc: &Doc,
@@ -1333,6 +1370,7 @@ fn paint_cursor(
     ppp: f32,
     x_axis: Rect,
     full: Rect,
+    told: Option<usize>,
 ) -> Option<Rect> {
     let (row, x, last) = (st.row?, doc.x.as_ref()?, rects.last()?);
     let theme = env.theme;
@@ -1354,7 +1392,8 @@ fn paint_cursor(
         }
     }
     if env.folded && !env.compact {
-        rects.iter().for_each(|r| paint_states(doc, st, painter, theme, r, row, sx));
+        let others = rects.iter().filter(|r| told != Some(r.plot));
+        others.for_each(|r| paint_states(doc, st, painter, theme, r, row, sx));
     }
     // The values stand next to the names, so only the time is needed here.
     let ink = if theme.dark { theme.crust } else { Color32::WHITE };
@@ -1425,6 +1464,8 @@ mod tests {
         doc: Doc,
         st: PlotState,
         folded: bool,
+        legend: bool,
+        tooltip: bool,
         phone: bool,
     }
 
@@ -1444,6 +1485,8 @@ mod tests {
                 doc,
                 st: PlotState::default(),
                 folded: false,
+                legend: false,
+                tooltip: false,
                 phone: false,
             };
             rig.frames(3);
@@ -1462,6 +1505,8 @@ mod tests {
                 gpu: &self.gpu,
                 fit_y: false,
                 folded: self.folded || self.phone,
+                legend: self.legend,
+                tooltip: self.tooltip,
                 touch: self.phone,
                 compact: self.phone,
                 clean: false,
@@ -1679,7 +1724,7 @@ mod tests {
     fn plots_keep_a_height_for_fingers() {
         let r = Rig::phone(8);
         let full = Rect::from_min_size(Pos2::ZERO, PHONE);
-        let fit = Fit { folded: true, compact: true, touch: true, strip: 0.0 };
+        let fit = Fit { folded: true, compact: true, touch: true, ..Fit::default() };
         let rects = arrange(&r.doc, full, 40.0, 380.0, fit, |v| v);
         assert!(rects.len() > 7 && rects.iter().all(|r| r.lines.height() > TOUCHED - 1.0));
         assert!(rects.windows(2).all(|r| r[0].area.bottom() < r[1].header.top()));
@@ -1713,6 +1758,37 @@ mod tests {
         r.button(name, PointerButton::Primary, false);
         r.frames(2);
         assert!(!r.st.names.is_idle());
+    }
+
+    #[test]
+    fn a_legend_takes_no_height_and_reacts() {
+        let mut r = Rig::new();
+        (r.folded, r.legend, r.tooltip) = (true, true, true);
+        r.frames(2);
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        let fit = Fit { folded: true, legend: true, ..Fit::default() };
+        assert!(arrange(&r.doc, full, 60.0, 950.0, fit, |v| v).iter().all(|r| r.header.height() == HEADER));
+        // The plot reacts beside the legend, and the names on it.
+        r.frame(vec![Event::PointerMoved(PLOT)]);
+        r.frames(1);
+        assert!(r.st.row.is_some() && r.cursor == CursorIcon::Crosshair);
+        let mut spots = (20..200).step_by(4).flat_map(|y| (60..200).step_by(8).map(move |x| pos2(x as f32, y as f32)));
+        let name = spots.find(|at| {
+            r.frame(vec![Event::PointerMoved(*at)]);
+            r.frames(1);
+            r.cursor == CursorIcon::PointingHand && r.st.focus.is_some()
+        });
+        let name = name.expect("a name in the plot") + vec2(24.0, 4.0);
+        r.button(name, PointerButton::Primary, true);
+        r.button(name, PointerButton::Primary, false);
+        r.frames(2);
+        assert!(!r.st.names.is_idle());
+        // There is room for it on a phone, too.
+        let mut r = Rig::phone(3);
+        r.legend = true;
+        r.tap(SPOT + vec2(0.0, 60.0));
+        r.frames(60);
+        assert!(r.st.row.is_some());
     }
 
     #[test]
