@@ -83,13 +83,15 @@
     <canvas id="app"></canvas>
     <div id="message" role="status">Loading Graph Dracula …</div>
     <script>
+      // The smallest program with SIMD, which old browsers do not have.
+      const code = [0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11];
+      const simd = new Uint8Array(code);
       // Failures that the app cannot report itself, such as a missing file or too little memory.
       const fail = (e) => {
         const box = document.getElementById("message");
-        // Browsers without SIMD cannot compile the app.
-        const why = /CompileError/.test(e)
-          ? "Graph Dracula could not start. It needs a browser from 2023 or later."
-          : "Graph Dracula stopped. Reload the page to start it again.";
+        const why = WebAssembly.validate(simd)
+          ? "Graph Dracula stopped. Reload the page to start it again."
+          : "Graph Dracula could not start. It needs a browser from 2023 or later.";
         if (!box.textContent || box.textContent.startsWith("Loading")) box.textContent = `${why}\n\n${e}`;
       };
       addEventListener("error", (e) => fail(e.message));

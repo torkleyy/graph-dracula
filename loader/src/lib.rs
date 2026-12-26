@@ -126,11 +126,11 @@ fn load(request: Array) {
         send(&data);
     };
     let first = answer(&request);
-    let (Some(plan), Some(file)) = (share::plan(), file) else { return give(first) };
+    let (Some((plan, samples)), Some(file)) = (share::plan(), file) else { return give(first) };
     crew::read(plan, file, move |blocks| {
         if let Some(blocks) = blocks {
             // Only one after the other, since the memory of this program may not have room for all.
-            share::found(blocks.into_iter().map(|b| b.to_vec()));
+            share::found(samples, blocks.into_iter().map(|b| b.to_vec()));
         }
         give(answer(&request));
     });

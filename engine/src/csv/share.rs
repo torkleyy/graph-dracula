@@ -8,12 +8,9 @@ use super::*;
 use crate::{cut::Cut, pack, parcel::Pack, source::Source};
 use std::cell::RefCell;
 
-/// How many blocks there are for one that is not shared. The smaller they are, the better the work is spread.
-const PARTS: usize = 8;
-
-/// How much text a block has.
+/// How much text a block has. The smaller they are, the better the work is spread.
 fn size() -> u64 {
-    (block() / PARTS) as u64
+    block() as u64 / 8
 }
 
 /// What others need to know to read a block.
@@ -35,9 +32,9 @@ enum State {
     Alone,
     /// Others could help with a large file.
     Offered,
-    Planned(Plan),
+    Planned(Plan, Samples),
     /// What they found, one block after the other.
-    Found(Box<dyn Iterator<Item = Vec<u8>>>),
+    Found(Samples, Box<dyn Iterator<Item = Vec<u8>>>),
 }
 
 thread_local! {
@@ -49,57 +46,142 @@ pub fn offer() {
     STATE.set(State::Offered);
 }
 
-/// The plan for the file that was not loaded. Without the blocks, it will be read as a whole the next time.
-pub fn plan() -> Option<Plan> {
+/// The plan for the file that was not loaded, and what `found` needs. Without that, it is read as a whole the next time.
+pub fn plan() -> Option<(Plan, Samples)> {
     match STATE.replace(State::Alone) {
-        State::Planned(plan) => Some(plan),
+        State::Planned(plan, samples) => Some((plan, samples)),
         _ => None,
     }
 }
 
 /// Has to come before the file is loaded again.
-pub fn found(blocks: impl Iterator<Item = Vec<u8>> + 'static) {
-    STATE.set(State::Found(Box::new(blocks)));
+pub fn found(samples: Samples, blocks: impl Iterator<Item = Vec<u8>> + 'static) {
+    STATE.set(State::Found(samples, Box::new(blocks)));
 }
 
 /// How much text of a file to read at once.
 pub(super) fn step(bytes: &Bytes) -> usize {
-    let shared = STATE.with_borrow(|s| !matches!(s, State::Alone)) && is_large(bytes);
+    let is_large = bytes.is_file() && bytes.size() >= 3 * size();
+    let shared = is_large && STATE.with_borrow(|s| !matches!(s, State::Alone));
     if shared { size() as usize } else { block() }
 }
 
-fn is_large(bytes: &Bytes) -> bool {
-    bytes.is_file() && bytes.size() >= 3 * size()
+/// Makes a plan for the blocks after the first one, which is an error, or takes over what others have found in them.
+/// False if they cannot help. `plain` tells whether the text is in the file as it is.
+pub(super) fn join_in(rows: &mut Rows, l: &Layout, bytes: &Bytes, plain: bool) -> Result<bool, String> {
+    match STATE.replace(State::Alone) {
+        State::Found(samples, blocks) => {
+            rows.samples = Some(samples);
+            rows.rest = Some(Box::new(Others(blocks)));
+            return Ok(true);
+        }
+        State::Offered if plain => {}
+        _ => return Ok(false),
+    }
+    let Some(first) = rows.first.as_ref().filter(|f| is_regular(&f.text, &l.format)) else { return Ok(false) };
+    // A mark at the start of the file is no text.
+    let skipped = if bytes.head(3)? == b"\xef\xbb\xbf" { 3 } else { 0 };
+    let Some(samples) = samples(bytes, skipped, rows.start as u64, l)? else { return Ok(false) };
+    let plan = Plan {
+        format: l.format.clone(),
+        kinds: (0..l.names.len()).map(|c| samples.kind(c, l)).collect(),
+        from: skipped + first.text.len() as u64,
+        end: bytes.size(),
+        rows: count(&first.text[rows.start..], *b"\n")[0],
+    };
+    STATE.set(State::Planned(plan, samples));
+    Err("Others have to read this file first.".into())
 }
 
-/// Makes a plan for the blocks after the first one, or takes over what others have found in them. `plain` tells whether
-/// the text is in the file as it is.
-pub(super) fn join_in(rows: &mut Rows, l: &Layout, bytes: &Bytes, plain: bool) -> Result<(), String> {
-    if !is_large(bytes) {
-        return Ok(());
-    }
-    match STATE.replace(State::Alone) {
-        State::Found(blocks) => rows.rest = Some(Box::new(Others(blocks))),
-        State::Offered if plain => {
-            let Some(first) = &rows.first else { return Ok(()) };
-            let body = first.body(rows.start, rows.before);
-            let mut samples = Samples(vec![Vec::new(); l.names.len()]);
-            samples.take(body, &l.format, FIRST_WINDOWS);
-            // A mark at the start of the file is no text.
-            let skipped = if bytes.head(3)? == b"\xef\xbb\xbf" { 3 } else { 0 };
-            let plan = Plan {
-                format: l.format.clone(),
-                kinds: (0..l.names.len()).map(|c| samples.kind(c, l)).collect(),
-                from: skipped + first.text.len() as u64,
-                end: bytes.size(),
-                rows: if let Body::Text(text) = body { count(text, *b"\n")[0] } else { 0 },
-            };
-            STATE.set(State::Planned(plan));
-            return Err("Others have to read this file first.".into());
+/// Takes the samples that one program would take on its way through the whole file, since they decide what is in a
+/// column. The text starts after some `skipped` bytes, and its rows `start` bytes later. None if it has no rows to
+/// divide it.
+fn samples(bytes: &Bytes, skipped: u64, start: u64, l: &Layout) -> Result<Option<Samples>, String> {
+    let mut all = Samples::new(l.names.len());
+    let (mut from, mut at, mut before, mut windows) = (skipped, skipped, start, FIRST_WINDOWS);
+    while from < bytes.size() {
+        // These are the blocks of `FileBlocks`, or end some rows later if a line break there is in a quoted cell.
+        at += block() as u64 + (at == from) as u64;
+        let end = if at > bytes.size() { Some(bytes.size()) } else { last_break(bytes, from, at)? };
+        let Some(end) = end else { return Ok(None) };
+        let body = (from + before).min(end);
+        let n = end - body;
+        for w in 0..windows as u64 {
+            let at_end = all.take_from(bytes, body + n / windows as u64 * w, end, w == 0, &l.format)?;
+            if n < 1 << 16 && w == 0 && at_end {
+                break;
+            }
         }
-        _ => {}
+        (from, before, windows) = (end, 0, WINDOWS);
     }
-    Ok(())
+    Ok(Some(all))
+}
+
+/// Where the last line ends that does so in a part of the file.
+fn last_break(bytes: &Bytes, from: u64, mut to: u64) -> Result<Option<u64>, String> {
+    while to > from {
+        let start = to.saturating_sub(1 << 16).max(from);
+        let part = bytes.read(start, (to - start) as usize)?;
+        if let Some(i) = part.iter().rposition(|c| *c == b'\n') {
+            return Ok(Some(start + i as u64 + 1));
+        }
+        to = start;
+    }
+    Ok(None)
+}
+
+impl Samples {
+    /// Adds the rows from a place in the file on, or from the next line on. Returns whether these are all up to the end.
+    fn take_from(&mut self, bytes: &Bytes, at: u64, end: u64, here: bool, format: &Format) -> Result<bool, String> {
+        let mut n = 1 << 16;
+        loop {
+            let text = bytes.read(at, (end - at).min(n) as usize)?;
+            let start = if here { 0 } else { next_line(&text, 0) };
+            let mut some = Self::new(self.0.len());
+            let stop = some.take_rows(&text, start, format);
+            // The last row may go on after what was read.
+            let is_cut = || stop >= text.len() || !count(&text[start..stop], *b"\"")[0].is_multiple_of(2);
+            let is_all = text.len() as u64 >= end - at || text.is_empty();
+            if is_all || !is_cut() {
+                self.0.iter_mut().zip(&mut some.0).for_each(|(all, some)| all.append(some));
+                return Ok(is_all && stop >= text.len());
+            }
+            n *= 8;
+        }
+    }
+}
+
+/// Whether all quotes in some rows are around whole cells, and the last one is closed. If that is so from the start of
+/// the file on, it is certain for each line break whether a row ends there.
+fn is_regular(text: &[u8], format: &Format) -> bool {
+    if format.lines {
+        // Every line is a row.
+        return true;
+    }
+    let ends = |i: usize| text.get(i).is_none_or(|c| *c == format.delimiter || *c == b'\n');
+    let (mut open, mut second) = (None, usize::MAX);
+    for at in (0..text.len()).step_by(64) {
+        let [mut quotes] = marks(&near(text, at), *b"\"");
+        while quotes != 0 {
+            let i = at + quotes.trailing_zeros() as usize;
+            quotes &= quotes - 1;
+            match open {
+                None if i == 0 || ends(i - 1) => open = Some(i),
+                None => return false,
+                Some(_) if i == second => {}
+                // Two of them are a quote in the cell.
+                Some(_) if text.get(i + 1) == Some(&b'"') => second = i + 1,
+                Some(start) => {
+                    let after = i + 1 + (text[i + 1..].starts_with(b"\r\n") as usize);
+                    if !ends(after) || i - start > LONGEST {
+                        return false;
+                    }
+                    open = None;
+                }
+            }
+        }
+    }
+    open.is_none()
 }
 
 /// What others have found.
@@ -113,7 +195,6 @@ impl Blocks for Others {
 
 /// The text of a block, which are whole rows.
 pub struct Rest {
-    number: usize,
     text: Vec<u8>,
     /// How many line breaks it has, which is nearly always the number of its rows.
     pub lines: usize,
@@ -124,8 +205,8 @@ impl Plan {
         (self.end - self.from).div_ceil(size()) as usize
     }
 
-    /// Reads the text of a block. None if it cannot be read on its own: if a line break may be in a quoted cell, only
-    /// what comes before tells.
+    /// Reads the text of a block. None if it cannot be read on its own, since only what comes before tells whether its
+    /// line breaks are in quoted cells.
     pub fn read(&self, file: &dyn Source, number: usize) -> Option<Rest> {
         let at = self.from + number as u64 * size();
         let (start, end) = (self.row_from(file, at)?, self.row_from(file, at + size())?);
@@ -138,8 +219,8 @@ impl Plan {
                 part => text.extend_from_slice(&part),
             }
         }
-        let [quotes, lines] = count(&text, *b"\"\n");
-        (self.format.lines || quotes.is_multiple_of(2)).then_some(Rest { number, text, lines })
+        let [lines] = count(&text, *b"\n");
+        is_regular(&text, &self.format).then_some(Rest { text, lines })
     }
 
     /// Where the first row starts that does so at this place or later.
@@ -160,15 +241,8 @@ impl Plan {
 
     /// Reads the cells of a block, of which `row` is the first row.
     pub fn parse(&self, rest: &Rest, row: usize) -> Vec<u8> {
-        let mut samples = Samples(vec![Vec::new(); self.kinds.len()]);
-        // As many as if the file was not shared, since they decide what is in a column.
-        if rest.number.is_multiple_of(PARTS / WINDOWS) {
-            samples.take(Body::Text(&rest.text), &self.format, 1);
-        }
         let part = Part { data: &rest.text, line: 0, lines: rest.lines };
-        let (mut out, mut some) = (Vec::new(), Vec::new());
-        samples.0.put(&mut some);
-        some.put(&mut out);
+        let mut out = Vec::new();
         for b in parse_chunk(&part, &self.format, &self.kinds, &vec![row; self.kinds.len()]) {
             b.put(&mut out);
         }
@@ -176,24 +250,10 @@ impl Plan {
     }
 }
 
-/// The samples in a block.
-pub(super) fn samples(found: &[u8]) -> Vec<Vec<Vec<u8>>> {
-    let some = Cut(found).size_and_rest().map(|(some, _)| some);
-    some.and_then(|s| Pack::get(&mut Cut(s))).unwrap_or_default()
-}
-
 /// The cells in a block, for each column.
 pub(super) fn cells<'a>(found: &'a [u8], kinds: &[Kind], decimal: u8) -> Vec<Buffer<'a>> {
-    let Some((_, mut rest)) = Cut(found).size_and_rest() else { return Vec::new() };
+    let mut rest = Cut(found);
     kinds.iter().map_while(|k| Buffer::get(*k, decimal, &mut rest)).collect()
-}
-
-impl<'a> Cut<'a> {
-    /// The bytes of a list, and what comes after it.
-    fn size_and_rest(mut self) -> Option<(&'a [u8], Self)> {
-        let n = usize::get(&mut self)?;
-        Some((self.take(n)?, self))
-    }
 }
 
 impl<'a> Buffer<'a> {
@@ -273,7 +333,7 @@ mod tests {
     fn together(text: &[u8]) -> (Result<Table, String>, bool) {
         offer();
         let alone = load(text, &Overrides::default());
-        let Some(plan) = plan() else { return (alone, false) };
+        let Some((plan, samples)) = plan() else { return (alone, false) };
         assert!(alone.is_err());
         let (mut sent, mut row) = (Vec::new(), plan.rows);
         plan.put(&mut sent);
@@ -286,7 +346,9 @@ mod tests {
         });
         let blocks = blocks.collect::<Option<Vec<_>>>();
         let shared = blocks.is_some();
-        blocks.into_iter().for_each(|b| found(b.into_iter()));
+        if let Some(blocks) = blocks {
+            found(samples, blocks.into_iter());
+        }
         (load(text, &Overrides::default()), shared)
     }
 
@@ -312,7 +374,7 @@ mod tests {
         let before = BLOCK.replace(1 << 14);
         let row = |i: usize, end: &str, quote: &str| {
             let (time, word) = (format!("2025-06-14 {:02}:{:02}:{:02}", i / 3600, i / 60 % 60, i % 60), i * i % 7);
-            let gap = if i % 11 == 0 { String::new() } else { format!("{}.{:02}", i % 97, i * 7 % 100) };
+            let gap = if i.is_multiple_of(11) { String::new() } else { format!("{}.{:02}", i % 97, i * 7 % 100) };
             let large = 9_007_199_254_740_993 + i;
             // Only the later rows tell that this is text.
             let late = if i < 3000 { i.to_string() } else { format!("no {}", i % 9) };
@@ -332,6 +394,85 @@ mod tests {
             }
         }
         BLOCK.set(before);
+    }
+
+    /// What one program samples on its way through a text.
+    fn samples_alone(text: &[u8]) -> Samples {
+        let (encoding, plain, cut_off) = (Cell::new(""), Cell::new(false), Cell::new(false));
+        let open = || {
+            let text = Text::new(&Bytes::new(&text))?;
+            let (rest, step, encoding, plain, cut_off) = (Vec::new(), block(), &encoding, &plain, &cut_off);
+            Ok(Box::new(FileBlocks { text, rest, step, lines: false, old: None, encoding, plain, cut_off })
+                as Box<dyn Blocks>)
+        };
+        let (mut rows, l) = begin(&open, &Overrides::default()).unwrap();
+        let (mut samples, mut windows) = (Samples::new(l.names.len()), FIRST_WINDOWS);
+        let mut take = |body: Body, _| {
+            samples.take(body, &l.format, windows);
+            windows = WINDOWS;
+        };
+        rows.pass(&mut take).unwrap();
+        samples
+    }
+
+    #[test]
+    fn samples_are_the_same() {
+        let before = BLOCK.replace(1 << 17);
+        for (head, end) in
+            [("a;b;c\n", "\n"), ("\u{feff}sep=;\r\na;b;c\r\n", "\r\n"), ("# Device\n\na;b;c\n[s];[V];\n", "\n")]
+        {
+            for n in [4000, 9000, 9001, 30_000] {
+                let rows: String = (0..n).map(|i| format!("{i};{};\"x{}\"{end}", i * i % 1009, i % 13)).collect();
+                let text = format!("{head}{rows}");
+                for text in [&text[..], text.trim_end()] {
+                    offer();
+                    assert!(load(text.as_bytes(), &Overrides::default()).is_err());
+                    let (_, samples) = plan().unwrap();
+                    assert!(samples.0[0].len() > 1000);
+                    assert!(samples.0 == samples_alone(text.as_bytes()).0, "{n} {head}");
+                }
+            }
+        }
+        BLOCK.set(before);
+    }
+
+    /// What comes late in a file decides how all of it is read.
+    #[test]
+    fn late_surprises_are_seen_together() {
+        let before = BLOCK.replace(1 << 16);
+        let n = 5000;
+        let date = |i: usize| format!("02/{:02}/2025 {:02}:{:02}:00", 8 + i / 1440, i / 60 % 24, i % 60);
+        let digits = |i: usize| if i < n / 2 { format!("{}.5", i % 9) } else { format!("{}.125", i % 9) };
+        let filled = |i: usize| if i < n * 2 / 3 { String::new() } else { date(i) };
+        let rows: String = (0..n).map(|i| format!("{},{},{}\n", date(i), digits(i), filled(i))).collect();
+        let text = format!("time,value,finished at\n{rows}");
+        let alone = load(text.as_bytes(), &Overrides::default()).unwrap();
+        let (table, shared) = together(text.as_bytes());
+        let table = table.unwrap();
+        assert!(shared && all(&table) == all(&alone));
+        assert_eq!(table.columns[1].decimals, 3);
+        assert!(matches!(table.columns[2].data, Data::Time { .. }));
+        BLOCK.set(before);
+    }
+
+    #[test]
+    fn odd_quotes_are_noticed() {
+        let format = Format { delimiter: b',', decimal: b'.', header: true, encoding: "", lines: false };
+        let long = "x".repeat(70);
+        for (text, good) in [
+            ("1,2\n3,4\n", true),
+            ("\"a\",\"b,\nc\"\r\n\"\",\"\"\"d\"\"\"\n", true),
+            (&format!("{long},\"{long}\"\"\n{long}\",5\n"), true),
+            ("24\" screen,2\n", false),
+            ("\"24\" screen\",2\n", false),
+            ("1,\"never closed\n2,3\n", false),
+            // The end of a cell that began before.
+            ("by hand\",2\n1,\"checked\n", false),
+            (&format!("{long},\"{long}\"{long}\n"), false),
+        ] {
+            assert_eq!(is_regular(text.as_bytes(), &format), good, "{text}");
+        }
+        assert!(is_regular(b"24\" screen,2\n", &Format { lines: true, ..format }));
     }
 
     #[test]

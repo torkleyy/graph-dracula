@@ -970,53 +970,62 @@ const FIRST_WINDOWS: usize = 16;
 const WINDOWS: usize = 2;
 
 /// Filled cells of each column from all over the file, so that late surprises are rare.
-#[derive(Default)]
-struct Samples(Vec<Vec<Vec<u8>>>);
+pub struct Samples(Vec<Vec<Vec<u8>>>);
 
 impl Samples {
+    /// How many rows are taken at each place.
+    const ROWS: usize = 64;
+
+    fn new(columns: usize) -> Self {
+        Self(vec![Vec::new(); columns])
+    }
+
     /// Adds some from places that are evenly spread.
     fn take(&mut self, body: Body, format: &Format, windows: usize) {
-        const ROWS: usize = 64;
         let body = match body {
             Body::Text(text) => text,
             Body::Cells(all, first) => {
                 let rows = all.rows - first;
                 // Those of a short table come several times, like the lines below.
-                let windows = if rows <= ROWS { 1 } else { windows };
+                let windows = if rows <= Self::ROWS { 1 } else { windows };
                 for from in (0..windows).map(|w| first + rows * w / windows) {
                     for (c, cells) in self.0.iter_mut().enumerate() {
                         let Some(lane) = all.lane(c) else { continue };
-                        let some = (from..all.rows.min(from + ROWS)).map(|row| content(lane.get(row)));
+                        let some = (from..all.rows.min(from + Self::ROWS)).map(|row| content(lane.get(row)));
                         cells.extend(some.filter(|f| !is_null(f)).map(<[u8]>::to_vec));
                     }
                 }
                 return;
             }
-            Body::Found(found) => {
-                let all = self.0.iter_mut().zip(share::samples(found));
-                return all.for_each(|(cells, mut more)| cells.append(&mut more));
-            }
+            // These were taken before the others began.
+            Body::Found(_) => return,
         };
-        let mut fields = Vec::new();
         for w in 0..windows {
             let at = body.len() / windows * w;
             let at = if w == 0 { 0 } else { next_line(body, at) };
-            let mut r = Reader::new(body, at, format.delimiter, format.lines);
-            for _ in 0..ROWS {
-                if !r.seek_record() {
-                    break;
-                }
-                r.record(&mut fields);
-                for (cells, f) in self.0.iter_mut().zip(&fields) {
-                    if !is_null(f) {
-                        cells.push(f.to_vec());
-                    }
-                }
-            }
-            if body.len() < 1 << 16 && w == 0 && r.pos >= body.len() {
+            let end = self.take_rows(body, at, format);
+            if body.len() < 1 << 16 && w == 0 && end >= body.len() {
                 break;
             }
         }
+    }
+
+    /// Adds the rows from a place on, and returns where they end.
+    fn take_rows(&mut self, text: &[u8], at: usize, format: &Format) -> usize {
+        let mut r = Reader::new(text, at, format.delimiter, format.lines);
+        let mut fields = Vec::new();
+        for _ in 0..Self::ROWS {
+            if !r.seek_record() {
+                break;
+            }
+            r.record(&mut fields);
+            for (cells, f) in self.0.iter_mut().zip(&fields) {
+                if !is_null(f) {
+                    cells.push(f.to_vec());
+                }
+            }
+        }
+        r.pos
     }
 
     fn kind(&self, column: usize, l: &Layout) -> Kind {
@@ -1702,10 +1711,11 @@ struct FileBlocks<'a> {
     cut_off: &'a Cell<bool>,
 }
 
+/// Cells are not longer than this. A quote without an end would keep everything after it back.
+const LONGEST: usize = 1 << 20;
+
 /// Where the last record ends that is complete, taking quoted line breaks into account.
 fn last_end(data: &[u8], lines: bool) -> Option<usize> {
-    /// Cells are not longer than this. A quote without an end would keep everything after it back.
-    const LONGEST: usize = 1 << 20;
     let end = data.iter().rposition(|c| *c == b'\n')? + 1;
     if lines || count(&data[..end], *b"\"")[0].is_multiple_of(2) {
         return Some(end);
@@ -1763,6 +1773,8 @@ struct Rows<'r, 'o> {
     /// Where the rows start in the first block, and how many records are before them.
     start: usize,
     before: usize,
+    /// Those from the whole text, if others read it.
+    samples: Option<Samples>,
 }
 
 impl Block {
@@ -1809,15 +1821,19 @@ pub fn load(text: &[u8], overrides: &Overrides) -> Result<Table, String> {
 
 pub fn load_file(bytes: &Bytes, overrides: &Overrides) -> Result<Table, String> {
     let (encoding, plain, cut_off) = (Cell::new(""), Cell::new(false), Cell::new(false));
-    let step = share::step(bytes);
+    let step = Cell::new(share::step(bytes));
     let open = || {
-        let (text, lines) = (Text::new(bytes)?, overrides.lines);
+        let (text, lines, step) = (Text::new(bytes)?, overrides.lines, step.get());
         let (encoding, plain, cut_off) = (&encoding, &plain, &cut_off);
         Ok(Box::new(FileBlocks { text, rest: Vec::new(), step, lines, old: None, encoding, plain, cut_off })
             as Box<dyn Blocks>)
     };
-    let (mut rows, layout) = begin(&open, overrides)?;
-    share::join_in(&mut rows, &layout, bytes, plain.get())?;
+    let (mut rows, mut layout) = begin(&open, overrides)?;
+    if step.get() < block() && !share::join_in(&mut rows, &layout, bytes, plain.get())? {
+        // Nobody can help, so this has to be like with any other file.
+        step.set(block());
+        (rows, layout) = begin(&open, overrides)?;
+    }
     let mut table = read(rows, layout, overrides)?;
     if let Some(f) = &mut table.format {
         f.encoding = encoding.get();
@@ -1842,7 +1858,7 @@ fn begin<'r, 'o>(open: &'r Open<'o>, overrides: &Overrides) -> Result<(Rows<'r, 
     }
     let how = Overrides { decimal: overrides.decimal.or(first.decimal.map(char::from)), ..overrides.clone() };
     let (start, before, layout) = sniff(&first.text, &how, "")?;
-    Ok((Rows { open, first: Some(first), rest: Some(rest), start, before }, layout))
+    Ok((Rows { open, first: Some(first), rest: Some(rest), start, before, samples: None }, layout))
 }
 
 /// Reads lines with commas between their cells, without a header.
@@ -1856,12 +1872,14 @@ pub fn load_named(lines: &[u8], names: Vec<String>, overrides: &Overrides) -> Ta
     let format = Format { delimiter: b',', decimal: b'.', header: true, encoding: "UTF-8", lines: true };
     let (names, units) = headings(names);
     let open = || Ok(Box::new(One(Some(lines.to_vec()))) as Box<dyn Blocks>);
-    let rows = Rows { open: &open, first: None, rest: None, start: 0, before: 0 };
+    let rows = Rows { open: &open, first: None, rest: None, start: 0, before: 0, samples: None };
     read(rows, Layout { format, names, units }, overrides).expect("text in the memory")
 }
 
 fn read(mut rows: Rows, mut l: Layout, overrides: &Overrides) -> Result<Table, String> {
-    let mut samples = Samples(vec![Vec::new(); l.names.len()]);
+    let given = rows.samples.take();
+    let complete = given.is_some();
+    let mut samples = given.unwrap_or_else(|| Samples::new(l.names.len()));
     let (mut kinds, mut columns): (Vec<Kind>, Vec<Building>) = (Vec::new(), Vec::new());
     rows.pass(&mut |body, added| {
         if !added.is_empty() {
@@ -1870,7 +1888,9 @@ fn read(mut rows: Rows, mut l: Layout, overrides: &Overrides) -> Result<Table, S
             l.units.extend(units);
             samples.0.resize(l.names.len(), Vec::new());
         }
-        samples.take(body, &l.format, if columns.is_empty() { FIRST_WINDOWS } else { WINDOWS });
+        if !complete {
+            samples.take(body, &l.format, if columns.is_empty() { FIRST_WINDOWS } else { WINDOWS });
+        }
         let before = columns.iter().map(|c| c.rows).max().unwrap_or(0);
         for c in columns.len()..l.names.len() {
             kinds.push(samples.kind(c, &l));
