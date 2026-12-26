@@ -457,6 +457,7 @@ impl Blocks for Writer<'_, '_> {
             cells: Some((cells, named)),
             added: if first { Vec::new() } else { added },
             decimal: points.then_some(b'.'),
+            found: None,
         }))
     }
 }
