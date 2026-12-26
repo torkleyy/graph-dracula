@@ -168,15 +168,14 @@ pub fn set_title(title: &str) {
     document().set_title(title);
 }
 
-/// Colours what is around the app: the bars of a phone and the space beside its camera.
-pub fn set_background(color: egui::Color32) {
-    let [r, g, b, _] = color.to_array();
-    let color = format!("#{r:02x}{g:02x}{b:02x}");
+/// Colours what is around the app: the space beside the camera of a phone, and its bar at the top, which goes on in ours.
+pub fn set_background(window: egui::Color32, bar: egui::Color32) {
+    let [window, bar] = [window, bar].map(|c| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b()));
     if let Some(body) = document().body() {
-        let _ = body.set_attribute("style", &format!("background: {color}"));
+        let _ = body.set_attribute("style", &format!("background: {window}"));
     }
     if let Ok(Some(meta)) = document().query_selector("meta[name=theme-color]") {
-        let _ = meta.set_attribute("content", &color);
+        let _ = meta.set_attribute("content", &bar);
     }
 }
 

@@ -177,9 +177,14 @@ impl Theme {
         self.accents[6]
     }
 
-    /// Behind the names and the top bar.
+    /// Behind the names, and the open tab, which is part of the same surface.
     pub fn window(&self) -> Color32 {
         if self.dark { self.mantle.lerp_to_gamma(self.base, 0.3) } else { self.mantle.lerp_to_gamma(self.crust, 0.4) }
+    }
+
+    /// Behind the other tabs. Darker, so that the open one stands out.
+    pub fn bar(&self) -> Color32 {
+        if self.dark { self.crust } else { self.crust.lerp_to_gamma(self.surface0, 0.7) }
     }
 
     /// Behind the lines. Darker or lighter than in Catppuccin, so that they stand out.
