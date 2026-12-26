@@ -301,6 +301,9 @@ rustup target add wasm32-unknown-unknown
 trunk serve --release
 ```
 
+To be small, it is two programs: the page, and [`loader`](loader), which reads files in the background. The browser
+draws the texts instead of the libraries that do it on the desktop, see [`vendor`](vendor/README.md).
+
 `--features script` adds scripted input, screenshots and frame timing for visual checks; see
 [`src/script.rs`](src/script.rs). `GRAPH_DRACULA_DIR` moves the settings and configs elsewhere.
 

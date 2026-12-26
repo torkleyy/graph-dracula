@@ -1,53 +1,34 @@
-//! Loads files in a worker of the browser, so that the page goes on meanwhile. The worker runs this same program with
-//! a memory of its own, which can have 4 GB like the one of the page, and is gone as a whole afterwards.
+//! Loads files in a worker of the browser, so that the page goes on meanwhile. The worker runs the program in `loader`
+//! with a memory of its own, which can have 4 GB like the one of the page, and is gone as a whole afterwards.
 
 use crate::{
-    doc::{Doc, Input, Open, Plan},
-    load::{self, Choice, Failure, Loaded},
+    doc::{Doc, Open, Plan},
+    load::{Choice, Failure, Input, Loaded, VERSION},
     timeline::has_times,
 };
-use eframe::wasm_bindgen::{self, JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
+use eframe::wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use engine::{
     cut::Cut,
-    parcel::{Pack, Receiver, Sender},
-    source::Source,
+    parcel::{Pack, Receiver},
 };
-use js_sys::{Array, Promise, Uint8Array};
+use js_sys::{Array, Promise, Uint8Array, WebAssembly, futures::future_to_promise};
 use std::{
-    borrow::Cow,
     cell::{Cell, RefCell},
     collections::VecDeque,
     future::poll_fn,
-    io, panic,
     rc::Rc,
     task::{Poll, Waker},
     thread::LocalKey,
     time::Duration,
 };
-use web_sys::{
-    Blob, BlobPropertyBag, DedicatedWorkerGlobalScope, Event, File, FileReaderSync, MessageEvent, Response, Url,
-    Worker, WorkerOptions, WorkerType,
-};
+use web_sys::{Blob, BlobPropertyBag, Event, MessageEvent, Response, Url, Worker, WorkerOptions, WorkerType};
 use web_time::Instant;
 
 const TOO_LARGE: &str = "This table is too large for the memory of the web version. The desktop version can open it.";
 const CLOSED: &str = "The file is closed.";
-const UNREADABLE: &str = "it may be a folder, or have changed since.";
 
 /// The page shows nothing new for about this long.
 const BUSY: Duration = Duration::from_millis(30);
-
-#[wasm_bindgen]
-extern "C" {
-    type ImportMeta;
-    #[wasm_bindgen(method, getter)]
-    fn url(this: &ImportMeta) -> String;
-    /// What JavaScript calls `import.meta`: here, that of the script which starts the program.
-    #[wasm_bindgen(thread_local_v2, js_namespace = import, js_name = meta)]
-    static SCRIPT: ImportMeta;
-}
-
-// ---------------------------------------------------------------- the page
 
 #[derive(Clone)]
 enum Said {
@@ -108,8 +89,8 @@ impl Places {
 }
 
 thread_local! {
-    /// The script of the program. It is fetched at the start, since there may be another version or no network later.
-    static PROGRAM: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The program for the workers: its script and its WebAssembly.
+    static PROGRAM: RefCell<Option<Promise>> = const { RefCell::new(None) };
     /// Files that are read at the same time. Each one may take a lot of memory.
     static READING: Places = const { Places::new(2) };
     /// Tables that the page takes over. The memory for the next one can only be known when the one before is complete.
@@ -144,16 +125,21 @@ impl Drop for Place {
     }
 }
 
-/// Has to be called at the start of the page.
-pub fn prepare() {
-    js_sys::futures::spawn_local(async {
-        let Some(window) = web_sys::window() else { return };
-        let Ok(answer) = window.fetch_with_str(&SCRIPT.with(ImportMeta::url)).await else { return };
-        let Some(text) = answer.unchecked_into::<Response>().text().ok() else { return };
-        if let Some(text) = text.await.ok().and_then(|t| t.as_string()) {
-            PROGRAM.set(Some(text));
-        }
-    });
+/// Fetches the program for the workers. This happens at the start, since there may be another version or no network later.
+pub fn prepare() -> Promise {
+    PROGRAM.with_borrow_mut(|p| p.get_or_insert_with(|| future_to_promise(fetch())).clone())
+}
+
+async fn fetch() -> Result<JsValue, JsValue> {
+    let window = web_sys::window().ok_or("no page")?;
+    // The version keeps the browser from taking an old one out of its cache.
+    let get = |end: &str| window.fetch_with_str(&format!("loader{end}?{VERSION}"));
+    let (script, module) = (get(".js"), WebAssembly::compile_streaming(&get("_bg.wasm")));
+    let script: Response = script.await?.unchecked_into();
+    if !script.ok() {
+        return Err(script.status_text().into());
+    }
+    Ok(Array::of2(&script.text()?.await?, &module.await?).into())
 }
 
 /// An address for a script.
@@ -168,19 +154,20 @@ fn link(script: &str) -> Result<String, JsValue> {
 struct Job {
     worker: Worker,
     inbox: Rc<RefCell<Inbox>>,
-    links: Vec<String>,
+    links: [String; 2],
     _message: Closure<dyn FnMut(MessageEvent)>,
     _error: Closure<dyn FnMut(JsValue)>,
 }
 
 impl Job {
-    fn new(inbox: Rc<RefCell<Inbox>>) -> Result<Self, JsValue> {
-        let program = PROGRAM.with_borrow(|p| p.as_deref().map(link)).transpose()?;
+    async fn new(inbox: Rc<RefCell<Inbox>>) -> Result<Self, JsValue> {
+        let program = prepare().await.inspect_err(|_| PROGRAM.set(None))?;
+        let program: Array = program.unchecked_into();
+        let script = link(&program.get(0).as_string().unwrap_or_default())?;
         let start = link(&format!(
-            "import init from {:?};
+            "import init from {script:?};
             self.onmessage = (e) => init({{ module_or_path: e.data }})
-                .then(() => postMessage(true), (error) => setTimeout(() => {{ throw error; }}));",
-            program.clone().unwrap_or_else(|| SCRIPT.with(ImportMeta::url))
+                .then(() => postMessage(true), (error) => setTimeout(() => {{ throw error; }}));"
         ))?;
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
@@ -208,9 +195,8 @@ impl Job {
         });
         worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
         worker.set_onerror(Some(error.as_ref().unchecked_ref()));
-        let links = program.into_iter().chain([start]).collect();
-        let job = Self { worker, inbox, links, _message: message, _error: error };
-        job.worker.post_message(&wasm_bindgen::module())?;
+        let job = Self { worker, inbox, links: [script, start], _message: message, _error: error };
+        job.worker.post_message(&program.get(1))?;
         Ok(job)
     }
 
@@ -297,15 +283,19 @@ async fn load(
 ) -> Result<(Vec<Loaded>, Place), Failure> {
     const LOST: &str = "The loaded table did not arrive.";
     let _place = Place::free(&READING).await;
-    let files = inputs.iter().map(|i| crate::web::file(&i.path)).collect::<Array>();
+    let files = Array::new();
+    for i in &inputs {
+        files.push(&crate::web::file(&i.path).await);
+    }
     if let (1, Some(text)) = (inputs.len(), files.get(0).as_string()) {
         return Err(Failure { text, unreadable: true });
     }
     let refused = |e: JsValue| format!("The browser cannot load files in the background: {e:?}");
-    let job = Job::new(inbox).map_err(refused)?;
+    let job = Job::new(inbox).await.map_err(refused)?;
     job.data().await?;
 
     let mut request = Vec::new();
+    VERSION.to_owned().put(&mut request);
     inputs.put(&mut request);
     join.put(&mut request);
     choice.put(&mut request);
@@ -381,96 +371,4 @@ pub async fn open(inputs: Vec<Input>, join: bool, how: &Open, inbox: Rc<RefCell<
     }
     docs.iter_mut().for_each(|d| d.load_time = start.elapsed());
     Ok(docs)
-}
-
-// ---------------------------------------------------------------- the worker
-
-thread_local! {
-    static FILES: RefCell<Vec<File>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A file that the page has passed on, by its number.
-struct Passed {
-    number: usize,
-    size: u64,
-}
-
-impl Source for Passed {
-    fn size(&self) -> u64 {
-        self.size
-    }
-
-    fn read(&self, at: u64, n: usize) -> io::Result<Cow<'_, [u8]>> {
-        let read = || -> Result<Vec<u8>, JsValue> {
-            let file = FILES.with_borrow(|f| f[self.number].clone());
-            let end = at.saturating_add(n as u64).min(self.size);
-            let part = file.slice_with_f64_and_f64(at.min(end) as f64, end as f64)?;
-            Ok(Uint8Array::new(&FileReaderSync::new()?.read_as_array_buffer(&part)?.into()).to_vec())
-        };
-        read().map(Cow::Owned).map_err(|_| io::Error::other(UNREADABLE))
-    }
-}
-
-/// Loads what a message asks for: how to load, and for each file its content or why there is none.
-fn answer(request: &Array) -> (Vec<u8>, Sender) {
-    let how = Uint8Array::from(request.get(0)).to_vec();
-    let (inputs, join, choice) = <(Vec<Input>, (bool, Choice))>::get(&mut Cut(&how))
-        .map(|(inputs, (join, choice))| (inputs, join, choice))
-        .expect("a request from this version");
-    let mut files: Vec<load::File> = Vec::new();
-    for (input, content) in inputs.into_iter().zip(Array::from(&request.get(1)).iter()) {
-        let content: Result<Box<dyn Source + Send>, String> = match content.dyn_into::<File>() {
-            Ok(file) => {
-                let (number, size) = (FILES.with_borrow(Vec::len), file.size() as u64);
-                FILES.with_borrow_mut(|f| f.push(file));
-                Ok(Box::new(Passed { number, size }))
-            }
-            Err(other) => match other.as_string() {
-                Some(e) => Err(e),
-                None => Ok(Box::new(Uint8Array::from(other).to_vec())),
-            },
-        };
-        files.push((input, content));
-    }
-    let mut out = Vec::new();
-    match load::load(files, join, &choice) {
-        Ok(loaded) => {
-            let pieces = Sender::new(loaded.iter().map(|l| &l.table));
-            None::<Failure>.put(&mut out);
-            pieces.size().put(&mut out);
-            loaded.put(&mut out);
-            (out, pieces)
-        }
-        Err(e) => {
-            Some(e).put(&mut out);
-            (out, Sender::new(std::iter::empty()))
-        }
-    }
-}
-
-/// Starts the program in a worker: waits for the page to ask for files, and then for one piece after the other.
-pub fn serve() {
-    let page: DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
-    let to = page.clone();
-    panic::set_hook(Box::new(move |info| _ = to.post_message(&info.to_string().into())));
-    let (to, mut pieces) = (page.clone(), None::<Sender>);
-    let ask = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
-        let data = match &mut pieces {
-            Some(p) => p.next(),
-            None => {
-                let (data, all) = answer(&e.data().unchecked_into());
-                pieces = Some(all);
-                Some(data)
-            }
-        };
-        let _ = match data {
-            Some(d) => {
-                let d = Uint8Array::from(&d[..]);
-                to.post_message_with_transfer(&d, &Array::of1(&d.buffer()))
-            }
-            None => to.post_message(&JsValue::NULL),
-        };
-    });
-    page.set_onmessage(Some(ask.as_ref().unchecked_ref()));
-    ask.forget();
 }

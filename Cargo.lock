@@ -654,8 +654,6 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.38.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e3c896059bf64a121101c8f6c2f45d067f95a8856e197f31a1b362c3e7380ba"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -663,6 +661,7 @@ dependencies = [
  "emath",
  "font-types",
  "harfrust",
+ "js-sys",
  "log",
  "nohash-hasher",
  "parking_lot",
@@ -674,6 +673,8 @@ dependencies = [
  "unicode-properties",
  "unicode-segmentation",
  "vello_cpu",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -1324,6 +1325,16 @@ name = "litrs"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
+
+[[package]]
+name = "loader"
+version = "0.0.0"
+dependencies = [
+ "engine",
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
+]
 
 [[package]]
 name = "lock_api"

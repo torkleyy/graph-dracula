@@ -5,8 +5,8 @@
 
 use crate::{
     config::{self, Choices, Config, SourceConfig},
-    doc::{Doc, Input, Open, Range},
-    load::Failure,
+    doc::{Doc, Open, Range},
+    load::{Failure, Input},
     par,
     stream::Address,
     time::{self, DAY, SEC},

@@ -1,7 +1,8 @@
 //! Config files (TOML) that are matched against files, and app settings.
 
 use crate::{
-    csv::{Overrides, find_columns, glob},
+    csv::Overrides,
+    load::{Choice, Rule},
     time::{Backwards, Length},
     zone::Zone,
 };
@@ -572,14 +573,10 @@ impl Config {
         }
     }
 
-    /// How specifically this config matches; `None` if it does not.
-    pub fn score(&self, file: &str, columns: &[String]) -> Option<usize> {
-        if self.rule.is_empty() {
-            return None;
-        }
-        let file_ok = self.rule.file.as_ref().is_none_or(|p| glob(p, file));
-        let columns_ok = self.rule.columns.iter().all(|c| !find_columns(c, columns).is_empty());
-        (file_ok && columns_ok).then(|| self.rule.columns.len() + self.rule.file.is_some() as usize)
+    /// What matters for loading a file.
+    pub fn loading(&self) -> Rule {
+        let Match { file, columns } = self.rule.clone();
+        Rule { file, columns, csv: self.csv.clone(), x: self.x.clone(), backwards: self.time.backwards }
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -646,8 +643,7 @@ pub fn available(file: Option<&Path>) -> (Vec<Config>, Vec<String>) {
 
 /// The most specific matching config; the first one wins ties.
 pub fn choose(configs: &[Config], file: &str, columns: &[String]) -> Option<usize> {
-    let scored = configs.iter().enumerate().filter_map(|(i, c)| Some((c.score(file, columns)?, i)));
-    scored.rev().max_by_key(|(s, _)| *s).map(|(_, i)| i)
+    Choice { rules: configs.iter().map(Config::loading).collect(), always: false }.pick(file, columns)
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]

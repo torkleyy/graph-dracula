@@ -1,67 +1,13 @@
 //! Notices when open files change, by looking at them once a second. That needs no dependency and also
 //! works on network drives.
 
-use crate::doc::{Input, with_folders};
+use crate::{doc::with_folders, load::Input};
 use eframe::egui;
-use engine::source::Source;
 use std::{
-    borrow::Cow,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, SystemTime},
 };
-
-/// The bytes at the start and the end of a file that are compared.
-const COMPARED: usize = 4096;
-/// Reading more than this at once is faster as a whole, which uses all cores.
-const MOST: u64 = 8 << 20;
-
-/// Where a text file ended when it was read, to tell whether it only got longer.
-#[derive(Clone)]
-pub struct End {
-    size: u64,
-    head: Vec<u8>,
-    tail: Vec<u8>,
-}
-
-engine::pack!(End { size, head, tail });
-
-impl End {
-    /// None if the last line may still be incomplete.
-    pub fn of(content: &dyn Source) -> Option<Self> {
-        let size = content.size();
-        let read = |at| content.read(at, COMPARED).ok().map(Cow::into_owned);
-        let (head, tail) = (read(0)?, read(size.saturating_sub(COMPARED as u64))?);
-        // With two bytes for each character, a line break has a zero.
-        (tail.last() == Some(&b'\n') && !head.contains(&0)).then_some(Self { size, head, tail })
-    }
-
-    /// The whole lines that were added since, and the new end. None if something else has changed.
-    pub fn more(&self, path: &Path) -> Option<(Vec<u8>, Self)> {
-        let mut file = File::open(path).ok()?;
-        let size = file.metadata().ok()?.len();
-        if size <= self.size || size - self.size > MOST {
-            return None;
-        }
-        let mut read = |at: u64, size: usize| {
-            let mut part = vec![0; size];
-            file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut part)).ok().map(|()| part)
-        };
-        if read(0, self.head.len())? != self.head {
-            return None;
-        }
-        let mut new = read(self.size - self.tail.len() as u64, self.tail.len() + (size - self.size) as usize)?;
-        if !new.starts_with(&self.tail) {
-            return None;
-        }
-        new.truncate(new.iter().rposition(|b| *b == b'\n')? + 1);
-        let tail = new[new.len().saturating_sub(COMPARED)..].to_vec();
-        let lines = new.split_off(self.tail.len());
-        Some((lines.clone(), Self { size: self.size + lines.len() as u64, head: self.head.clone(), tail }))
-    }
-}
 
 /// Differs after a file was written; `None` if there is no file.
 pub type Stamp = Option<(SystemTime, u64)>;
@@ -161,7 +107,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
         let folder = [dir.clone()];
-        let inputs = folder.clone().map(crate::doc::Input::from);
+        let inputs = folder.clone().map(Input::from);
         let rows = || Doc::open_files(&inputs, false, &Open::Matching).map(|d| (d[0].table.rows, d[0].joined));
         assert!(rows().is_err());
         write("a.csv", "time,v\n2025-01-01 00:00:00,5\n2025-01-01 00:00:01,7\n");
@@ -178,7 +124,7 @@ mod tests {
         let beside = dir.with_extension("csv");
         std::fs::write(&beside, "time,w\n2025-01-03 00:00:00,5\n").unwrap();
         let both = [dir.clone(), beside.clone()];
-        let inputs = both.clone().map(crate::doc::Input::from);
+        let inputs = both.clone().map(Input::from);
         let docs = Doc::open_files(&inputs, true, &Open::Matching).unwrap();
         assert_eq!((docs[0].table.rows, docs[0].joined), (6, 3));
         std::fs::remove_file(&beside).unwrap();

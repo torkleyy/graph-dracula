@@ -48,15 +48,20 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.107"
-web-sys = { version = "0.3.107", features = ["Blob", "BlobPropertyBag", "DedicatedWorkerGlobalScope", "Document", "Element", "Event", "File", "FileList", "FileReaderSync", "HtmlCanvasElement", "HtmlElement", "HtmlInputElement", "MediaQueryList", "MessageEvent", "Navigator", "Response", "Url", "Window", "Worker", "WorkerOptions", "WorkerType"] }
+web-sys = { version = "0.3.107", features = ["Blob", "BlobPropertyBag", "Document", "Element", "Event", "File", "FileList", "FontFaceSet", "HtmlCanvasElement", "HtmlElement", "HtmlInputElement", "MediaQueryList", "MessageEvent", "Navigator", "Response", "Url", "Window", "Worker", "WorkerOptions", "WorkerType"] }
 
 [workspace.package]
 version = "0.2.0"
 
 [workspace]
-members = ["engine", "start"]
-# Commands such as `cargo test` cover all.
+members = ["engine", "loader", "start"]
+exclude = ["vendor"]
+# Commands such as `cargo test` cover all but `loader`, which only makes sense in a browser.
 default-members = [".", "engine", "start"]
+
+# The same, but the browser draws the texts of the web version, see vendor/README.md.
+[patch.crates-io]
+epaint = { path = "vendor/epaint" }
 
 [lints]
 workspace = true

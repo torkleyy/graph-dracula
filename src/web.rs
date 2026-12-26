@@ -1,6 +1,6 @@
 //! The version that runs in a web page: its start, the files the page was given, and its settings.
 
-use crate::{app::App, config, worker};
+use crate::{app::App, config, theme, worker};
 use eframe::{
     egui,
     wasm_bindgen::{JsCast, JsValue, closure::Closure},
@@ -13,16 +13,13 @@ use std::{
     path::{Path, PathBuf},
     sync::LazyLock,
 };
-use web_sys::{Document, File, HtmlCanvasElement, HtmlInputElement};
+use web_sys::{Document, File, HtmlCanvasElement, HtmlInputElement, Response};
 
 /// The key of the settings in the storage of the browser.
 const SETTINGS: &str = "graph-dracula";
 
-const SAMPLES: [(&str, &[u8]); 3] = [
-    ("samples/e-bike/ride_2025-06-14.csv", include_bytes!("../samples/e-bike/ride_2025-06-14.csv")),
-    ("samples/greenhouse.csv", include_bytes!("../samples/greenhouse.csv")),
-    ("samples/spring.tsv", include_bytes!("../samples/spring.tsv")),
-];
+/// Files next to the page.
+const SAMPLES: [&str; 3] = ["samples/e-bike/ride_2025-06-14.csv", "samples/greenhouse.csv", "samples/spring.tsv"];
 
 thread_local! {
     /// The files of the open tabs. Browsers only tell their names, so the paths here are made up.
@@ -36,10 +33,6 @@ fn document() -> Document {
 }
 
 pub fn start() {
-    if web_sys::window().is_none() {
-        return worker::serve();
-    }
-    worker::prepare();
     spawn_local(async {
         let runner = eframe::WebRunner::new();
         // The one of the runner writes to the console.
@@ -50,6 +43,11 @@ pub fn start() {
             say(&format!("Graph Dracula stopped because of an internal error.\n\n{info}\n\n{report}"));
         }));
         let canvas: HtmlCanvasElement = document().get_element_by_id("app").expect("a canvas").unchecked_into();
+        // Texts are measured and drawn only once. Without the fonts, there are others.
+        let fonts = document().fonts();
+        for font in [400, 500, 600].map(|weight| fonts.load(&format!("{weight} 1em {}", theme::WEB_FONT))) {
+            let _ = font.await;
+        }
         let options =
             eframe::WebOptions { webgl_context_option: eframe::WebGlContextOption::WebGl2, ..Default::default() };
         let app = Box::new(|cc: &eframe::CreationContext| {
@@ -58,6 +56,8 @@ pub fn start() {
         match runner.start(canvas.clone(), options, app).await {
             Ok(()) => {
                 say("");
+                // Only now, to leave the network to what the page shows first. Opening a file tells about errors.
+                let _ = worker::prepare();
                 // For the keyboard shortcuts.
                 let _ = canvas.focus();
             }
@@ -119,16 +119,22 @@ pub fn forget(path: &Path) {
 }
 
 /// The file or its content, or a text that says why there is none.
-pub fn file(path: &Path) -> JsValue {
-    if let Some((_, data)) = SAMPLES.iter().find(|(p, _)| Path::new(p) == path) {
-        return js_sys::Uint8Array::from(*data).into();
+pub async fn file(path: &Path) -> JsValue {
+    if let Some(sample) = SAMPLES.iter().find(|p| Path::new(p) == path) {
+        return fetch(sample).await.unwrap_or_else(|| "The sample could not be downloaded.".into());
     }
     let file = OPEN.with_borrow(|open| open.iter().find(|(p, _)| p == path).map(|(_, f)| f.clone()));
     file.map_or("The file is closed.".into(), JsValue::from)
 }
 
+async fn fetch(address: &str) -> Option<JsValue> {
+    let answer: Response = web_sys::window()?.fetch_with_str(address).await.ok()?.unchecked_into();
+    let content = answer.ok().then(|| answer.array_buffer().ok())??.await.ok()?;
+    Some(js_sys::Uint8Array::new(&content).into())
+}
+
 pub fn samples() -> Vec<PathBuf> {
-    SAMPLES.iter().map(|(p, _)| p.into()).collect()
+    SAMPLES.iter().map(|p| p.into()).collect()
 }
 
 pub fn sample_config(path: &Path) -> Option<String> {

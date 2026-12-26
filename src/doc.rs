@@ -11,7 +11,7 @@ use crate::{
     formats,
     join::Share,
     live::Lines,
-    load::{self, Choice, Failure, File, Loaded, name_of},
+    load::{self, Choice, End, Failure, File, Input, Loaded, name_of},
     numbers::{Builder, Numbers},
     par,
     series::{self, Runs, Series},
@@ -20,7 +20,6 @@ use crate::{
     timeline::{
         Stats, XSource, detect_time, detect_x, extend_statistics, median_step, place, plain_values, statistics, times,
     },
-    watch::End,
     zone::Zone,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -506,20 +505,6 @@ pub enum Open {
     Again(Box<Arrangement>),
 }
 
-/// A file or folder to open.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct Input {
-    pub path: PathBuf,
-    /// The names of the sheets, or of the files in an archive, that are wanted; none for all.
-    pub parts: Vec<String>,
-}
-
-impl From<PathBuf> for Input {
-    fn from(path: PathBuf) -> Self {
-        Self { path, parts: Vec::new() }
-    }
-}
-
 /// The files, with those that are in folders among them.
 pub fn with_folders(inputs: &[Input]) -> std::io::Result<Vec<Input>> {
     let mut all: Vec<Input> = Vec::new();
@@ -551,6 +536,8 @@ pub struct Plan<'h> {
     how: &'h Open,
     configs: Vec<Config>,
     messages: Vec<String>,
+    /// Those that a file may get.
+    chosen: Vec<Config>,
     /// What to load the files with.
     pub choice: Choice,
 }
@@ -558,23 +545,24 @@ pub struct Plan<'h> {
 impl<'h> Plan<'h> {
     pub fn new(path: &Path, how: &'h Open) -> Result<Self, String> {
         let (configs, messages) = config::available(Some(path));
-        let choice = match how {
-            Open::Matching => Choice { configs: configs.clone(), always: false },
-            Open::Config(p) => Choice { configs: vec![Config::load(p)?], always: true },
-            Open::Automatic => Choice::default(),
+        let (chosen, always) = match how {
+            Open::Matching => (configs.clone(), false),
+            Open::Config(p) => (vec![Config::load(p)?], true),
+            Open::Automatic => (Vec::new(), false),
             Open::Again(a) => {
                 let time = TimeConfig { backwards: a.time.backwards, ..a.config.time.clone() };
-                Choice { configs: vec![Config { time, ..a.config.clone() }], always: true }
+                (vec![Config { time, ..a.config.clone() }], true)
             }
         };
-        Ok(Self { path: path.to_owned(), how, configs, messages, choice })
+        let choice = Choice { rules: chosen.iter().map(Config::loading).collect(), always };
+        Ok(Self { path: path.to_owned(), how, configs, messages, chosen, choice })
     }
 
     /// Makes a document, of which `finish` has to compute the channels.
     pub fn document(&self, l: Loaded, start: Instant) -> Doc {
         let config = match self.how {
             Open::Again(a) => a.config.clone(),
-            _ => l.config.map(|i| self.choice.configs[i].clone()).unwrap_or_default(),
+            _ => l.config.map(|i| self.chosen[i].clone()).unwrap_or_default(),
         };
         let files = (l.joined, l.shares);
         let mut doc = Doc::idle(self.path.clone(), l.file, (l.table, l.stats), config, self.configs.clone(), files);
@@ -2956,5 +2944,17 @@ mod tests {
         let n = |v: &[&str]| short_names(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(n(&["A.B.Temp", "A.C.Temp", "A.C.Speed"]), ["B.Temp", "C.Temp", "Speed"]);
         assert_eq!(n(&["Flow l/min", "x.y"]), ["Flow l/min", "x.y"]);
+    }
+
+    #[test]
+    fn a_folder_may_have_more_files_than_can_be_open() {
+        let dir = std::env::temp_dir().join(format!("graph-dracula-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..400 {
+            std::fs::write(dir.join(format!("{i}.csv")), format!("time,v\n{},1\n{},2\n", i * 2, i * 2 + 1)).unwrap();
+        }
+        let docs = Doc::open_files(&[dir.clone().into()], false, &Open::Matching).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((docs[0].joined, docs[0].table.rows, docs[0].messages.len()), (400, 800, 0));
     }
 }

@@ -4,18 +4,18 @@ use crate::{
     ask::{self, Ask},
     config::{self, Config, Settings, SourceConfig},
     connect::{self, Connect},
-    doc::{Doc, Input, Open, Range},
+    doc::{Doc, Open, Range},
     events,
     gpu::Gpu,
     limits,
-    load::Failure,
+    load::{End, Failure, Input},
     names,
     plots::{self, Env, PlotState},
     source::{self, Feed, Request},
     stream::{Address, State, Stream},
     theme::{self, Choice, Theme, medium, semibold},
     time::SEC,
-    watch::{End, Stamp, Watch},
+    watch::{Stamp, Watch},
     zone::Zone,
 };
 use eframe::{
@@ -29,7 +29,8 @@ use std::{
 };
 use web_time::Instant;
 
-/// In a web page, which has no folders, and whose browser keeps some shortcuts for itself.
+/// In a web page, which has no folders, and whose browser keeps some shortcuts for itself. It opens nothing but files, and
+/// what belongs to live streams and sources returns at once, so that the compiler leaves it out.
 const WEB: bool = cfg!(target_arch = "wasm32");
 /// The size of the logo on the start page, in points.
 const LOGO: usize = 88;
@@ -207,6 +208,9 @@ impl Tab {
 
     /// Lays out all rows of the stream anew.
     fn read_stream(&mut self, how: &Open) {
+        if WEB {
+            return;
+        }
         let Some(stream) = &mut self.stream else { return };
         stream.lines.start_over();
         self.body = match Doc::stream(&mut stream.lines, &self.path, how, None) {
@@ -431,6 +435,9 @@ impl App {
 
     /// Loads from a server, after a dialog if there is something to choose.
     fn open_source(&mut self, ctx: &egui::Context, config: &Config, again: bool) {
+        if WEB {
+            return;
+        }
         if let Some(Ok(address)) = config.source.as_ref().and_then(source::stream) {
             return self.open_stream(ctx, address, Some(config.name.clone()), config.path.clone());
         }
@@ -457,6 +464,9 @@ impl App {
 
     /// Opens a live stream, which has the name of its config, if any.
     fn open_stream(&mut self, ctx: &egui::Context, address: Address, name: Option<String>, config: Option<PathBuf>) {
+        if WEB {
+            return;
+        }
         if let Some(i) = self.tabs.iter().position(|t| t.stream.as_ref().is_some_and(|s| s.address == address)) {
             self.active = i;
             return;
@@ -474,6 +484,9 @@ impl App {
 
     /// Shows the rows that have arrived since.
     fn receive(&mut self, ctx: &egui::Context) {
+        if WEB {
+            return;
+        }
         let held = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let how = tab.first_open();
@@ -521,6 +534,9 @@ impl App {
 
     /// Asks the server for more once the view rests beyond what is there.
     fn load_more(&mut self, ctx: &egui::Context) {
+        if WEB {
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.next.is_none()) else { return };
         let Body::Ready(doc) = &mut tab.body else { return };
         let (now, held) = ctx.input(|i| (i.time, i.pointer.any_down()));
@@ -1015,7 +1031,7 @@ impl App {
             return;
         }
         let mut chosen = None;
-        ui.menu_button("Open", |ui| {
+        theme::menu(ui, "Open", |ui| {
             ui.set_min_width(210.0);
             if ui.add(Button::new("Files …").shortcut_text(shortcut("O"))).clicked() {
                 self.open_dialog(&ctx, false);
@@ -1112,6 +1128,9 @@ impl App {
 
     /// What a stream does, and what to do with it. Laid out from the right.
     fn live_menu(&mut self, ui: &mut Ui, theme: &Theme) {
+        if WEB {
+            return;
+        }
         let ctx = ui.ctx().clone();
         let Some(Tab { stream: Some(stream), body, plots, .. }) = self.tabs.get_mut(self.active) else { return };
         let state = stream.state();
@@ -1121,7 +1140,7 @@ impl App {
             State::Ended(text) => ("Ended", theme.overlay, text),
         };
         let mut save = false;
-        let menu = ui.menu_button(RichText::new(format!("● {word}")).color(color), |ui| {
+        let menu = theme::menu(ui, RichText::new(format!("● {word}")).color(color), |ui| {
             ui.set_min_width(210.0);
             ui.set_max_width(300.0);
             let faint = |t: &str| egui::Label::new(RichText::new(t).size(12.0).color(theme.subtext)).wrap();
@@ -1146,7 +1165,7 @@ impl App {
                 stream.stop();
             }
         });
-        menu.response.on_hover_text(text);
+        menu.on_hover_text(text);
         if let Body::Ready(doc) = body
             && doc.x.as_ref().is_some_and(|x| x.sorted())
             && !doc.follows()
@@ -1194,7 +1213,7 @@ impl App {
         if !self.narrow && ui.button("?").on_hover_text("Controls").clicked() {
             self.show_controls = true;
         }
-        ui.menu_button("View", |ui| {
+        theme::menu(ui, "View", |ui| {
             ui.set_width(228.0);
             scrolled(ui, 64.0, |ui| {
                 if let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
@@ -1275,7 +1294,7 @@ impl App {
             return;
         }
         let label = if auto { "Config: automatic".to_owned() } else { format!("Config: {}", doc.config.name) };
-        ui.menu_button(label, |ui| {
+        theme::menu(ui, label, |ui| {
             ui.set_min_width(210.0);
             if choice(ui, auto, "Automatic").clicked() {
                 apply = Some(Config::default());
@@ -1405,6 +1424,9 @@ impl App {
     }
 
     fn source_dialog(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if WEB {
+            return;
+        }
         let Some(ask) = &mut self.ask else { return };
         let modal = dialog(ctx, "source").show(ctx, |ui| ask.show(ui, theme, primary(theme, "Load")));
         let closed = modal.should_close();
@@ -1423,6 +1445,9 @@ impl App {
     }
 
     fn connect_dialog(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if WEB {
+            return;
+        }
         let Some(connect) = &mut self.connect else { return };
         let modal = dialog(ctx, "connect").show(ctx, |ui| connect.show(ui, theme, primary(theme, "Open")));
         let closed = modal.should_close();
@@ -1748,6 +1773,7 @@ fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loade
 }
 
 /// Loads what is not in files.
+#[cfg(not(target_arch = "wasm32"))]
 fn in_background(ctx: &egui::Context, load: impl FnOnce() -> Result<Doc, Failure> + Send + 'static) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
@@ -1755,11 +1781,15 @@ fn in_background(ctx: &egui::Context, load: impl FnOnce() -> Result<Doc, Failure
         let _ = tx.send((None, load().map(|d| vec![d])));
         ctx.request_repaint();
     });
-    Loaded {
-        rx,
-        #[cfg(target_arch = "wasm32")]
-        _wanted: Default::default(),
-    }
+    Loaded { rx }
+}
+
+/// Only the desktop version can. Since nothing is called, the page is free of all that reads files, which its workers have.
+#[cfg(target_arch = "wasm32")]
+fn in_background(_: &egui::Context, _: impl FnOnce() -> Result<Doc, Failure> + Send + 'static) -> Loaded {
+    let (tx, rx) = mpsc::channel();
+    let _ = tx.send((None, Err("Sources need the desktop app".to_owned().into())));
+    Loaded { rx, _wanted: Default::default() }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1890,7 +1920,7 @@ fn notes(doc: &Doc) -> Vec<&str> {
 fn remarks(doc: &Doc, ui: &mut Ui, theme: &Theme) {
     let notes = notes(doc);
     if !notes.is_empty() {
-        ui.menu_button(RichText::new("!").font(semibold(14.0)).color(theme.warning()), |ui| {
+        theme::menu(ui, RichText::new("!").font(semibold(14.0)).color(theme.warning()), |ui| {
             ui.set_max_width(260.0);
             notes.iter().for_each(|n| _ = ui.add(egui::Label::new(*n).wrap()));
         });

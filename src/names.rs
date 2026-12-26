@@ -571,7 +571,7 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
         if all {
             let name = doc.x.as_ref().map_or("choose …", |x| x.name.as_str());
             let text = format!("x axis: {name}");
-            ui.menu_button(text, |ui| {
+            crate::theme::menu(ui, text, |ui| {
                 let room = (ui.ctx().content_rect().height() - 40.0).min(380.0);
                 egui::ScrollArea::vertical().max_height(room).show(ui, |ui| x_choices(doc, ui));
             });

@@ -4,6 +4,7 @@ target = "web/index.html"
 dist = "target/web"
 # Works in any folder of a server.
 public_url = "./"
+minify = "on_release"
 
 [tools]
 wasm_bindgen = "0.2.130"
