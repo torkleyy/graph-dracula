@@ -665,6 +665,10 @@ pub struct Settings {
     /// The same on a narrow screen, where they do so from the start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub names_folded_narrow: Option<bool>,
+    /// If they are not in the column, they stand in the plots as a legend.
+    pub names_inside: bool,
+    /// Show the values next to the pointer.
+    pub tooltip: bool,
     /// Width and height of the window when it was closed.
     pub window: Option<[f32; 2]>,
     pub recent: Vec<PathBuf>,
@@ -677,6 +681,14 @@ pub struct Settings {
     /// The addresses of live streams that were opened last, one of each kind.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub streams: Vec<String>,
+}
+
+/// Where the names of the channels stand: in relation to the plots.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    Beside,
+    Above,
+    Inside,
 }
 
 impl Settings {
@@ -702,7 +714,24 @@ impl Settings {
         self.streams.push(address.to_owned());
     }
 
-    /// Whether the names stand above the plots.
+    pub fn place(&self, narrow: bool) -> Place {
+        match self.names_inside {
+            _ if !self.folds_names(narrow) => Place::Beside,
+            true => Place::Inside,
+            false => Place::Above,
+        }
+    }
+
+    pub fn place_names(&mut self, narrow: bool, place: Place) {
+        if self.folds_names(narrow) != (place != Place::Beside) {
+            self.toggle_names(narrow);
+        }
+        if place != Place::Beside {
+            self.names_inside = place == Place::Inside;
+        }
+    }
+
+    /// Whether the names stand above or in the plots.
     pub fn folds_names(&self, narrow: bool) -> bool {
         if narrow { self.names_folded_narrow.unwrap_or(true) } else { self.names_folded }
     }
@@ -734,6 +763,22 @@ mod tests {
     fn settings_of_older_versions_load() {
         let s: Settings = toml::from_str("theme = \"mocha\"\nlayout = \"instrument\"").unwrap();
         assert!(s.theme == crate::theme::Choice::Mocha && !s.names_folded);
+    }
+
+    #[test]
+    fn names_go_back_to_where_they_were() {
+        let mut s = Settings::default();
+        assert_eq!((s.place(false), s.place(true)), (Place::Beside, Place::Above));
+        s.place_names(false, Place::Inside);
+        assert_eq!(s.place(false), Place::Inside);
+        s.toggle_names(false);
+        assert_eq!(s.place(false), Place::Beside);
+        s.toggle_names(false);
+        assert_eq!(s.place(false), Place::Inside);
+        s.place_names(false, Place::Above);
+        s.place_names(false, Place::Beside);
+        s.toggle_names(false);
+        assert_eq!(s.place(false), Place::Above);
     }
 
     #[test]

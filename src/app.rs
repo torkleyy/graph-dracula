@@ -2,7 +2,7 @@
 
 use crate::{
     ask::{self, Ask},
-    config::{self, Config, Settings, SourceConfig},
+    config::{self, Config, Place, Settings, SourceConfig},
     connect::{self, Connect},
     doc::{Doc, Input, Open, Range},
     events,
@@ -73,7 +73,7 @@ const KEYS: [(&str, &str); 12] = [
     ("C", "Copy the view as an image"),
     ("E", "List the events"),
     ("Y", "Fit y to the visible range"),
-    ("B", "Names beside or above the plots"),
+    ("B", "Names beside the plots and back"),
     ("0", "Reset the zoom"),
     ("⇥", "Next file, with Shift the previous one"),
 ];
@@ -1048,7 +1048,11 @@ impl App {
                 && doc.x.is_some()
             {
                 let folded = self.settings.folds_names(self.narrow);
-                let what = if folded { "Names beside the plots" } else { "Names above the plots" };
+                let what = match self.settings.names_inside {
+                    _ if folded => "Names beside the plots",
+                    true => "Names in the plots",
+                    false => "Names above the plots",
+                };
                 let hint = format!("{what} ({})", shortcut("B"));
                 if fold_button(ui, theme, folded).on_hover_text(hint).clicked() {
                     self.settings.toggle_names(self.narrow);
@@ -1212,11 +1216,27 @@ impl App {
                     if ui.add(fit).on_hover_text(what).clicked() {
                         self.toggle_fit();
                     }
-                    let mark = if self.settings.folds_names(self.narrow) { "" } else { "✓ " };
-                    let names = self.keyed(format!("{mark}Names beside the plots"), "B");
-                    let what = "Otherwise they stand above the plots, which get wider";
-                    if ui.add(names).on_hover_text(what).clicked() {
-                        self.settings.toggle_names(self.narrow);
+                    ui.menu_button("Names", |ui| {
+                        ui.set_min_width(190.0);
+                        let now = self.settings.place(self.narrow);
+                        for (place, name) in [
+                            (Place::Beside, "Beside the plots"),
+                            (Place::Above, "Above the plots"),
+                            (Place::Inside, "In the plots, as a legend"),
+                        ] {
+                            if choice(ui, now == place, name).clicked() {
+                                self.settings.place_names(self.narrow, place);
+                            }
+                        }
+                    });
+                    // A finger does not point at anything.
+                    if !self.touch {
+                        let mark = if self.settings.tooltip { "✓ " } else { "" };
+                        let what = "A card next to the pointer has the values of the plot";
+                        let values = Button::new(format!("{mark}Values at the pointer"));
+                        if ui.add(values).on_hover_text(what).clicked() {
+                            self.settings.tooltip ^= true;
+                        }
                     }
                     if listable {
                         let mark = if self.settings.events { "✓ " } else { "" };
@@ -1972,6 +1992,8 @@ impl eframe::App for App {
                 gpu: &self.gpu,
                 fit_y: self.settings.fit_y,
                 folded,
+                legend: self.settings.names_inside,
+                tooltip: self.settings.tooltip,
                 touch: self.touch,
                 compact: folded && self.narrow && self.touch,
                 clean: self.copying.is_clean(),

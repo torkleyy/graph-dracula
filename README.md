@@ -17,7 +17,8 @@ A small, fast viewer for time series in CSV, Excel, Parquet and other files. Run
 - **A list of events**: when each error, state or bit began and how long it lasted. A click goes there.
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
-- **Names and values next to the lines**: in a column beside the plots or, to make these wider, in a row above each.
+- **Names and values next to the lines**: in a column beside the plots or, to make these wider, in a row above each or
+  in the plots as a legend. The values can stand at the pointer, too.
 - **Live streams** from a serial port, TCP, UDP or another program. See [Live streams](#live-streams).
 - **Works on phones**, upright and sideways, in the browser.
 - **Loads from servers, too**, if a config names an address that answers with CSV.
@@ -69,7 +70,7 @@ go by name. Rows with the same time become one, so it also works for devices tha
 | ⌘/Ctrl + S, C | Save the view as a config, copy it as an image |
 | ⌘/Ctrl + Y, 0 | Fit y to the visible range, reset the view |
 | ⌘/Ctrl + E | List the events |
-| ⌘/Ctrl + B | Names beside or above the plots |
+| ⌘/Ctrl + B | Names beside the plots or, as chosen under **View › Names**, above or in them |
 | Ctrl + Tab | Next file, with Shift the previous one |
 | Right-click an axis | Type exact limits; ignore outliers; time zone and clock of the x axis |
 | Right-click a plot | Hide it |
@@ -99,8 +100,9 @@ With a finger, on a phone or a tablet:
 On narrow screens, the names stand above the plots until you change that in the top bar. **Config** and
 **Controls** are under **View** there.
 
-**View** has the themes. Hidden channels and new formulas are under **+ more** below the names or, if these stand
-above the plots, under **Channels** in the top bar.
+**View** has the themes, and **Values at the pointer** for a card with the values of the plot. Hidden channels and new
+formulas are under **+ more** below the names or, if these stand above or in the plots, under **Channels** in the top
+bar.
 
 ## Formats
 
