@@ -37,6 +37,8 @@ const WEB: bool = cfg!(target_arch = "wasm32");
 const LOGO: usize = 88;
 /// A window below this width is narrow, such as on a phone that is held upright.
 const NARROW: f32 = 560.0;
+/// Tabs are not wider than this, so that a long name leaves room for others.
+const WIDEST: f32 = 280.0;
 /// The radius of the corners where the open tab meets the edge of the bar.
 const EAR: f32 = 7.0;
 
@@ -1164,7 +1166,7 @@ impl App {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     // The button to close the tab has to stay in sight.
                     let width = ui.available_width();
-                    let room = if self.narrow { width - 2.0 * EAR } else { f32::INFINITY };
+                    let room = WIDEST.min(width - 2.0 * EAR);
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
@@ -1184,6 +1186,10 @@ impl App {
                                 let mut paths: Vec<_> = tab.files().iter().map(|f| f.display().to_string()).collect();
                                 if paths.len() > 20 {
                                     paths.splice(20.., [format!("and {} more", tab.joined.len() - 20)]);
+                                }
+                                // The path does not tell all of a name that was cut.
+                                if paths.is_empty() || tab.sheet().is_some() {
+                                    paths.insert(0, tab.title());
                                 }
                                 let r = r.on_hover_text(paths.join("\n"));
                                 if r.clicked() {
