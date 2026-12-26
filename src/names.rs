@@ -1,6 +1,6 @@
 //! The names of the channels: in a column next to the plots or, if that is folded, above or in them. A swatch
-//! shows or hides its channel, a click on a name opens the editor, and dragging a name moves the
-//! channel to another plot.
+//! shows or hides its channel, or all others if Alt is held. A click on a name opens the editor, and dragging a name
+//! moves the channel to another plot.
 
 use crate::{
     axis::{self, XKind},
@@ -113,8 +113,9 @@ fn swatch(ui: &Ui, theme: &Theme, c: &Channel, at: Pos2, size: f32, fresh: bool)
     }
 }
 
-fn toggle(doc: &mut Doc, i: usize) {
-    doc.toggle(i);
+/// After a click on a swatch.
+fn toggle(doc: &mut Doc, ui: &Ui, i: usize) {
+    if ui.input(|input| input.modifiers.alt) { doc.show_only(i) } else { doc.toggle(i) }
 }
 
 /// Lets a name react to the pointer. Returns whether it is hovered.
@@ -139,7 +140,7 @@ pub fn react(
         let r = r.on_hover_cursor(CursorIcon::PointingHand);
         hovered |= r.hovered();
         if r.clicked() {
-            toggle(doc, i);
+            toggle(doc, ui, i);
         }
     }
     if hovered && doc.channels[i].visible {
@@ -651,7 +652,7 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
         let mut found: Vec<usize> = (0..doc.channels.len()).filter(|i| hit(&doc.channels[*i])).collect();
         found.sort_by_key(|i| doc.channels[*i].plot.unwrap_or(usize::MAX));
         // The rest of the menu has to fit as well.
-        let room = (ui.ctx().content_rect().height() - 230.0).clamp(90.0, 380.0);
+        let room = (ui.ctx().content_rect().height() - 260.0).clamp(90.0, 380.0);
         egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut group = None;
@@ -692,11 +693,15 @@ pub fn menu(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, theme: &Theme, text:
                 let g = cut(ui, c.name.clone(), FontId::proportional(13.0), color, row.width() - 72.0);
                 ui.painter().galley(pos2(row.left() + 26.0, row.center().y - g.size().y / 2.0), g, color);
                 if r.clicked() {
-                    toggle(doc, i);
+                    toggle(doc, ui, i);
                 }
             }
         });
         ui.separator();
+        let any = doc.channels.iter().any(|c| c.visible);
+        if ui.add_enabled(any, egui::Button::new("Hide all channels")).clicked() {
+            doc.hide_all();
+        }
         if ui.button("New formula …").on_hover_text("Add a channel computed from others").clicked() {
             edit = Some(doc.add_computed());
             (st.names.typing, st.names.fresh) = (true, edit);

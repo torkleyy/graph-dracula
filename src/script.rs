@@ -1,10 +1,11 @@
 //! Scripted input and screenshots for visual checks (`--features script`).
 //!
 //! `GRAPH_DRACULA_SCRIPT` names a file with one command per line:
-//! `move x y`, `down left|right`, `up left|right`, `tap` (both in one frame), `scroll dx dy`, `shift on|off`, `cmd KEY`,
-//! `ctrl KEY`, `key KEY`, `text …`, `set theme NAME`, `size w h`, `wait FRAMES`, `shot file.bmp`, `bench FRAMES`
-//! (zooms in and out, prints CPU times; `bench FRAMES hover|pan|still` does something else meanwhile), `cpu NAME` (prints
-//! the CPU time of all threads since the last one), `quit`. Each runs in its own frame, once all files are loaded.
+//! `move x y`, `down left|right`, `up left|right`, `tap` (both in one frame), `scroll dx dy`, `shift on|off`,
+//! `alt on|off`, `cmd KEY`, `ctrl KEY`, `key KEY`, `text …`, `set theme NAME`, `size w h`, `wait FRAMES`,
+//! `shot file.bmp`, `bench FRAMES` (zooms in and out, prints CPU times; `bench FRAMES hover|pan|still` does something else
+//! meanwhile), `cpu NAME` (prints the CPU time of all threads since the last one), `quit`. Each runs in its own frame, once
+//! all files are loaded.
 //! Copying the view writes `copy.bmp` next to the settings instead of using the clipboard.
 
 use crate::config::Settings;
@@ -128,8 +129,9 @@ impl Script {
                 });
                 self.settle = 20;
             }
-            "shift" => {
-                self.modifiers.shift = args == ["on"];
+            "shift" | "alt" => {
+                let key = if command == "alt" { &mut self.modifiers.alt } else { &mut self.modifiers.shift };
+                *key = args == ["on"];
                 raw.events.push(Event::ModifiersChanged(self.modifiers));
             }
             "set" => match (args.first(), toml::from_str::<Settings>(&format!("{} = {:?}", args[0], args[1]))) {

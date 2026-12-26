@@ -156,6 +156,8 @@ pub struct Channel {
     pub lookup: Option<String>,
     pub bits: BTreeMap<u8, BitDetails>,
     pub visible: bool,
+    /// It was visible until another one was shown alone.
+    set_aside: bool,
     pub cache: Option<Result<Arc<Cache>, String>>,
 }
 
@@ -1159,6 +1161,7 @@ impl Doc {
             lookup: None,
             bits: BTreeMap::new(),
             visible: false,
+            set_aside: false,
             cache: None,
         }
     }
@@ -1456,6 +1459,7 @@ impl Doc {
             lookup: None,
             bits: BTreeMap::new(),
             visible: true,
+            set_aside: false,
             cache: None,
         }
     }
@@ -1521,6 +1525,29 @@ impl Doc {
             self.channels[i].visible ^= true;
         }
         self.refresh();
+    }
+
+    /// Hides all channels, also those in hidden plots, which come back with the first one that is switched on.
+    pub fn hide_all(&mut self) {
+        self.channels.iter_mut().for_each(|c| (c.visible, c.set_aside) = (false, false));
+        self.refresh();
+    }
+
+    /// Hides all channels but one. If it is the only one already, the others come back.
+    pub fn show_only(&mut self, i: usize) {
+        let visible = self.channels.iter().filter(|c| c.visible).count();
+        if visible == 1 && self.channels[i].visible && !self.is_hidden(&self.channels[i]) {
+            self.channels.iter_mut().for_each(|c| c.visible |= std::mem::take(&mut c.set_aside));
+            self.refresh();
+            return;
+        }
+        // From one channel alone to the next, the others stay those from before the first.
+        let again = visible < 2 && self.channels.iter().any(|c| c.set_aside);
+        for c in &mut self.channels {
+            c.set_aside = if again { c.set_aside } else { c.visible };
+            c.visible = false;
+        }
+        self.toggle(i);
     }
 
     /// An empty window would look broken.
@@ -2896,6 +2923,44 @@ mod tests {
         d.plots.iter_mut().for_each(|p| p.hidden = true);
         d.prune();
         assert!(d.plots.iter().all(|p| !p.hidden));
+    }
+
+    #[test]
+    fn all_channels_or_all_but_one_are_hidden() {
+        let f = Live::new("alone");
+        f.write("time,a,b,c,d", 0..20, |i| format!("2025-01-01 00:00:{i:02},{},{},{},{}", i % 7, i % 4, i % 3, i % 5));
+        let mut d = f.open();
+        let [a, b, c, e] = ["a", "b", "c", "d"].map(|n| d.channels.iter().position(|c| c.name == n).unwrap());
+        d.move_to(b, 9);
+        d.toggle(e);
+        let shown = |d: &Doc| (0..d.channels.len()).filter(|i| d.channels[*i].visible).collect::<Vec<_>>();
+        assert_eq!(shown(&d), [a, b, c]);
+        d.show_only(a);
+        assert_eq!(shown(&d), [a]);
+        d.show_only(b);
+        assert_eq!(shown(&d), [b]);
+        d.show_only(b);
+        assert_eq!(shown(&d), [a, b, c], "those from before the first");
+        // Others that are switched on meanwhile count as well.
+        d.show_only(a);
+        d.toggle(e);
+        d.show_only(a);
+        d.show_only(a);
+        assert_eq!(shown(&d), [a, e]);
+        // One in a hidden plot brings the plot back, but nothing else in it.
+        let plot = d.channels[b].plot.unwrap();
+        d.move_to(c, plot);
+        d.plots[plot].hidden = true;
+        d.show_only(b);
+        assert!(shown(&d) == [b] && !d.plots[plot].hidden);
+        d.show_only(b);
+        d.hide_all();
+        assert!(shown(&d).is_empty() && d.plots.len() == 2);
+        // After that, nothing comes back by itself.
+        d.toggle(c);
+        d.show_only(c);
+        assert_eq!(shown(&d), [c]);
+        assert!(shown(&f.again(&d)) == [c]);
     }
 
     #[test]

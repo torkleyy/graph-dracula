@@ -42,7 +42,7 @@ const WIDEST: f32 = 280.0;
 /// The radius of the corners where the open tab meets the edge of the bar.
 const EAR: f32 = 7.0;
 
-const MOUSE: [(&str, &str); 11] = [
+const MOUSE: [(&str, &str); 12] = [
     ("Scroll, pinch", "Zoom at the pointer"),
     ("Drag, sideways scroll", "Pan"),
     ("Right drag, Shift + left drag", "Zoom to a range of x"),
@@ -53,6 +53,7 @@ const MOUSE: [(&str, &str); 11] = [
     ("Right-click a plot", "Hide it"),
     ("Drag the gap between plots", "Change their heights"),
     ("Click a name, its swatch", "Edit or hide the channel"),
+    ("⌥ + click a swatch", "Show only that channel"),
     ("Drag a name", "Move it to another plot"),
 ];
 /// Rows that arrived over a longer time than this do not go away without a question.
@@ -1571,7 +1572,9 @@ impl App {
                     (key, *what)
                 });
                 let keys: Vec<_> = keys.collect();
-                let mouse = MOUSE.map(|(k, what)| (if is_mac() { k.to_owned() } else { k.replace('⌘', "Ctrl") }, what));
+                let mouse = MOUSE.map(|(k, what)| {
+                    (if is_mac() { k.to_owned() } else { k.replace('⌘', "Ctrl").replace('⌥', "Alt") }, what)
+                });
                 let touch = TOUCH.map(|(k, what)| (k.to_owned(), what));
                 let both = [("Mouse", &mouse[..]), ("Keyboard", &keys[..])];
                 let shown = if self.touch { &[("Touch", &touch[..])][..] } else { &both[..] };

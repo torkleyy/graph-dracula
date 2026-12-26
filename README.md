@@ -93,6 +93,7 @@ Folders with other files load as a whole.
 | Drag the gap between two plots | Change their heights; double-click evens them out |
 | Click a name | Edit the channel: colour, formula, unit, style, axis; show it in another plot, too |
 | Click a swatch | Show or hide the channel |
+| Alt + click a swatch | Show only that channel; again, the others come back |
 | Click the name of the x axis | Use another column |
 | Drag a name | Move the channel to another plot, or below the last for a new one |
 
@@ -118,7 +119,7 @@ On narrow screens, the names stand above the plots until you change that in the 
 
 **View** has the themes, and **Values at the pointer** for a card with the values of the plot. Hidden channels and new
 formulas are under **+ more** below the names or, if these stand above or in the plots, under **Channels** in the top
-bar.
+bar. **Hide all channels** is there, too, to begin with an empty view and switch on only what you need.
 
 ## Formats
 
