@@ -699,6 +699,8 @@ pub struct Strip {
     places: usize,
 }
 
+crate::pack!(Strip { head, missing, chunks, tail, places });
+
 impl Strip {
     /// `row` is the one of the first value.
     pub fn new(row: usize) -> Self {

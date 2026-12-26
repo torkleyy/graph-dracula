@@ -184,7 +184,7 @@ impl Job {
         let script = link(&program.get(0).as_string().unwrap_or_default())?;
         let start = link(&format!(
             "import init from {script:?};
-            self.onmessage = (e) => init({{ module_or_path: e.data }})
+            self.onmessage = (e) => init({{ module_or_path: self.program = e.data }})
                 .then(() => postMessage(true), (error) => setTimeout(() => {{ throw error; }}));"
         ))?;
         let options = WorkerOptions::new();

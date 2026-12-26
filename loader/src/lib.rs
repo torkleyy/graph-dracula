@@ -1,7 +1,10 @@
 //! Loads files for the page of the web version, see `src/worker.rs` in the app.
 #![cfg(target_arch = "wasm32")]
 
+mod crew;
+
 use engine::{
+    csv::share,
     cut::Cut,
     load::{self, Choice, Failure, Input, VERSION},
     parcel::{Pack, Sender},
@@ -23,6 +26,14 @@ thread_local! {
 struct Passed {
     number: usize,
     size: u64,
+}
+
+impl Passed {
+    fn new(file: File) -> Self {
+        let (number, size) = (FILES.with_borrow(Vec::len), file.size() as u64);
+        FILES.with_borrow_mut(|f| f.push(file));
+        Self { number, size }
+    }
 }
 
 impl Source for Passed {
@@ -52,11 +63,7 @@ fn answer(request: &Array) -> (Vec<u8>, Sender) {
     let mut files: Vec<load::File> = Vec::new();
     for (input, content) in inputs.into_iter().zip(Array::from(&request.get(1)).iter()) {
         let content: Result<Box<dyn Source + Send>, String> = match content.dyn_into::<File>() {
-            Ok(file) => {
-                let (number, size) = (FILES.with_borrow(Vec::len), file.size() as u64);
-                FILES.with_borrow_mut(|f| f.push(file));
-                Ok(Box::new(Passed { number, size }))
-            }
+            Ok(file) => Ok(Box::new(Passed::new(file))),
             Err(other) => match other.as_string() {
                 Some(e) => Err(e),
                 None => Ok(Box::new(Uint8Array::from(other).to_vec())),
@@ -83,30 +90,76 @@ fn failed(why: Failure) -> (Vec<u8>, Sender) {
     (out, Sender::new(std::iter::empty()))
 }
 
-/// Waits for the page to ask for files, and then for one piece after the other.
+/// What a message is about.
+enum Task {
+    /// The first one tells.
+    None,
+    /// The page asks for one piece after the other.
+    Send(Sender),
+    /// Another worker needs help.
+    Help(crew::Helper),
+}
+
+thread_local! {
+    static TASK: RefCell<Task> = const { RefCell::new(Task::None) };
+}
+
+fn scope() -> DedicatedWorkerGlobalScope {
+    js_sys::global().unchecked_into()
+}
+
+/// Sends bytes, without a copy on the way.
+fn send(data: &[u8]) {
+    let data = Uint8Array::from(data);
+    let _ = scope().post_message_with_transfer(&data, &Array::of1(&data.buffer()));
+}
+
+/// Loads files for the page. Others help with a large one.
+fn load(request: Array) {
+    let files = Array::from(&request.get(1));
+    let file = files.get(0).dyn_into::<File>().ok().filter(|_| files.length() == 1);
+    if file.is_some() {
+        share::offer();
+    }
+    let give = |(data, pieces): (Vec<u8>, Sender)| {
+        TASK.set(Task::Send(pieces));
+        send(&data);
+    };
+    let first = answer(&request);
+    let (Some(plan), Some(file)) = (share::plan(), file) else { return give(first) };
+    crew::read(plan, file, move |blocks| {
+        if let Some(blocks) = blocks {
+            // Only one after the other, since the memory of this program may not have room for all.
+            share::found(blocks.into_iter().map(|b| b.to_vec()));
+        }
+        give(answer(&request));
+    });
+}
+
+/// Waits for the page or another worker to say what to do.
 #[wasm_bindgen(start)]
 pub fn serve() {
-    let page: DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
-    let to = page.clone();
-    panic::set_hook(Box::new(move |info| _ = to.post_message(&info.to_string().into())));
-    let (to, mut pieces) = (page.clone(), None::<Sender>);
-    let ask = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
-        let data = match &mut pieces {
-            Some(p) => p.next(),
-            None => {
-                let (data, all) = answer(&e.data().unchecked_into());
-                pieces = Some(all);
-                Some(data)
+    panic::set_hook(Box::new(|info| _ = scope().post_message(&info.to_string().into())));
+    let ask = Closure::<dyn FnMut(MessageEvent)>::new(|e: MessageEvent| match TASK.replace(Task::None) {
+        Task::None => {
+            let request: Array = e.data().unchecked_into();
+            match crew::Helper::new(&request) {
+                Some(helper) => TASK.set(Task::Help(helper)),
+                None => load(request),
             }
-        };
-        let _ = match data {
-            Some(d) => {
-                let d = Uint8Array::from(&d[..]);
-                to.post_message_with_transfer(&d, &Array::of1(&d.buffer()))
+        }
+        Task::Send(mut pieces) => {
+            match pieces.next() {
+                Some(d) => send(&d),
+                None => _ = scope().post_message(&JsValue::NULL),
             }
-            None => to.post_message(&JsValue::NULL),
-        };
+            TASK.set(Task::Send(pieces));
+        }
+        Task::Help(mut helper) => {
+            helper.go_on(&e.data());
+            TASK.set(Task::Help(helper));
+        }
     });
-    page.set_onmessage(Some(ask.as_ref().unchecked_ref()));
+    scope().set_onmessage(Some(ask.as_ref().unchecked_ref()));
     ask.forget();
 }

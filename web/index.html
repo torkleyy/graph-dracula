@@ -86,8 +86,11 @@
       // Failures that the app cannot report itself, such as a missing file or too little memory.
       const fail = (e) => {
         const box = document.getElementById("message");
-        if (!box.textContent || box.textContent.startsWith("Loading"))
-          box.textContent = `Graph Dracula stopped. Reload the page to start it again.\n\n${e}`;
+        // Browsers without SIMD cannot compile the app.
+        const why = /CompileError/.test(e)
+          ? "Graph Dracula could not start. It needs a browser from 2023 or later."
+          : "Graph Dracula stopped. Reload the page to start it again.";
+        if (!box.textContent || box.textContent.startsWith("Loading")) box.textContent = `${why}\n\n${e}`;
       };
       addEventListener("error", (e) => fail(e.message));
       addEventListener("unhandledrejection", (e) => fail(e.reason));

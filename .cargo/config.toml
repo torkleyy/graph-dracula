@@ -1,0 +1,3 @@
+# The web version works on many values at once. Browsers can do this since 2021, and Safari since March 2023.
+[target.wasm32-unknown-unknown]
+rustflags = ["-Ctarget-feature=+simd128"]

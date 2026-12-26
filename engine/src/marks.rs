@@ -43,8 +43,20 @@ pub fn marks<const N: usize>(bytes: &[u8; 64], of: [u8; N]) -> [u64; N] {
     }
 }
 
+#[cfg(target_feature = "simd128")]
+#[inline(always)]
+pub fn marks<const N: usize>(bytes: &[u8; 64], of: [u8; N]) -> [u64; N] {
+    use std::arch::wasm32::*;
+    // All four loads are within the 64 bytes.
+    let v = [0, 16, 32, 48].map(|at| unsafe { v128_load(bytes.as_ptr().add(at).cast()) });
+    of.map(|b| {
+        let [a, b, c, d] = v.map(|v| u8x16_bitmask(u8x16_eq(v, u8x16_splat(b))) as u64);
+        a | b << 16 | c << 32 | d << 48
+    })
+}
+
 /// The same for all others, eight bytes at a time.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_feature = "simd128")))]
 #[inline(always)]
 pub fn marks<const N: usize>(bytes: &[u8; 64], of: [u8; N]) -> [u64; N] {
     const LOW: u64 = u64::from_ne_bytes([0x7f; 8]);
