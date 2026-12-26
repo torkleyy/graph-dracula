@@ -37,6 +37,8 @@ const WEB: bool = cfg!(target_arch = "wasm32");
 const LOGO: usize = 88;
 /// A window below this width is narrow, such as on a phone that is held upright.
 const NARROW: f32 = 560.0;
+/// The radius of the corners where the open tab meets the edge of the bar.
+const EAR: f32 = 7.0;
 
 const MOUSE: [(&str, &str); 11] = [
     ("Scroll, pinch", "Zoom at the pointer"),
@@ -290,10 +292,13 @@ impl Copying {
 pub struct App {
     tabs: Vec<Tab>,
     active: usize,
+    /// The number of the tab that the bar has scrolled to, and the room for tabs at that time.
+    in_sight: (u64, f32),
     next_id: u64,
     settings: Settings,
     saved: Settings,
-    applied: Option<(*const Theme, bool)>,
+    /// The theme, whether it is for touch, and whether there are tabs.
+    applied: Option<(*const Theme, bool, bool)>,
     /// The last input came from a finger.
     touch: bool,
     /// There is little room from left to right, see `NARROW`.
@@ -343,6 +348,7 @@ impl App {
         let mut app = Self {
             tabs: Vec::new(),
             active: 0,
+            in_sight: (0, 0.0),
             next_id: 1,
             saved: settings.clone(),
             settings,
@@ -1104,9 +1110,14 @@ impl App {
         }
     }
 
+    /// Without tabs, nothing has to stand out from the bar.
+    fn bar(&self, theme: &Theme) -> Color32 {
+        if self.tabs.is_empty() { theme.window() } else { theme.bar() }
+    }
+
     fn top_bar(&mut self, ui: &mut Ui, theme: &Theme) {
         let ctx = ui.ctx().clone();
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             self.open_menu(ui, theme);
             if let Some(Tab { body: Body::Ready(doc), plots, .. }) = self.tabs.get_mut(self.active)
@@ -1149,20 +1160,26 @@ impl App {
                 if whole {
                     self.load_whole(&ctx);
                 }
+                ui.add_space(8.0);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     // The button to close the tab has to stay in sight.
-                    let room = if self.narrow { ui.available_width() - 48.0 } else { f32::INFINITY };
+                    let width = ui.available_width();
+                    let room = if self.narrow { width - 2.0 * EAR } else { f32::INFINITY };
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
+                            ui.add_space(EAR);
                             for (i, tab) in self.tabs.iter().enumerate() {
                                 let on = i == self.active;
                                 // The name of the file is on the first of its sheets.
                                 let beside = i > 0 && self.tabs[i - 1].is_from(&tab.path) && tab.joined.is_empty();
                                 let sheet = tab.sheet().filter(|_| beside).map(str::to_owned);
                                 let name = sheet.unwrap_or_else(|| tab.title());
-                                let color = if on { theme.text } else { theme.subtext };
-                                let r = ui.button(names::cut(ui, name, medium(13.0), color, room));
+                                let (r, close) = tab_button(ui, theme, tab.id, name, on, room);
+                                if on && self.in_sight != (tab.id, width) {
+                                    self.in_sight = (tab.id, width);
+                                    ui.scroll_to_rect(r.rect.expand(EAR), None);
+                                }
                                 egui::Popup::context_menu(&r).show(|ui| act = act.take().or(self.tab_menu(ui, i)));
                                 let mut paths: Vec<_> = tab.files().iter().map(|f| f.display().to_string()).collect();
                                 if paths.len() > 20 {
@@ -1172,12 +1189,11 @@ impl App {
                                 if r.clicked() {
                                     self.active = i;
                                 }
-                                let cross = RichText::new("×").color(theme.overlay);
-                                let hint = if WEB { "Close".into() } else { shortcut("W") };
-                                if r.middle_clicked() || (on && ui.button(cross).on_hover_text(hint).clicked()) {
+                                if r.middle_clicked() || close {
                                     act = Some(Act::Close(i));
                                 }
                             }
+                            ui.add_space(EAR);
                         });
                 });
             });
@@ -1928,6 +1944,59 @@ fn is_mac() -> bool {
     return cfg!(target_os = "macos");
 }
 
+/// The open tab is one surface with what is below the bar. The second result is whether to close the tab.
+fn tab_button(ui: &mut Ui, theme: &Theme, id: u64, name: String, on: bool, room: f32) -> (egui::Response, bool) {
+    const PAD: f32 = 11.0;
+    let cross = ui.spacing().interact_size.y - 6.0;
+    let color = if on { theme.text } else { theme.subtext };
+    let around = PAD + 6.0 + cross + 6.0;
+    let text = names::cut(ui, name.clone(), medium(13.0), color, room - around);
+    let size = vec2(around + text.size().x, ui.spacing().interact_size.y);
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    // Only the bar itself clips it from above and below.
+    let bottom = ui.clip_rect().bottom();
+    let whole = r.with_min_y(r.top() - 2.0).with_max_y(bottom);
+    let response = ui.interact(whole, ui.scope_id().with(id), Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, enabled, on, &name));
+    // The cross covers a part of the tab, which stays lit.
+    let lit = ui.rect_contains_pointer(whole) || response.has_focus();
+    let painter = ui.painter();
+    if on {
+        let fill = theme.window();
+        painter.rect_filled(whole, egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 }, fill);
+        // The corners at the bottom curve outwards.
+        for (x, side) in [(whole.left(), -EAR), (whole.right(), EAR)] {
+            let ear = egui::Rect::from_two_pos(pos2(x, bottom), pos2(x + side, bottom - EAR));
+            let painter = painter.with_clip_rect(ear.intersect(ui.clip_rect()));
+            painter.rect_filled(ear, 0.0, fill);
+            painter.circle_filled(pos2(x + side, bottom - EAR), EAR, theme.bar());
+        }
+    } else if lit {
+        let fill = if theme.dark { theme.surface0.gamma_multiply(0.8) } else { theme.surface1.gamma_multiply(0.6) };
+        painter.rect_filled(r.expand2(vec2(-2.0, 1.0)), 7.0, fill);
+    }
+    painter.galley(pos2(r.left() + PAD, r.center().y - text.size().y / 2.0), text, color);
+    if !on && !lit {
+        return (response, false);
+    }
+    let spot =
+        egui::Rect::from_center_size(pos2(r.right() - 6.0 - cross / 2.0, r.center().y), egui::Vec2::splat(cross));
+    // The keys close the open one.
+    let hint = if WEB || !on { "Close".into() } else { shortcut("W") };
+    let close = ui.interact(spot, response.id.with("close"), Sense::click()).on_hover_text(hint);
+    close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Close"));
+    let hovered = close.hovered() || close.has_focus();
+    if hovered {
+        ui.painter().rect_filled(spot, 5.0, theme.surface1);
+    }
+    let stroke = egui::Stroke::new(1.3, if hovered { theme.text } else { theme.overlay });
+    for arm in [vec2(3.2, 3.2), vec2(3.2, -3.2)] {
+        ui.painter().line_segment([spot.center() - arm, spot.center() + arm], stroke);
+    }
+    (response, close.clicked())
+}
+
 /// A window with a column, which is filled while the names stand there.
 fn fold_button(ui: &mut Ui, theme: &Theme, folded: bool) -> egui::Response {
     let size = egui::vec2(28.0, ui.spacing().interact_size.y);
@@ -2080,11 +2149,12 @@ impl eframe::App for App {
             // Fingers move the pointer as well.
             finger || (self.touch && (i.any_touches() || !mouse))
         });
-        if self.applied != Some((std::ptr::from_ref(theme), self.touch)) {
+        let now = Some((std::ptr::from_ref(theme), self.touch, !self.tabs.is_empty()));
+        if self.applied != now {
             theme.apply(&ctx, self.touch);
-            self.applied = Some((theme, self.touch));
+            self.applied = now;
             #[cfg(target_arch = "wasm32")]
-            crate::web::set_background(theme.window());
+            crate::web::set_background(theme.window(), self.bar(theme));
         }
         self.poll(&ctx);
         #[cfg(target_arch = "wasm32")]
@@ -2101,8 +2171,9 @@ impl eframe::App for App {
         self.shortcuts(&ctx);
 
         let window = theme.window();
-        let bar = egui::Frame::new().fill(window).inner_margin(egui::Margin::symmetric(8, 5));
-        egui::Panel::top("top").frame(bar).show_separator_line(false).show(ui, |ui| {
+        let bar = egui::Frame::new().fill(self.bar(theme)).inner_margin(egui::Margin::symmetric(8, 0));
+        let height = ctx.global_style().spacing.interact_size.y + if self.touch { 8.0 } else { 16.0 };
+        egui::Panel::top("top").exact_size(height).frame(bar).show_separator_line(false).show(ui, |ui| {
             if self.copying.is_clean() {
                 // A tooltip could reach into the picture.
                 ui.visuals_mut().disabled_alpha = 1.0;
