@@ -6,8 +6,9 @@ use crate::{
         self, AxisConfig, BitDetails, ChannelConfig, Config, Entry, Match, Names, PlotConfig, Side, Style, Text,
         TimeConfig,
     },
-    csv::{Data, Table, find_columns},
+    csv::{Data, Overrides, Table, find_columns},
     expr::{self, Expr, Scope},
+    folder::Folder,
     formats,
     join::Share,
     live::Lines,
@@ -16,7 +17,7 @@ use crate::{
     par,
     series::{self, Runs, Series},
     theme::Ink,
-    time::{SEC, Stamp},
+    time::{Backwards, SEC, Stamp},
     timeline::{
         Stats, XSource, detect_time, detect_x, extend_statistics, median_step, place, plain_values, statistics, times,
     },
@@ -292,6 +293,8 @@ pub struct Doc {
     pub config: Config,
     /// The server that the rows are from, if it was no file.
     pub feed: Option<Box<crate::source::Feed>>,
+    /// The folder of which this is a part.
+    pub folder: Option<Box<Folder>>,
     /// The rows are still arriving, and the last column has the times at which they did.
     pub live: bool,
     /// Where the file ended, if rows that are added to it can be read on their own.
@@ -471,6 +474,15 @@ pub struct Arrangement {
 }
 
 impl Arrangement {
+    /// How the file is read, and the columns of the x axis.
+    pub fn csv(&self) -> &Overrides {
+        &self.config.csv
+    }
+
+    pub fn x(&self) -> Option<&[String]> {
+        self.x.as_deref()
+    }
+
     /// Follows columns that had only numbers, and have names now.
     fn rename(&mut self, old: &[String], new: &[String]) {
         let numbered = |(i, name): (usize, &String)| name == &format!("Column {}", i + 1) || name == &new[i];
@@ -570,14 +582,16 @@ impl<'h> Plan<'h> {
         Ok(Self { path: path.to_owned(), how, configs, messages, choice })
     }
 
-    /// Makes a document, of which `finish` has to compute the channels.
-    pub fn document(&self, l: Loaded, start: Instant) -> Doc {
+    /// Makes a document, of which `finish` has to compute the channels. It may be a part of a `folder`.
+    pub fn document(&self, l: Loaded, start: Instant, folder: Option<Box<Folder>>) -> Doc {
         let config = match self.how {
             Open::Again(a) => a.config.clone(),
             _ => l.config.map(|i| self.choice.configs[i].clone()).unwrap_or_default(),
         };
         let files = (l.joined, l.shares);
-        let mut doc = Doc::idle(self.path.clone(), l.file, (l.table, l.stats), config, self.configs.clone(), files);
+        let configs = self.configs.clone();
+        let mut doc = Doc { folder, ..Doc::raw(self.path.clone(), l.file, (l.table, l.stats), configs, files, false) };
+        doc.apply(config);
         (doc.part, doc.several, doc.end) = (l.part, l.several, l.end);
         if let Open::Again(a) = self.how {
             doc.restore(a);
@@ -635,7 +649,7 @@ impl Doc {
         let path = files.first().map(|f| f.0.path.clone()).unwrap_or_default();
         let plan = Plan::new(&path, how)?;
         let loaded = load::load(files, join, &plan.choice)?;
-        let mut docs: Vec<_> = loaded.into_iter().map(|l| plan.document(l, start)).collect();
+        let mut docs: Vec<_> = loaded.into_iter().map(|l| plan.document(l, start, None)).collect();
         for d in &mut docs {
             d.finish();
             d.load_time = start.elapsed();
@@ -703,21 +717,7 @@ impl Doc {
         doc
     }
 
-    /// The same without the values of the channels, for which there is `finish`.
-    fn idle(
-        path: PathBuf,
-        file: String,
-        table: (Table, Vec<Stats>),
-        config: Config,
-        configs: Vec<Config>,
-        files: (usize, Vec<Share>),
-    ) -> Self {
-        let mut doc = Self::raw(path, file, table, configs, files, false);
-        doc.apply(config);
-        doc
-    }
-
-    /// Nothing but the rows.
+    /// Nothing but the rows. The values of the channels wait for `finish`.
     fn raw(
         path: PathBuf,
         file: String,
@@ -744,6 +744,7 @@ impl Doc {
             config: Config::default(),
             time: TimeConfig::default(),
             feed: None,
+            folder: None,
             live,
             end: None,
             chose_x: false,
@@ -832,7 +833,7 @@ impl Doc {
         self.config = config;
         self.layout();
         self.refresh();
-        self.view = self.full_view();
+        self.view = self.loaded_view();
     }
 
     fn detect_x(&self) -> Option<XSource> {
@@ -851,7 +852,10 @@ impl Doc {
 
     fn build_x(&self, source: XSource) -> Result<XAxis, String> {
         let received = self.live && source == XSource::Column(self.table.columns.len() - 1);
-        build_x(&self.table, &self.stats, source, &self.time, if received { Zone::Local } else { Zone::UTC })
+        // Which files are loaded must not change the times of the others.
+        let sorted = self.folder.as_ref().map(|_| Backwards::Sort);
+        let time = TimeConfig { backwards: sorted.or(self.time.backwards), ..self.time.clone() };
+        build_x(&self.table, &self.stats, source, &time, if received { Zone::Local } else { Zone::UTC })
     }
 
     fn looks(&self) -> Vec<Look> {
@@ -987,7 +991,8 @@ impl Doc {
         let channels = || self.channels.iter().map(|c| (column(c), c.without_values())).collect();
         Arrangement {
             config: self.config.clone(),
-            edited: (!same).then(|| (channels(), self.plots.clone())),
+            // Other files of a folder must not look different.
+            edited: (!same || self.folder.is_some()).then(|| (channels(), self.plots.clone())),
             x: self.x_names(),
             time: self.time.clone(),
         }
@@ -1001,6 +1006,15 @@ impl Doc {
             XSource::DateClock(d, c) => vec![d, c],
         };
         Some(columns.into_iter().map(|i| self.columns[i].clone()).collect())
+    }
+
+    /// The same with another arrangement, which may have another config.
+    pub fn arranged(mut self, a: &Arrangement) -> Self {
+        if self.config != a.config {
+            self.apply(a.config.clone());
+        }
+        self.restore(a);
+        self
     }
 
     fn restore(&mut self, a: &Arrangement) {
@@ -1062,11 +1076,15 @@ impl Doc {
             _ => 0.0,
         };
         let (full, was) = (self.full_view(), old.full_view());
-        if old.view != was {
+        // If the times of the other files were not known before, that was not all of the folder.
+        let known = old.folder.is_none() || old.goes_by_folder() || old.moments(old.view).is_none();
+        if old.view != was || !known {
             // A server is asked for what is in view, which then should not run away.
-            let follow =
-                if x.sorted() && old.view.1 >= was.1 && self.feed.is_none() { full.1 - (was.1 + shift) } else { 0.0 };
+            let follows = x.sorted() && known && old.view.1 >= was.1 && self.feed.is_none();
+            let follow = if follows { full.1 - (was.1 + shift) } else { 0.0 };
             self.view = (old.view.0 + shift + follow, old.view.1 + shift + follow);
+        } else {
+            self.view = full;
         }
         if self.plots.len() == old.plots.len() {
             for (new, old) in self.plots.iter_mut().zip(&old.plots) {
@@ -1090,7 +1108,7 @@ impl Doc {
                 self.channels.iter_mut().for_each(|c| c.cache = None);
                 self.plots.iter_mut().flat_map(|p| &mut p.axes).for_each(|a| a.manual = false);
                 self.refresh();
-                self.view = self.full_view();
+                self.view = self.loaded_view();
             }
             Err(e) => self.messages.push(e),
         }
@@ -1580,6 +1598,16 @@ impl Doc {
         self.shares.get(column).is_some_and(|s| s.patchy)
     }
 
+    /// The states that a column has in other files of a folder, so that each keeps its colour.
+    fn known_states(&self, s: &Source) -> Vec<f64> {
+        let (Some(_), Source::Column(i)) = (&self.folder, s) else { return Vec::new() };
+        match &self.table.columns[*i].data {
+            Data::Text { labels, .. } => (0..labels.len()).map(|i| i as f64).collect(),
+            Data::Number(_) => self.stats[*i].values().to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
     fn compute(&self, i: usize) -> Result<Cache, String> {
         let c = &self.channels[i];
         let values = match &c.source {
@@ -1592,7 +1620,8 @@ impl Doc {
         };
         let mut series = Series::new(values);
         series.sparse |= matches!(c.source, Source::Column(c) if self.is_patchy(c));
-        let mut cache = Cache { series, lanes: Vec::new(), states: Vec::new(), exact };
+        let states = self.known_states(&c.source);
+        let mut cache = Cache { series, lanes: Vec::new(), states, exact };
         let series = &cache.series;
         match c.style {
             Style::Bits => {
@@ -1619,7 +1648,7 @@ impl Doc {
                 let bridge = if c.style == Style::State { series.sparse } else { held };
                 let runs = Runs::new(&series.values, bridge);
                 if c.style == Style::State {
-                    cache.states = runs.value.iter().copied().filter(|v| !v.is_nan()).collect();
+                    cache.states.extend(runs.value.iter().copied().filter(|v| !v.is_nan()));
                     cache.states.sort_by(f64::total_cmp);
                     cache.states.dedup();
                 }
@@ -1724,7 +1753,41 @@ impl Doc {
         }
     }
 
+    /// Whether the x axis has the times by which the files of the folder are told apart.
+    fn goes_by_folder(&self) -> bool {
+        self.folder.as_ref().is_some_and(|f| self.x_names().is_some_and(|x| f.goes_by(&x)))
+    }
+
+    /// Whether files of the folder are still to be loaded for what is in view.
+    pub fn lacks_files(&self) -> bool {
+        let (Some(f), Some(view)) = (&self.folder, self.moments(self.view)) else { return false };
+        self.x_names().is_some_and(|x| f.is_missing(view, &x))
+    }
+
+    /// Everything there is, even if only a part of it is loaded.
     pub fn full_view(&self) -> Range {
+        let loaded = self.loaded_view();
+        let all = self.folder.as_ref().filter(|_| self.goes_by_folder()).and_then(|f| self.position(f.span()));
+        all.map_or(loaded, |all| (all.0.min(loaded.0), all.1.max(loaded.1)))
+    }
+
+    /// The parts of the x axis whose files are not loaded.
+    pub fn not_loaded(&self) -> Vec<Range> {
+        let missing = self.folder.iter().filter(|_| self.goes_by_folder()).flat_map(|f| f.missing());
+        missing.filter_map(|s| self.position(s)).collect()
+    }
+
+    /// Where points in time are on the x axis: the opposite of `moments`.
+    fn position(&self, (from, to): (i64, i64)) -> Option<Range> {
+        let x = self.x.as_ref().filter(|x| x.sorted())?;
+        let XKind::Time { base_ns, dated: true, .. } = x.kind else { return None };
+        let shift = self.time.shift.map_or(0, |s| s.0);
+        let at = |ns: i64| ns.saturating_add(shift).saturating_sub(base_ns) as f64 / SEC as f64;
+        Some((at(from), at(to)))
+    }
+
+    /// From the first row to the last one.
+    pub fn loaded_view(&self) -> Range {
         let Some(x) = &self.x else { return (0.0, 1.0) };
         let ends = || (x.values.first().unwrap_or(0.0), x.values.last().unwrap_or(1.0));
         let (lo, hi) = x.curve.as_ref().map_or_else(ends, |c| c.range);
@@ -1971,7 +2034,7 @@ impl Doc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{csv, time::Backwards};
+    use crate::csv;
 
     fn doc(src: &str, config: &str) -> Doc {
         let table = csv::load(src.as_bytes(), &Default::default()).unwrap();

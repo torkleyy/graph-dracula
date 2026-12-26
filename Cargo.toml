@@ -53,6 +53,8 @@ web-sys = { version = "0.3.107", features = ["Blob", "BlobPropertyBag", "Dedicat
 [dev-dependencies]
 # Writes the icon for Windows, see src/icon.rs.
 png = "0.18"
+# Packs files for tests.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [workspace.package]
 version = "0.2.0"

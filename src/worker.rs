@@ -364,7 +364,7 @@ pub async fn open(inputs: Vec<Input>, join: bool, how: &Open, inbox: Rc<RefCell<
         if !has_room(whole, rows * 8) {
             return Err(too_large());
         }
-        let mut doc = plan.document(l, start);
+        let mut doc = plan.document(l, start, None);
         loop {
             breathe(&mut last).await;
             if inbox.borrow().closed {

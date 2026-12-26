@@ -70,7 +70,35 @@ impl Place {
 }
 
 /// `x` is the column for the x axis, if a config names one. There has to be at least one table.
-pub fn join(mut named: Vec<(String, Table)>, x: Option<&str>, backwards: Option<Backwards>) -> Joined {
+pub fn join(named: Vec<(String, Table)>, x: Option<&str>, backwards: Option<Backwards>) -> Joined {
+    join_with(None, named, x, backwards)
+}
+
+/// The columns of a table, with which others can go on: their names, units, kinds and texts, but no rows.
+pub fn columns_of(t: &Table) -> Table {
+    /// So many texts are messages, whose numbers do not matter.
+    const TEXTS: usize = 1 << 12;
+    let empty = |d: &Data| match d {
+        Data::Number(_) => Data::Number(Arc::default()),
+        Data::Text { labels, .. } => {
+            let labels = if labels.len() <= TEXTS { labels.clone() } else { Arc::default() };
+            Data::Text { codes: Arc::default(), labels }
+        }
+        Data::Time { stamp, offset, .. } => Data::Time { ns: Arc::default(), stamp: *stamp, offset: *offset },
+        other => other.clone(),
+    };
+    let column = |c: &Column| Column { data: empty(&c.data), bad: 0, exact: None, ..c.clone() };
+    Table { columns: t.columns.iter().map(column).collect(), rows: 0, notes: Vec::new(), ..t.clone() }
+}
+
+/// The same for some files of many, whose columns are `known`. All of these are there afterwards, in the same order,
+/// even if none of the tables has them.
+pub fn join_with(
+    known: Option<&Table>,
+    mut named: Vec<(String, Table)>,
+    x: Option<&str>,
+    backwards: Option<Backwards>,
+) -> Joined {
     let cells = named.iter().map(|(_, t)| t.rows * t.columns.len()).sum();
     let mut axes = par::map_some(named.len(), cells, |i| timeline::axis_of(&named[i].1, x));
     let (mut notes, mut without) = (Vec::new(), 0);
@@ -87,12 +115,18 @@ pub fn join(mut named: Vec<(String, Table)>, x: Option<&str>, backwards: Option<
         order.sort_by_key(|(_, a)| start(a));
         (named, axes) = order.into_iter().unzip();
     }
-    let tables: Vec<Table> = named.into_iter().map(|(_, t)| t).collect();
-    let (places, rows) = place(&tables, &axes);
+    let mut tables: Vec<Table> = named.into_iter().map(|(_, t)| t).collect();
+    let (mut places, rows) = place(&tables, &axes);
     let restarting = match axes.first() {
         Some(Axis::Rising(name)) => Some(name.as_str()),
         _ => None,
     };
+    if let Some(known) = known {
+        let each = matches!(places[0].rows, Rows::Each(_));
+        let none = if each { Rows::Each(Vec::new()) } else { Rows::From(0) };
+        places.insert(0, Place { rows: none, n: 0, shift: 0.0, range: None });
+        tables.insert(0, known.clone());
+    }
 
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut found: Vec<(String, Vec<Option<&Column>>)> = Vec::new();

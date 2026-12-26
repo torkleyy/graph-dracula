@@ -164,6 +164,8 @@ pub struct Env<'a> {
     pub compact: bool,
     /// For a picture: without the pointer's traces and the buttons.
     pub clean: bool,
+    /// More of the rows are on their way.
+    pub loading: bool,
     /// Distinguishes the textures of several open files.
     pub doc_id: u64,
 }
@@ -430,8 +432,10 @@ pub fn show(doc: &mut Doc, st: &mut PlotState, ui: &mut Ui, env: &Env, column: &
     st.near = cursor.zip(st.row).and_then(|((_, pos), row)| nearest_channel(doc, &rects, pos, row));
     st.texts.clear();
     let (mut placed, mut labels) = (Vec::new(), Vec::new());
-    for r in &rects {
+    let not_loaded = bands(&doc.not_loaded(), &map);
+    for (n, r) in rects.iter().enumerate() {
         paint_grid(doc, st, inner, env, r.plot, r, ppp);
+        paint_not_loaded(&not_loaded, inner, env, r, n == 0, ppp);
         let (scene, own) = build_scene(doc, st, env, r.plot, r, &map, ppp);
         placed.push(Placed { id: env.doc_id << 16 | r.plot as u64, area: r.area, scene });
         labels.push(own);
@@ -1295,6 +1299,39 @@ fn paint_jumps(doc: &Doc, ui: &Ui, env: &Env, rects: &[PlotRects], map: &XMap, p
     }
 }
 
+/// Where parts of the x axis are in a plot, in pixels. Those without a visible gap between them are one.
+fn bands(parts: &[Range], map: &XMap) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    for (from, to) in parts {
+        let at = |x: f64| map.px(x).clamp(0.0, map.width) as f32;
+        let (from, to) = (at(*from), at(*to));
+        match out.last_mut() {
+            Some(last) if from >= last.0 && from < last.1 + 1.0 => last.1 = last.1.max(to),
+            _ if to > from => out.push((from, to)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Marks where the files of a folder are not loaded.
+fn paint_not_loaded(bands: &[(f32, f32)], ui: &Ui, env: &Env, r: &PlotRects, label: bool, ppp: f32) {
+    let theme = env.theme;
+    let text = if env.loading { "Loading …" } else { "Not loaded" };
+    for (from, to) in bands {
+        let at = |x: &f32| r.area.left() + x / ppp;
+        let band = Rect::from_x_y_ranges(at(from)..=at(to), r.area.y_range());
+        ui.painter().rect_filled(band, 0.0, theme.window());
+        if label {
+            let text = ui.painter().layout_no_wrap(text.into(), FontId::proportional(FONT), theme.overlay);
+            if band.width() > text.size().x + 16.0 {
+                let at = pos2(band.center().x, r.lines.center().y) - text.size() / 2.0;
+                ui.painter().galley(at, text, theme.overlay);
+            }
+        }
+    }
+}
+
 /// Points out a part of the x axis on all plots.
 fn paint_mark(ui: &Ui, env: &Env, rects: &[PlotRects], map: &XMap, ppp: f32, part: Range) {
     let accent = env.theme.accent();
@@ -1510,6 +1547,7 @@ mod tests {
                 touch: self.phone,
                 compact: self.phone,
                 clean: false,
+                loading: false,
                 doc_id: 1,
             };
             let (doc, st, mut column) = (&mut self.doc, &mut self.st, names::COLUMN);
