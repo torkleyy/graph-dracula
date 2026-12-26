@@ -50,6 +50,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = ["Blob", "BlobPropertyBag", "DedicatedWorkerGlobalScope", "Document", "Element", "Event", "File", "FileList", "FileReaderSync", "HtmlCanvasElement", "HtmlElement", "HtmlInputElement", "MediaQueryList", "MessageEvent", "Navigator", "Response", "Url", "Window", "Worker", "WorkerOptions", "WorkerType"] }
 
+[dev-dependencies]
+# Writes the icon for Windows, see src/icon.rs.
+png = "0.18"
+
 [workspace.package]
 version = "0.2.0"
 
