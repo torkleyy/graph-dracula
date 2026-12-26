@@ -103,6 +103,7 @@ pub fn find_columns(pattern: &str, columns: &[String]) -> Vec<usize> {
     (0..columns.len()).filter(|i| glob(pattern, &columns[*i])).collect()
 }
 
+#[derive(Clone)]
 pub struct Format {
     pub delimiter: u8,
     pub decimal: u8,
@@ -167,6 +168,7 @@ impl Column {
     }
 }
 
+#[derive(Clone)]
 pub struct Table {
     /// How the text is written; none for files that are not text.
     pub format: Option<Format>,

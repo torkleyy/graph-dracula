@@ -67,6 +67,7 @@ dependencies = [
  "eframe",
  "egui_system_font_provider",
  "engine",
+ "flate2",
  "js-sys",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
