@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::LazyLock,
 };
-use web_sys::{Document, File, HtmlCanvasElement, HtmlInputElement, Response};
+use web_sys::{CanvasRenderingContext2d, Document, File, HtmlCanvasElement, HtmlInputElement, Response};
 
 /// The key of the settings in the storage of the browser.
 const SETTINGS: &str = "graph-dracula";
@@ -42,6 +42,12 @@ pub fn start() {
             let report = format!("Please report it at {}/issues", env!("CARGO_PKG_REPOSITORY"));
             say(&format!("Graph Dracula stopped because of an internal error.\n\n{info}\n\n{report}"));
         }));
+        if !shows_pixels() {
+            return say(
+                "This browser keeps pages from reading what they draw, which Graph Dracula needs for its texts. \
+                        Allow this page to use canvas data, and reload it.",
+            );
+        }
         let canvas: HtmlCanvasElement = document().get_element_by_id("app").expect("a canvas").unchecked_into();
         // Texts are measured and drawn only once. Without the fonts, there are others.
         let fonts = document().fonts();
@@ -56,14 +62,22 @@ pub fn start() {
         match runner.start(canvas.clone(), options, app).await {
             Ok(()) => {
                 say("");
-                // Only now, to leave the network to what the page shows first. Opening a file tells about errors.
-                let _ = worker::prepare();
+                // Only now, to leave the network to what the page shows first. If it fails, opening a file tries again.
+                spawn_local(async { _ = worker::program().await });
                 // For the keyboard shortcuts.
                 let _ = canvas.focus();
             }
             Err(e) => say(&format!("Graph Dracula could not start. It needs a browser with WebGL 2.\n\n{e:?}")),
         }
     });
+}
+
+/// Whether a canvas without a drawing is empty. Against tracking, some browsers can be set to make up pixels instead.
+fn shows_pixels() -> bool {
+    let canvas = || document().create_element("canvas").ok()?.dyn_into::<HtmlCanvasElement>().ok();
+    let context = canvas().and_then(|c| c.get_context("2d").ok()?);
+    let image = context.map(|c| c.unchecked_into::<CanvasRenderingContext2d>().get_image_data(0.0, 0.0, 8.0, 8.0));
+    image.is_some_and(|i| i.is_ok_and(|i| i.data().0.iter().all(|v| *v == 0)))
 }
 
 /// Shows a text instead of the app, or the app if it is empty.

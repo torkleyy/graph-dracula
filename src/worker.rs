@@ -21,7 +21,10 @@ use std::{
     thread::LocalKey,
     time::Duration,
 };
-use web_sys::{Blob, BlobPropertyBag, Event, MessageEvent, Response, Url, Worker, WorkerOptions, WorkerType};
+use web_sys::{
+    Blob, BlobPropertyBag, Event, MessageEvent, RequestCache, RequestInit, Response, Url, Worker, WorkerOptions,
+    WorkerType,
+};
 use web_time::Instant;
 
 const TOO_LARGE: &str = "This table is too large for the memory of the web version. The desktop version can open it.";
@@ -125,21 +128,37 @@ impl Drop for Place {
     }
 }
 
-/// Fetches the program for the workers. This happens at the start, since there may be another version or no network later.
-pub fn prepare() -> Promise {
-    PROGRAM.with_borrow_mut(|p| p.get_or_insert_with(|| future_to_promise(fetch())).clone())
+/// The program for the workers. It is fetched at the start, since there may be another version or no network later.
+pub async fn program() -> Result<Array, JsValue> {
+    let fetched = || future_to_promise(async { Promise::all(&Array::of2(&script(), &module())).await });
+    let program = PROGRAM.with_borrow_mut(|p| p.get_or_insert_with(fetched).clone());
+    // After a failure, the next file tries again.
+    Ok(program.await.inspect_err(|_| PROGRAM.set(None))?.unchecked_into())
 }
 
-async fn fetch() -> Result<JsValue, JsValue> {
+async fn fetch(end: &str) -> Result<Response, JsValue> {
+    let how = RequestInit::new();
+    // The version keeps the browser from taking an old one out of its cache. Without one, it has to ask.
+    how.set_cache(if VERSION.is_empty() { RequestCache::NoCache } else { RequestCache::Default });
     let window = web_sys::window().ok_or("no page")?;
-    // The version keeps the browser from taking an old one out of its cache.
-    let get = |end: &str| window.fetch_with_str(&format!("loader{end}?{VERSION}"));
-    let (script, module) = (get(".js"), WebAssembly::compile_streaming(&get("_bg.wasm")));
-    let script: Response = script.await?.unchecked_into();
-    if !script.ok() {
-        return Err(script.status_text().into());
-    }
-    Ok(Array::of2(&script.text()?.await?, &module.await?).into())
+    let answer = window.fetch_with_str_and_init(&format!("loader{end}?{VERSION}"), &how).await?;
+    let answer: Response = answer.unchecked_into();
+    if answer.ok() { Ok(answer) } else { Err(format!("{} {}", answer.status(), answer.status_text()).into()) }
+}
+
+fn script() -> Promise {
+    future_to_promise(async { fetch(".js").await?.text()?.await })
+}
+
+fn module() -> Promise {
+    future_to_promise(async {
+        let answer = fetch("_bg.wasm").await?;
+        // Browsers can only compile it on the way if the server knows what it is.
+        if answer.headers().get("content-type")?.is_some_and(|t| t.starts_with("application/wasm")) {
+            return WebAssembly::compile_streaming(&Promise::resolve(&JsValue::from(answer))).await;
+        }
+        WebAssembly::compile(&answer.array_buffer()?.await?).await
+    })
 }
 
 /// An address for a script.
@@ -161,8 +180,7 @@ struct Job {
 
 impl Job {
     async fn new(inbox: Rc<RefCell<Inbox>>) -> Result<Self, JsValue> {
-        let program = prepare().await.inspect_err(|_| PROGRAM.set(None))?;
-        let program: Array = program.unchecked_into();
+        let program = program().await?;
         let script = link(&program.get(0).as_string().unwrap_or_default())?;
         let start = link(&format!(
             "import init from {script:?};
@@ -290,7 +308,10 @@ async fn load(
     if let (1, Some(text)) = (inputs.len(), files.get(0).as_string()) {
         return Err(Failure { text, unreadable: true });
     }
-    let refused = |e: JsValue| format!("The browser cannot load files in the background: {e:?}");
+    let refused = |e: JsValue| {
+        let why = e.as_string().unwrap_or_else(|| format!("{e:?}"));
+        format!("The browser cannot load files in the background: {why}")
+    };
     let job = Job::new(inbox).await.map_err(refused)?;
     job.data().await?;
 

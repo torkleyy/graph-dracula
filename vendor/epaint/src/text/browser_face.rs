@@ -400,8 +400,11 @@ impl FontFace {
         let mut before = None;
         for (at, cluster) in text.grapheme_indices(true) {
             // An accent of its own, as in the file names of macOS, becomes one character with its letter if there is one.
+            // What only tells how to show or join characters is nothing by itself.
             let whole = (!cluster.is_ascii() && cluster.chars().nth(1).is_some()).then(|| {
-                let whole = String::from(js_sys::JsString::from(cluster).normalize("NFC"));
+                let shown = |c: &char| !matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}');
+                let shown: String = cluster.chars().filter(shown).collect();
+                let whole = String::from(js_sys::JsString::from(shown).normalize("NFC"));
                 let mut chars = whole.chars();
                 // Anything else is for the fallback, which gets the cluster as a whole.
                 let one = chars.next().filter(|_| chars.next().is_none());
@@ -421,6 +424,11 @@ impl FontFace {
                     Some(GlyphIdResolution::Invisible) => buffer.push(' ' as u32, start, 0),
                     // A hyphen that only shows where a line breaks, which is nowhere.
                     None if c == '\u{AD}' => buffer.push(' ' as u32, start, 0),
+                    // Spaces of all widths, which the browser knows.
+                    None if c.is_whitespace() && c != '\n' => {
+                        buffer.push(' ' as u32, start, self.advance(c));
+                        before = None;
+                    }
                     None => {
                         buffer.push(GlyphId::NOTDEF.to_u32(), start, 0);
                         before = None;
