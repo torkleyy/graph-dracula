@@ -154,6 +154,47 @@ impl Stats {
         self.last = of(all[all.len() - 1]);
     }
 
+    /// Adds what the same column has in other rows.
+    pub fn combine(&mut self, o: &Self) {
+        if self.filled == 0 || o.filled == 0 {
+            *self = if self.filled == 0 { *o } else { *self };
+            return;
+        }
+        (self.min, self.max) = (self.min.min(o.min), self.max.max(o.max));
+        self.integer &= o.integer;
+        self.increasing &= o.increasing;
+        self.counter &= o.counter;
+        self.changes += o.changes + (self.last != o.last) as usize;
+        self.filled += o.filled;
+        self.last = o.last;
+        for v in o.values() {
+            if self.distinct < self.seen.len() && !self.values().contains(v) {
+                self.seen[self.distinct] = *v;
+                self.distinct += 1;
+            }
+        }
+    }
+
+    /// Lets some rows look like `all` of them, to which they belong. They change as often if they change at all.
+    pub fn widen(&mut self, all: &Self) {
+        if self.filled == 0 {
+            *self = *all;
+            return;
+        }
+        let part = self.filled as f64 / all.filled.max(self.filled) as f64;
+        self.changes = self.changes.max((all.changes as f64 * part).ceil() as usize);
+        (self.min, self.max) = (self.min.min(all.min), self.max.max(all.max));
+        self.integer &= all.integer;
+        // An index of all rows never starts over.
+        self.counter &= all.increasing;
+        (self.seen, self.distinct) = (all.seen, all.distinct);
+    }
+
+    /// The first distinct values.
+    pub fn values(&self) -> &[f64] {
+        &self.seen[..self.distinct]
+    }
+
     pub fn two_state(&self) -> bool {
         self.integer && self.min == 0.0 && self.max == 1.0
     }

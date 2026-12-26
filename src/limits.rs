@@ -78,6 +78,8 @@ pub fn x_card(doc: &mut Doc, st: &mut PlotState, theme: &Theme, r: &Response) {
             });
         }
         let full = doc.full_view();
+        // The latest rows may be in a file that is not loaded.
+        let last = last.map(|last| if doc.folder.is_some() { full.1 } else { last });
         if let Some(last) = last.filter(|_| matches!(kind, XKind::Time { .. })) {
             let spans = [("hour", 3600.0), ("day", 86_400.0), ("week", 604_800.0)];
             let shorter: Vec<_> = spans.into_iter().filter(|(_, s)| *s < full.1 - full.0).collect();
@@ -131,7 +133,8 @@ fn time_menus(doc: &mut Doc, ui: &mut Ui, theme: &Theme, turned: bool) {
             time.shift = read(&text).filter(|l| l.0 != 0);
         }
     });
-    if turned {
+    // With a part of a folder, they are always sorted.
+    if turned && doc.folder.is_none() {
         crate::theme::menu(ui, "Times that jump back", |ui| {
             let ways = [
                 (None, "Automatic", "Sort if that leaves no overlap or if it happens often, or else go on"),
