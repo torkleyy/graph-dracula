@@ -6,6 +6,7 @@ use crate::{
     connect::{self, Connect},
     doc::{Doc, Open, Range},
     events,
+    folder::{self, Folder, Limits},
     gpu::Gpu,
     limits,
     load::{End, Failure, Input},
@@ -87,6 +88,17 @@ struct Loaded {
     _wanted: crate::worker::Wanted,
 }
 
+/// How much to load of a folder.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum Amount {
+    /// All of it if that is quick, or always if the memory has room and it was like that before.
+    Fitting { again: bool },
+    /// The user wants all of it.
+    All,
+    /// What is loaded of a large one, and what is in view.
+    Part(Box<Folder>, Option<folder::Span>),
+}
+
 /// The lines that were added to a file, if nothing else has changed.
 type Tail = mpsc::Receiver<(Stamp, Option<(Vec<u8>, End)>)>;
 
@@ -120,6 +132,8 @@ struct Tab {
     rest: (Range, f64),
     /// The file as it was when it was read.
     stamp: Stamp,
+    /// The user wants all of a folder, however large it is.
+    whole: bool,
     /// Reading the changed file has failed, which was reported.
     failing: bool,
     /// The changed file while it is read, and the revision of the document at that time.
@@ -143,6 +157,7 @@ impl Tab {
             stream: None,
             rest: ((0.0, 0.0), 0.0),
             stamp: None,
+            whole: false,
             failing: false,
             next: None,
             tail: None,
@@ -174,12 +189,15 @@ impl Tab {
     /// Reads the files again. What a server has sent is asked for again only if it has to be `fresh`.
     fn load(&self, ctx: &egui::Context, how: Open, fresh: bool) -> Loaded {
         let Some(request) = self.source.clone() else {
-            return load(ctx, self.inputs(), !self.joined.is_empty(), how);
+            let doc = self.doc().filter(|_| !fresh);
+            let part = doc.and_then(|d| Some(Amount::Part(d.folder.clone()?, d.moments(d.view))));
+            let fitting = if self.whole { Amount::All } else { Amount::Fitting { again: doc.is_some() } };
+            return load(ctx, self.inputs(), !self.joined.is_empty(), how, part.unwrap_or(fitting));
         };
         let feed = self.doc().and_then(|d| d.feed.clone()).filter(|_| !fresh);
-        in_background(ctx, move || match feed {
-            Some(feed) => feed.read(&how),
-            None => Feed::open(&request, &how),
+        in_background(ctx, None, move || match feed {
+            Some(feed) => feed.read(&how).map(|d| vec![d]),
+            None => Feed::open(&request, &how).map(|d| vec![d]),
         })
     }
 
@@ -418,7 +436,8 @@ impl App {
             }
         }
         let how = config.clone().map_or(Open::Matching, Open::Config);
-        let body = Body::Loading(Instant::now(), load(ctx, inputs.clone(), join, how));
+        let body =
+            Body::Loading(Instant::now(), load(ctx, inputs.clone(), join, how, Amount::Fitting { again: false }));
         let id = self.next_id;
         let joined = if join { inputs } else { Vec::new() };
         self.tabs.push(Tab { joined, ..Tab::new(id, path, config, body) });
@@ -532,7 +551,7 @@ impl App {
         }
     }
 
-    /// Asks the server for more once the view rests beyond what is there.
+    /// Asks the server for more once the view rests beyond what is there, or loads more files of a large folder.
     fn load_more(&mut self, ctx: &egui::Context) {
         if WEB {
             return;
@@ -549,19 +568,41 @@ impl App {
             feed.go_on();
             tab.failing = false;
         }
-        let part = doc.feed.as_ref().zip(doc.moments(doc.view)).and_then(|(f, view)| f.missing(view, source::now()));
-        let Some(part) = part.filter(|_| !tab.failing) else { return };
+        if moved && doc.folder.is_some() {
+            tab.failing = false;
+        }
+        let view = doc.moments(doc.view);
+        let more = doc.lacks_files();
+        let part = doc.feed.as_ref().zip(view).and_then(|(f, view)| f.missing(view, source::now()));
+        if tab.failing || part.is_none() && !more {
+            return;
+        }
         if now - tab.rest.1 < 0.3 {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
-        let Some(mut feed) = doc.feed.clone() else { return };
         let how = Open::Again(Box::new(doc.arrangement()));
-        let more = in_background(ctx, move || {
-            feed.load(part, source::now()).map_err(|text| Failure { text, unreadable: true })?;
-            feed.read(&how)
-        });
+        let more = if let Some((mut feed, part)) = doc.feed.clone().zip(part) {
+            in_background(ctx, None, move || {
+                feed.load(part, source::now()).map_err(|text| Failure { text, unreadable: true })?;
+                feed.read(&how).map(|d| vec![d])
+            })
+        } else if let Some(folder) = doc.folder.clone() {
+            in_background(ctx, tab.stamp, move || folder.go_on(view, &how, false, Limits::here()))
+        } else {
+            return;
+        };
         tab.next = Some((doc.revision, more));
+    }
+
+    /// Loads the other files of a large folder as well, while the ones there are stay in use.
+    fn load_whole(&mut self, ctx: &egui::Context) {
+        let tab = &mut self.tabs[self.active];
+        tab.whole = true;
+        if let Body::Ready(doc) = &tab.body {
+            let how = Open::Again(Box::new(doc.arrangement()));
+            tab.next = Some((doc.revision, tab.load(ctx, how, true)));
+        }
     }
 
     fn act(&mut self, ctx: &egui::Context, act: Act) {
@@ -670,8 +711,8 @@ impl App {
             self.next_id += (k > 0) as u64;
             let (part, several) = (doc.part.clone(), doc.several || old.several);
             let tab = Tab::new(id, old.path.clone(), old.config.clone(), Body::Ready(Box::new(doc)));
-            let (joined, source) = (old.joined.clone(), old.source.clone());
-            self.tabs.insert(i + k, Tab { part, several, stamp, joined, source, ..tab });
+            let (joined, source, whole) = (old.joined.clone(), old.source.clone(), old.whole);
+            self.tabs.insert(i + k, Tab { part, several, stamp, joined, source, whole, ..tab });
         }
         if count > 1 {
             // The sheets may belong together as well.
@@ -877,6 +918,13 @@ impl App {
             };
             let result = match loaded.rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => continue,
+                Ok((stamp, Ok(docs))) if *started != revision && tab.whole && tab.doc().is_some_and(is_part) => {
+                    // Loading all of a folder may take long, so only what has changed meanwhile is done again.
+                    let Some(now) = tab.doc().map(Doc::arrangement) else { continue };
+                    let again = move || Ok(docs.into_iter().map(|d| d.arranged(&now)).collect());
+                    tab.next = Some((revision, in_background(ctx, stamp, again)));
+                    continue;
+                }
                 // Changes from the meantime would be lost, so this has to start over.
                 Ok(_) if *started != revision => None,
                 r => r.ok(),
@@ -903,7 +951,8 @@ impl App {
                 (Ok(new), _) => arrived.push((i, stamp, new)),
                 (Err(e), Body::Ready(_)) => {
                     if !std::mem::replace(&mut tab.failing, true) {
-                        let what = if tab.source.is_some() { "load more of" } else { "reload" };
+                        let parts = tab.source.is_some() || tab.doc().is_some_and(|d| d.folder.is_some());
+                        let what = if parts { "load more of" } else { "reload" };
                         let text = format!("Could not {what} {}: {}", tab.title(), e.text);
                         self.toast = Some((text, ctx.input(|i| i.time) + 4.0));
                     }
@@ -1085,12 +1134,20 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.menus(ui, theme);
                 self.live_menu(ui, theme);
+                let mut whole = false;
                 if let Some(Tab { body: Body::Ready(doc), source, next, .. }) = self.tabs.get(self.active) {
+                    let loading = (source.is_some() || doc.folder.is_some()) && next.is_some();
+                    if let Some(folder) = &doc.folder {
+                        whole = folder_menu(folder, loading, ui);
+                    }
                     if self.narrow {
                         remarks(doc, ui, theme);
                     } else {
-                        status(doc, source.is_some() && next.is_some(), ui, theme);
+                        status(doc, loading, ui, theme);
                     }
+                }
+                if whole {
+                    self.load_whole(&ctx);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     // The button to close the tab has to stay in sight.
@@ -1779,7 +1836,7 @@ fn listed(included: &[String]) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loaded {
+fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open, _: Amount) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
     let wanted = crate::worker::Wanted::default();
@@ -1792,13 +1849,17 @@ fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loade
     Loaded { rx, _wanted: wanted }
 }
 
-/// Loads what is not in files.
+/// Loads what is not in files, or more of those that were like this before.
 #[cfg(not(target_arch = "wasm32"))]
-fn in_background(ctx: &egui::Context, load: impl FnOnce() -> Result<Doc, Failure> + Send + 'static) -> Loaded {
+fn in_background(
+    ctx: &egui::Context,
+    stamp: Stamp,
+    load: impl FnOnce() -> Result<Vec<Doc>, Failure> + Send + 'static,
+) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let _ = tx.send((None, load().map(|d| vec![d])));
+        let _ = tx.send((stamp, load()));
         ctx.request_repaint();
     });
     Loaded { rx }
@@ -1806,21 +1867,35 @@ fn in_background(ctx: &egui::Context, load: impl FnOnce() -> Result<Doc, Failure
 
 /// Only the desktop version can. Since nothing is called, the page is free of all that reads files, which its workers have.
 #[cfg(target_arch = "wasm32")]
-fn in_background(_: &egui::Context, _: impl FnOnce() -> Result<Doc, Failure> + Send + 'static) -> Loaded {
+fn in_background(
+    _: &egui::Context,
+    stamp: Stamp,
+    _: impl FnOnce() -> Result<Vec<Doc>, Failure> + Send + 'static,
+) -> Loaded {
     let (tx, rx) = mpsc::channel();
-    let _ = tx.send((None, Err("Sources need the desktop app".to_owned().into())));
+    let _ = tx.send((stamp, Err("Sources need the desktop app".to_owned().into())));
     Loaded { rx, _wanted: Default::default() }
 }
 
+/// Loads files, and no more than the `amount` if they are many.
 #[cfg(not(target_arch = "wasm32"))]
-fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open) -> Loaded {
+fn load(ctx: &egui::Context, inputs: Vec<Input>, join: bool, how: Open, amount: Amount) -> Loaded {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         // From before reading, so that a change in the meantime is noticed.
         let files: Vec<PathBuf> = inputs.iter().map(|i| i.path.clone()).collect();
         let stamp = crate::watch::stamp(&files);
-        let _ = tx.send((stamp, Doc::open_files(&inputs, join, &how)));
+        let limits = |again| if again { Limits::here().patient() } else { Limits::here() };
+        let docs = match amount {
+            Amount::Part(folder, view) => folder.go_on(view, &how, true, Limits::here()),
+            Amount::All => Doc::open_files(&inputs, join, &how),
+            Amount::Fitting { again } => match Folder::open(&inputs, &how, limits(again)) {
+                Ok(None) => Doc::open_files(&inputs, join, &how),
+                found => found.map(|d| d.into_iter().collect()),
+            },
+        };
+        let _ = tx.send((stamp, docs));
         ctx.request_repaint();
     });
     Loaded { rx }
@@ -1892,7 +1967,7 @@ fn facts(doc: &Doc) -> Vec<String> {
         format!("{} rows", crate::axis::grouped(doc.table.rows as f64, 0)),
         format!("{} columns", doc.columns.len()),
     ];
-    if doc.joined > 1 && doc.feed.is_none() {
+    if doc.joined > 1 && doc.feed.is_none() && doc.folder.is_none() {
         parts.push(format!("{} {}", doc.joined, if doc.several { "tables" } else { "files" }));
     }
     if let Some(f) = &doc.table.format {
@@ -1945,6 +2020,31 @@ fn remarks(doc: &Doc, ui: &mut Ui, theme: &Theme) {
             notes.iter().for_each(|n| _ = ui.add(egui::Label::new(*n).wrap()));
         });
     }
+}
+
+fn is_part(doc: &Doc) -> bool {
+    doc.folder.is_some()
+}
+
+/// Says how much of a folder is loaded. True if the user wants all of it.
+fn folder_menu(folder: &Folder, loading: bool, ui: &mut Ui) -> bool {
+    let mut whole = false;
+    let (some, all) = folder.count();
+    let menu = theme::menu(ui, format!("{some} of {all} files"), |ui| {
+        ui.set_max_width(270.0);
+        let text = "This folder is large, so only the files around the view are loaded. Zoom in or move to see others.";
+        // The menu itself would stretch the lines.
+        ui.vertical(|ui| ui.add(egui::Label::new(text).wrap()));
+        ui.add_space(4.0);
+        let (bytes, seconds) = folder.size();
+        let gigabytes = bytes as f64 / 1e9;
+        let size = if gigabytes < 1.0 { format!("{:.0} MB", gigabytes * 1e3) } else { format!("{gigabytes:.1} GB") };
+        let time = crate::time::duration(seconds.ceil());
+        let text = format!("Load all files ({size}, about {time})");
+        whole = ui.add_enabled(!loading, Button::new(text)).clicked();
+    });
+    menu.on_hover_text("Only the files around the view are loaded");
+    whole
 }
 
 /// The facts and notes, laid out from the right.
@@ -2027,6 +2127,7 @@ impl eframe::App for App {
                 touch: self.touch,
                 compact: folded && self.narrow && self.touch,
                 clean: self.copying.is_clean(),
+                loading: self.tabs[self.active].next.is_some(),
                 doc_id: self.tabs[self.active].id,
             };
             let (mut again, mut close) = (false, false);

@@ -170,6 +170,7 @@ impl Column {
     }
 }
 
+#[derive(Clone)]
 pub struct Table {
     /// How the text is written; none for files that are not text.
     pub format: Option<Format>,

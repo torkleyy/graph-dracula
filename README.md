@@ -13,7 +13,8 @@ A small, fast viewer for time series in CSV, Excel, Parquet and other files. Run
   frame on an Apple silicon laptop.
 - **Lines, steps, bits, states and events.** Status registers become one lane per bit, codes become
   labelled blocks, and sparse comments become markers.
-- **Joined files**: logs that are split into several files, or a whole folder, as one timeline.
+- **Joined files**: logs that are split into several files, or a whole folder, as one timeline. Folders that are
+  too large for the memory or for a slow drive [load in parts](#large-folders).
 - **A list of events**: when each error, state or bit began and how long it lasted. A click goes there.
 - **Computed channels**, such as `battery * current` or `mean(Power, 120)`.
 - **Configs** for recurring files, chosen automatically by file name and columns.
@@ -55,6 +56,21 @@ cargo run --release -- samples/e-bike/ride_2025-06-14.csv samples/greenhouse.csv
 You can also drop files onto the window. Several files open as tabs, and a folder as one timeline. `--join`,
 **Join files …** on the start page or a right-click on a tab put several files on one timeline, too. Their columns
 go by name. Rows with the same time become one, so it also works for devices that write a file each.
+
+### Large folders
+
+A folder loads as a whole if that takes less than about 5 seconds and its files have at most a quarter of the
+size of the memory. Otherwise it opens with the latest files. The timeline still spans all of them, with a mark
+where files are not loaded: these load when you move or zoom there, and make room for others.
+
+**12 of 365 files** in the top bar tells how many are loaded, and has a button to load all of them anyway. Until
+then, formulas such as `integral`, the limits of y and the list of events only know the loaded files. Times count
+as they are written, even after a clock was set back.
+
+This needs text files (CSV or JSON Lines, also packed) with dates that are written the same way in all of them.
+Folders with other files load as a whole.
+
+### Controls
 
 | Input | Action |
 | --- | --- |

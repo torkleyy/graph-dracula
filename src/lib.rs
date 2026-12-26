@@ -7,6 +7,8 @@ mod config;
 mod connect;
 mod doc;
 mod events;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod folder;
 mod gpu;
 mod icon;
 mod limits;

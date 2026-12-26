@@ -277,6 +277,51 @@ pub fn tables<'a>(file: &str, source: &'a dyn Source, wanted: &[String], most: u
     if list.is_empty() { Err(error.unwrap_or("The file has no table.".into())) } else { Ok(Tables { list, several }) }
 }
 
+/// The first lines of a text, and the last ones unless it is packed.
+pub struct Sample {
+    /// The name of the file before it was packed.
+    pub file: String,
+    pub text: Vec<u8>,
+    pub is_packed: bool,
+}
+
+/// Reads about `n` bytes from the start and the end of a file, or more if its lines are long. None if its rows are not
+/// lines of text.
+pub fn sample(file: &str, source: &dyn Source, n: usize) -> Option<Sample> {
+    if file.to_lowercase().contains(".json") && !file.to_lowercase().contains(".jsonl") {
+        // It mostly is one large value, which would have to be read as a whole.
+        return None;
+    }
+    let mut parts = open(file, Bytes::new(source).in_steps(n), &[], 1, 0).ok()?;
+    let (1, Some(Part { name: None, file, content, .. })) = (parts.len(), parts.pop()) else { return None };
+    let (Content::Text(bytes) | Content::Json(bytes, json::Shape::Lines(_))) = content else { return None };
+    let (size, is_packed) = (bytes.size(), bytes.is_packed());
+    for n in [n, n << 4, n << 8] {
+        let is_all = !is_packed && size <= 2 * n as u64;
+        let mut text = bytes.head(if is_all { 2 * n } else { n }).ok()?;
+        // With two bytes for each character, a line cannot be cut like that.
+        if text.contains(&0) {
+            return None;
+        }
+        if is_all {
+            return Some(Sample { file, text, is_packed });
+        }
+        let breaks = |text: &[u8]| text.iter().filter(|b| **b == b'\n').count();
+        let is_short = is_packed && text.len() < n;
+        let end = if is_packed { Vec::new() } else { bytes.read(size - n as u64, n).ok()?.to_vec() };
+        if !is_short && breaks(&text) < 3 || !is_packed && breaks(&end) < 2 {
+            continue;
+        }
+        let is_break = |b: &u8| *b == b'\n';
+        if !is_short {
+            text.truncate(text.iter().rposition(is_break)? + 1);
+        }
+        text.extend(end.iter().position(is_break).map_or(&[][..], |i| &end[i + 1..]));
+        return Some(Sample { file, text, is_packed });
+    }
+    None
+}
+
 fn is_stream(bytes: &[u8]) -> bool {
     // The first message describes the columns, so it is not long.
     matches!(bytes, [0xff, 0xff, 0xff, 0xff, a, b, c, 0, ..] if u32::from_le_bytes([*a, *b, *c, 0]) > 0)

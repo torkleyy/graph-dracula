@@ -243,6 +243,36 @@ fn tables(input: &Input, content: &dyn Source, choice: &Choice) -> Result<Vec<Lo
     Ok(all)
 }
 
+/// The tables of one of several files, by the names that they go by among these.
+pub struct Named {
+    pub tables: Vec<(String, Table)>,
+    /// What the user should know about them.
+    pub notes: Vec<String>,
+}
+
+pub fn named(input: &Input, content: &dyn Source, csv: &Overrides) -> Result<Named, Failure> {
+    let content = Watched { content, failed: AtomicBool::new(false) };
+    let read = || {
+        let file = name_of(&input.path);
+        let formats::Tables { list, several } = formats::tables(&file, &content, &input.parts, usize::MAX)?;
+        let mut out = Named { tables: Vec::new(), notes: Vec::new() };
+        for (part, mut table) in list {
+            if !csv.is_empty() {
+                table.columns.clear();
+                table = part.load(csv)?;
+            }
+            let sheet = part.name.as_ref().filter(|_| several).map(|p| format!("{file} · {p}"));
+            let name = sheet.unwrap_or_else(|| file.clone());
+            out.notes.extend(table.notes.drain(..).map(|n| format!("{name}: {n}")));
+            if table.rows > 0 {
+                out.tables.push((name, table));
+            }
+        }
+        if out.tables.is_empty() { Err("it has no rows".to_owned()) } else { Ok(out) }
+    };
+    read().map_err(|text| Failure { text, unreadable: content.failed.load(Relaxed) })
+}
+
 fn joined(files: Vec<File>, choice: &Choice) -> Result<Loaded, Failure> {
     let Some(path) = files.first().map(|f| f.0.path.clone()) else {
         return Err("There is nothing to join.".to_owned().into());
