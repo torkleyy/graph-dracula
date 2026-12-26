@@ -1956,7 +1956,7 @@ fn tab_button(ui: &mut Ui, theme: &Theme, id: u64, name: String, on: bool, room:
     let cross = ui.spacing().interact_size.y - 6.0;
     let color = if on { theme.text } else { theme.subtext };
     let around = PAD + 6.0 + cross + 6.0;
-    let text = names::cut(ui, name.clone(), medium(13.0), color, room - around);
+    let text = names::cut_middle(ui, name.clone(), medium(13.0), color, room - around);
     let size = vec2(around + text.size().x, ui.spacing().interact_size.y);
     let (r, _) = ui.allocate_exact_size(size, Sense::hover());
     // Only the bar itself clips it from above and below.
