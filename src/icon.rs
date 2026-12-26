@@ -157,7 +157,7 @@ mod tests {
         out
     }
 
-    /// Without the largest one, whose bytes depend on the version of the encoder.
+    /// The head of an icon file, and the images that follow it.
     fn ico(sizes: &[usize]) -> (Vec<u8>, Vec<Vec<u8>>) {
         let of = |size: usize| if size < 32 { paint(size, SMALL) } else { draw(size) };
         let images: Vec<_> = sizes.iter().map(|s| if *s < 256 { bitmap(&of(*s)) } else { packed(&of(*s)) }).collect();
@@ -185,7 +185,7 @@ mod tests {
         let (head, images) = ico(&SIZES[..6]);
         let hint = "run `cargo test -p app icon -- --ignored` after changing the logo";
         assert_eq!(file[4], SIZES.len() as u8, "{hint}");
-        // Behind the entry of the largest size.
+        // Behind the entry of the largest size, whose bytes depend on the version of the encoder.
         let bitmaps = &file[head.len() + 16..];
         // Rounding may differ a little between processors.
         let close = |a: &[u8], b: &[u8]| a.len() <= b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
