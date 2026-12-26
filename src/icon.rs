@@ -9,9 +9,11 @@ const EARS: &str = "M0 52 L12 52 C23 52 28 43 32 31 C35 43 40 47 44 45 L47 17 L5
 const SNOUT: &str = "M0 74 L22 74 C32 74 36 70 44 70 C54 70 58 78 64 78 C70 78 74 70 84 70 C92 70 96 74 106 74 L128 74";
 const JAW: &str = "M0 92 L39 92 L48 114 L57 92 L71 92 L80 114 L89 92 L128 92";
 
+type Shape = (&'static str, u32, f32);
+
 /// The SVG paths from back to front, on a square of 128, each with its colour and the width of its line, or 0 if it
 /// is filled. `web/icon.svg` is a simpler version for browser tabs.
-const SHAPES: [(&str, u32, f32); 5] = [
+const SHAPES: [Shape; 5] = [
     (EYES, 0xf38ba8, 0.0),
     (FANGS, 0xeff1f5, 0.0),
     (EARS, 0xcba6f7, 6.0),
@@ -23,14 +25,18 @@ const SHAPES: [(&str, u32, f32); 5] = [
 const TILE: [u32; 2] = [0x313244, 0x11111b];
 
 pub fn draw(size: usize) -> IconData {
+    paint(size, SHAPES)
+}
+
+fn paint<const N: usize>(size: usize, shapes: [Shape; N]) -> IconData {
     let scale = size as f32 / 128.0;
-    let shapes = SHAPES.map(|(path, ink, width)| (lines(path), rgb(ink), width));
+    let shapes = shapes.map(|(path, ink, width)| (lines(path), rgb(ink), width));
     let [top, bottom] = TILE.map(rgb);
     let mut rgba = Vec::with_capacity(size * size * 4);
     for y in 0..size {
         let v = (y as f32 + 0.5) / scale;
         // Only the lines near this row can touch it: half the width of a trace, and a pixel for the soft edge.
-        let reach = 3.0 + 1.0 / scale;
+        let reach = 4.0 + 1.0 / scale;
         let near = |[a, b]: &[Pos2; 2]| a.y.min(b.y) - reach < v && v < a.y.max(b.y) + reach;
         let row = shapes
             .each_ref()
@@ -113,6 +119,78 @@ fn lines(path: &str) -> Vec<[Pos2; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The icon that Windows shows for the program, see start/build.rs.
+    const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.ico");
+
+    /// The same as in `web/icon.svg`, for sizes at which the traces would blur.
+    const SMALL: [Shape; 3] = [
+        ("M12 14 L58 38 C52 64 14 60 12 14 Z M116 14 L70 38 C76 64 114 60 116 14 Z", 0xf38ba8, 0.0),
+        ("M14 76 L34 116 L54 76 Z M74 76 L94 116 L114 76 Z", 0xeff1f5, 0.0),
+        ("M0 76 L14 76 L34 116 L54 76 L74 76 L94 116 L114 76 L128 76", 0xfab387, 8.0),
+    ];
+
+    /// The sizes that Windows picks from, for screens with different scales.
+    const SIZES: [usize; 7] = [16, 20, 24, 32, 40, 48, 256];
+
+    /// One size as a bitmap, which all versions of Windows and all tools can read.
+    fn bitmap(icon: &IconData) -> Vec<u8> {
+        let (w, h) = (icon.width, icon.height);
+        let mut out = Vec::new();
+        // The height counts the mask, too, which nothing uses next to the alpha.
+        for v in [40, w, h * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+            out.extend(v.to_le_bytes());
+        }
+        for row in icon.rgba.chunks(w as usize * 4).rev() {
+            out.extend(row.chunks(4).flat_map(|c| [c[2], c[1], c[0], c[3]]));
+        }
+        out.resize(out.len() + (w.div_ceil(32) * 4 * h) as usize, 0);
+        out
+    }
+
+    fn packed(icon: &IconData) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut png = png::Encoder::new(&mut out, icon.width, icon.height);
+        png.set_color(png::ColorType::Rgba);
+        png.set_compression(png::Compression::High);
+        png.write_header().unwrap().write_image_data(&icon.rgba).unwrap();
+        out
+    }
+
+    /// Without the largest one, whose bytes depend on the version of the encoder.
+    fn ico(sizes: &[usize]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let of = |size: usize| if size < 32 { paint(size, SMALL) } else { draw(size) };
+        let images: Vec<_> = sizes.iter().map(|s| if *s < 256 { bitmap(&of(*s)) } else { packed(&of(*s)) }).collect();
+        let mut head = [0u16, 1, sizes.len() as u16].map(u16::to_le_bytes).concat();
+        let mut at = 6 + 16 * sizes.len();
+        for (size, image) in sizes.iter().zip(&images) {
+            // Zero stands for 256.
+            head.extend([*size as u8, *size as u8, 0, 0, 1, 0, 32, 0]);
+            head.extend([image.len() as u32, at as u32].map(u32::to_le_bytes).concat());
+            at += image.len();
+        }
+        (head, images)
+    }
+
+    #[test]
+    #[ignore = "writes assets/icon.ico"]
+    fn write_the_icon_for_windows() {
+        let (head, images) = ico(&SIZES);
+        std::fs::write(FILE, [head, images.concat()].concat()).unwrap();
+    }
+
+    #[test]
+    fn windows_shows_the_same_logo() {
+        let file = std::fs::read(FILE).unwrap();
+        let (head, images) = ico(&SIZES[..6]);
+        let hint = "run `cargo test -p app icon -- --ignored` after changing the logo";
+        assert_eq!(file[4], SIZES.len() as u8, "{hint}");
+        // Behind the entry of the largest size.
+        let bitmaps = &file[head.len() + 16..];
+        // Rounding may differ a little between processors.
+        let close = |a: &[u8], b: &[u8]| a.len() <= b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
+        assert!(close(&images.concat(), bitmaps), "{hint}");
+    }
 
     #[test]
     fn draws_the_face_on_a_tile() {
