@@ -68,6 +68,33 @@ pub fn cut(ui: &Ui, text: String, font: FontId, color: Color32, width: f32) -> A
     ui.painter().layout_job(job)
 }
 
+/// Like `cut`, but keeps the end, too. Names of files often differ only there, such as in their date.
+pub fn cut_middle(ui: &Ui, text: String, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let whole = ui.painter().layout_no_wrap(text.clone(), font.clone(), color);
+    let widths: Vec<f32> = whole.rows.iter().flat_map(|r| &r.glyphs).map(|g| g.advance_width).collect();
+    let count = text.chars().count();
+    // Some characters share one glyph.
+    if whole.size().x <= width || whole.rows.len() != 1 || widths.len() != count {
+        return cut(ui, text, font, color, width);
+    }
+    let dots = ui.painter().layout_no_wrap("…".to_owned(), font.clone(), color).size().x;
+    let (start, end) = ends(&widths, width - dots);
+    let short = text.chars().take(start).chain(['…']).chain(text.chars().skip(count - end)).collect();
+    cut(ui, short, font, color, width)
+}
+
+/// How many characters at the start and at the end fit, with half of the room for each.
+fn ends(widths: &[f32], room: f32) -> (usize, usize) {
+    fn fitting<'a>(widths: impl Iterator<Item = &'a f32>, mut room: f32) -> usize {
+        let fits = |w: &&f32| {
+            room -= **w;
+            room >= 0.0
+        };
+        widths.take_while(fits).count()
+    }
+    (fitting(widths.iter(), room / 2.0), fitting(widths.iter().rev(), room / 2.0))
+}
+
 /// Channels with a line on that axis, also hidden ones and those with an error.
 fn lines_on(doc: &Doc, p: usize, side: Side) -> Vec<usize> {
     let on = |c: &Channel| c.on(p) && c.side == side && c.style.on_axis();
@@ -1019,6 +1046,16 @@ fn inspector(doc: &mut Doc, st: &mut State, i: usize, ui: &mut Ui, theme: &Theme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_ends_of_a_long_name_stay() {
+        assert_eq!(ends(&[10.0; 20], 100.0), (5, 5));
+        assert_eq!(ends(&[10.0; 20], 99.0), (4, 4));
+        // Wide characters take the room of several others.
+        assert_eq!(ends(&[30.0, 30.0, 10.0, 10.0, 10.0, 10.0, 10.0], 80.0), (1, 4));
+        assert_eq!(ends(&[10.0; 20], -5.0), (0, 0));
+        assert_eq!(ends(&[], 100.0), (0, 0));
+    }
 
     #[test]
     fn readouts_of_steady_channels_are_left_out_first() {
