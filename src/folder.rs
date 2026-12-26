@@ -3,10 +3,10 @@
 
 use crate::{
     csv::{Column, Data, Overrides, Table},
-    doc::{Doc, Input, Open, Plan, with_folders},
+    doc::{Doc, Open, Plan, with_folders},
     formats,
     join::{self, Axis, Share},
-    load::{self, Failure, Loaded, Named, name_of},
+    load::{self, Failure, Input, Loaded, Named, name_of},
     par,
     time::{Backwards, Stamp},
     timeline::{self, Stats, statistics},
@@ -338,7 +338,7 @@ impl Folder {
         }
         let file = looks[0].sample.as_ref().map_or_else(|| name_of(&first), |s| s.file.clone());
         let plan = Plan::new(&first, how)?;
-        let config = plan.choice.pick(&file, &names).map(|i| &plan.choice.configs[i]);
+        let config = plan.choice.pick(&file, &names).map(|i| &plan.choice.rules[i]);
         let mut manner = config.map(|c| Manner { csv: c.csv.clone(), x: c.x.clone() }).unwrap_or_default();
         if let Open::Again(a) = how
             && let Some([x]) = a.x()

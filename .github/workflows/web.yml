@@ -39,7 +39,7 @@ jobs:
           printf '%s  %s\n' "$TRUNK_SHA256" "$TRUNK" "$ABOUT_SHA256" "$ABOUT.tar.gz" | sha256sum --check
           tar xzf "$TRUNK" && tar xzf "$ABOUT.tar.gz"
           printf '%s\n' "$PWD" "$PWD/$ABOUT" >> "$GITHUB_PATH"
-      - run: cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings
       - run: trunk build --release --locked --skip-version-check
       - name: Add the licenses
         run: |

@@ -1,14 +1,14 @@
 //! Tables as pieces of bytes. The web version loads files in a worker, which shares no memory with the page.
 
 use crate::{
-    csv::{Column, Data, Format, Table},
+    csv::{Column, Data, Format, Overrides, Table},
     cut::Cut,
     join::Share,
     numbers::{CHUNK, Chunk, Numbers, Scale},
-    time::{Order, Stamp},
+    time::{Backwards, Order, Stamp},
     timeline::{Stats, plain_values},
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// About how many bytes a piece has. Taking over one of them should not hold up the page.
 const PIECE: usize = 8 << 20;
@@ -75,6 +75,16 @@ impl Pack for bool {
     }
 }
 
+impl Pack for char {
+    fn put(&self, out: &mut Vec<u8>) {
+        (*self as u32).put(out);
+    }
+
+    fn get(from: &mut Cut) -> Option<Self> {
+        char::from_u32(u32::get(from)?)
+    }
+}
+
 impl Pack for String {
     fn put(&self, out: &mut Vec<u8>) {
         self.len().put(out);
@@ -123,6 +133,20 @@ impl<T: Pack> Pack for Option<T> {
     }
 }
 
+impl<K: Pack + Ord, V: Pack> Pack for BTreeMap<K, V> {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.len().put(out);
+        for (k, v) in self {
+            k.put(out);
+            v.put(out);
+        }
+    }
+
+    fn get(from: &mut Cut) -> Option<Self> {
+        Some(Vec::<(K, V)>::get(from)?.into_iter().collect())
+    }
+}
+
 impl<T: Pack> Pack for Vec<T> {
     fn put(&self, out: &mut Vec<u8>) {
         self.len().put(out);
@@ -166,8 +190,19 @@ macro_rules! pack {
     };
 }
 pack!(Share { patchy, rows });
+pack!(Overrides { delimiter, decimal, header, scale, lines });
 pack!(Format { delimiter, decimal, header, encoding, lines });
 pack!(Stats { min, max, filled, integer, increasing, counter, changes, distinct, seen, last });
+
+impl Pack for Backwards {
+    fn put(&self, out: &mut Vec<u8>) {
+        (*self == Self::Sort).put(out);
+    }
+
+    fn get(from: &mut Cut) -> Option<Self> {
+        Some(if bool::get(from)? { Self::Sort } else { Self::Continue })
+    }
+}
 
 impl Pack for Stamp {
     fn put(&self, out: &mut Vec<u8>) {

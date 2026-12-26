@@ -10,7 +10,32 @@
     <link rel="canonical" href="https://graph.torkleyy.com/" />
     <link data-trunk rel="icon" href="icon.svg" />
     <link data-trunk rel="rust" href="../start/Cargo.toml" data-bin="graph-dracula" data-wasm-opt="3" data-cargo-profile-release="web" />
+    <link data-trunk rel="rust" href="../loader/Cargo.toml" data-type="worker" data-bindgen-target="web" data-wasm-opt="3" data-cargo-profile-release="web" />
+    <link rel="preload" href="Sans-Regular.woff2" as="font" type="font/woff2" crossorigin />
+    <link data-trunk rel="copy-file" href="Sans-Regular.woff2" />
+    <link rel="preload" href="Sans-Medium.woff2" as="font" type="font/woff2" crossorigin />
+    <link data-trunk rel="copy-file" href="Sans-Medium.woff2" />
+    <link rel="preload" href="Sans-SemiBold.woff2" as="font" type="font/woff2" crossorigin />
+    <link data-trunk rel="copy-file" href="Sans-SemiBold.woff2" />
+    <link data-trunk rel="copy-file" href="../samples/greenhouse.csv" data-target-path="samples" />
+    <link data-trunk rel="copy-file" href="../samples/spring.tsv" data-target-path="samples" />
+    <link data-trunk rel="copy-file" href="../samples/e-bike/ride_2025-06-14.csv" data-target-path="samples/e-bike" />
     <style>
+      @font-face {
+        font-family: Sans;
+        font-weight: 400;
+        src: url("Sans-Regular.woff2") format("woff2");
+      }
+      @font-face {
+        font-family: Sans;
+        font-weight: 500;
+        src: url("Sans-Medium.woff2") format("woff2");
+      }
+      @font-face {
+        font-family: Sans;
+        font-weight: 600;
+        src: url("Sans-SemiBold.woff2") format("woff2");
+      }
       html,
       body {
         height: 100%;

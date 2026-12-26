@@ -1,0 +1,212 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -82,11 +82,6 @@
+ name = "epaint"
+ path = "src/lib.rs"
+ 
+-[[bench]]
+-name = "benchmark"
+-path = "benches/benchmark.rs"
+-harness = false
+-
+ [dependencies.ahash]
+ version = "0.8.12"
+ features = [
+@@ -121,7 +116,7 @@
+ features = ["std"]
+ default-features = false
+ 
+-[dependencies.harfrust]
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies.harfrust]
+ version = "0.15.0"
+ 
+ [dependencies.log]
+@@ -154,7 +149,7 @@
+ ]
+ optional = true
+ 
+-[dependencies.skrifa]
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies.skrifa]
+ version = "0.49.0"
+ features = [
+     "std",
+@@ -176,7 +171,7 @@
+ [dependencies.unicode-segmentation]
+ version = "1.13"
+ 
+-[dependencies.vello_cpu]
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies.vello_cpu]
+ version = "0.4.0"
+ features = [
+     "std",
+@@ -185,15 +180,25 @@
+ ]
+ default-features = false
+ 
+-[dev-dependencies.criterion]
+-version = "0.8.2"
+-default-features = false
++[target.'cfg(target_arch = "wasm32")'.dependencies.js-sys]
++version = "0.3.103"
+ 
+-[dev-dependencies.mimalloc]
+-version = "0.1.52"
++[target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen]
++version = "0.2.126"
+ 
+-[dev-dependencies.similar-asserts]
+-version = "2.0"
++[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
++version = "0.3.103"
++features = [
++    "CanvasRenderingContext2d",
++    "Document",
++    "Element",
++    "HtmlCanvasElement",
++    "HtmlElement",
++    "ImageData",
++    "Node",
++    "TextMetrics",
++    "Window",
++]
+ 
+ [lints.clippy]
+ allow_attributes = "warn"
+--- a/src/text/font_data.rs
++++ b/src/text/font_data.rs
+@@ -63,6 +63,12 @@
+     ///
+     /// Returns an empty list for non-variable (static) fonts, or if the font data
+     /// fails to parse.
++    #[cfg(target_arch = "wasm32")]
++    pub fn variation_axes(&self) -> Vec<FontVariationAxis> {
++        Vec::new()
++    }
++
++    #[cfg(not(target_arch = "wasm32"))]
+     pub fn variation_axes(&self) -> Vec<FontVariationAxis> {
+         use skrifa::MetadataProvider as _;
+ 
+--- a/src/text/font_tweak.rs
++++ b/src/text/font_tweak.rs
+@@ -148,6 +148,7 @@
+     }
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ impl From<HintingTarget> for skrifa::outline::Target {
+     fn from(hinting_target: HintingTarget) -> Self {
+         use skrifa::outline::SmoothMode;
+--- a/src/text/fonts.rs
++++ b/src/text/fonts.rs
+@@ -1,5 +1,7 @@
+ use alloc::{collections::BTreeMap, sync::Arc};
+ 
++#[cfg(target_arch = "wasm32")]
++use crate::text::browser::harfrust;
+ use crate::{
+     Color32, ColorImage, TextureAtlas,
+     text::{
+@@ -735,6 +737,11 @@
+     #[inline]
+     pub fn face(&self, key: FontFaceKey) -> Option<&FontFace> {
+         self.faces.get(key)
++    }
++
++    #[cfg(target_arch = "wasm32")]
++    pub fn face_mut(&mut self, key: FontFaceKey) -> Option<&mut FontFace> {
++        self.faces.get_mut(key)
+     }
+ 
+     /// Get or render the glyph of a face, and put it in the atlas.
+--- a/src/text/glyph_atlas.rs
++++ b/src/text/glyph_atlas.rs
+@@ -1,6 +1,10 @@
+ use emath::{NumExt as _, Vec2, vec2};
+ use nohash_hasher::IntMap;
++#[cfg(not(target_arch = "wasm32"))]
+ use skrifa::GlyphId;
++
++#[cfg(target_arch = "wasm32")]
++use crate::text::browser::skrifa::GlyphId;
+ 
+ use crate::{
+     FontColorTransferFunction, ImageDelta, TextOptions, TextureAtlas,
+--- a/src/text/mod.rs
++++ b/src/text/mod.rs
+@@ -1,10 +1,13 @@
+ //! Everything related to text, fonts, text layout, cursors etc.
+ 
++#[cfg(target_arch = "wasm32")]
++mod browser;
+ pub mod cursor;
+ mod face_store;
+ mod family;
+ mod font_data;
+ mod font_definitions;
++#[cfg_attr(target_arch = "wasm32", path = "browser_face.rs")]
+ mod font_face;
+ mod font_id;
+ mod font_provider;
+--- a/src/text/styled_metrics.rs
++++ b/src/text/styled_metrics.rs
+@@ -1,3 +1,6 @@
++#[cfg(target_arch = "wasm32")]
++use crate::text::browser::skrifa;
++
+ /// A precomputed hash of a [`skrifa::instance::Location`].
+ ///
+ /// Used as a cache key so that we don't have to re-hash the coordinate list
+@@ -8,6 +11,7 @@
+ 
+ impl nohash_hasher::IsEnabled for LocationHash {}
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ impl LocationHash {
+     #[inline]
+     pub fn new(location: &skrifa::instance::Location) -> Self {
+--- a/src/text/text_layout.rs
++++ b/src/text/text_layout.rs
+@@ -18,11 +18,15 @@
+     },
+ };
+ 
++#[cfg(target_arch = "wasm32")]
++use super::browser::{harfrust, skrifa};
++#[cfg(not(target_arch = "wasm32"))]
++use super::{VariationCoords, font_face::FontFace};
+ use super::{
+     ByteRangeExt as _, Galley, Glyph, LayoutJob, LayoutSection, PlacedRow, Row, RowVisuals,
+-    TextFormat, VariationCoords,
++    TextFormat,
+     family::FamilyKey,
+-    font_face::{FontFace, GlyphInfo, ShapedGlyph},
++    font_face::{GlyphInfo, ShapedGlyph},
+     glyph_atlas::{GlyphAllocation, OutlineGlyph, RasterGlyphAllocation},
+ };
+ 
+@@ -608,7 +612,15 @@
+                 flags |= harfrust::BufferFlags::END_OF_TEXT;
+             }
+ 
+-            shape_text(font_face, run_text, &format.coords, shape_buffer, flags);
++            core::cfg_select! {
++                target_arch = "wasm32" => {
++                    let _ = flags;
++                    if let Some(font_face) = fonts.face_mut(run.font_key) {
++                        font_face.shape(run_text, shape_buffer);
++                    }
++                }
++                _ => shape_text(font_face, run_text, &format.coords, shape_buffer, flags),
++            }
+ 
+             layout_shaped_run(
+                 fonts,
+@@ -1639,6 +1651,7 @@
+ /// The caller should iterate `glyph_infos()` / `glyph_positions()` (both
+ /// `Copy` slices) and convert font units to pixels using `metrics.px_scale_factor`.
+ /// After iteration, recycle the buffer via `buffer.clear()`.
++#[cfg(not(target_arch = "wasm32"))]
+ fn shape_text(
+     font_face: &FontFace,
+     text: &str,

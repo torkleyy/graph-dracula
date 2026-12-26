@@ -106,7 +106,7 @@ pub fn x_card(doc: &mut Doc, st: &mut PlotState, theme: &Theme, r: &Response) {
 /// How to read the times. Few files need that, so it is one step away.
 fn time_menus(doc: &mut Doc, ui: &mut Ui, theme: &Theme, turned: bool) {
     let mut time = doc.time.clone();
-    ui.menu_button("Time zone", |ui| {
+    crate::theme::menu(ui, "Time zone", |ui| {
         let spelled = doc.x.as_ref().is_some_and(|x| x.zoned);
         let hint = if spelled { "The offset that the file spells out" } else { "The file does not name a time zone" };
         if ui.selectable_label(time.zone.is_none(), "As in the file").on_hover_text(hint).clicked() {
@@ -123,7 +123,7 @@ fn time_menus(doc: &mut Doc, ui: &mut Ui, theme: &Theme, turned: bool) {
             let _ = ui.selectable_label(true, format!("UTC{}", String::from(zone)));
         }
     });
-    ui.menu_button("Correct the clock", |ui| {
+    crate::theme::menu(ui, "Correct the clock", |ui| {
         ui.set_min_width(190.0);
         ui.label(RichText::new("Add to all times, such as -1h or 2min 30s").small().color(theme.overlay));
         let now = time.shift.map(String::from).unwrap_or_default();
@@ -135,7 +135,7 @@ fn time_menus(doc: &mut Doc, ui: &mut Ui, theme: &Theme, turned: bool) {
     });
     // With a part of a folder, they are always sorted.
     if turned && doc.folder.is_none() {
-        ui.menu_button("Times that jump back", |ui| {
+        crate::theme::menu(ui, "Times that jump back", |ui| {
             let ways = [
                 (None, "Automatic", "Sort if that leaves no overlap or if it happens often, or else go on"),
                 (Some(Backwards::Sort), "Sort the rows", "The rows are out of order"),

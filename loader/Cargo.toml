@@ -1,0 +1,21 @@
+# What loads files in the web version, in a worker next to the page, see src/worker.rs in the app. It is a program of its own
+# without the interface, so that it starts quickly and the page has less to download before it shows something.
+#
+# A library, since `cargo install` could not tell which program is meant otherwise.
+[package]
+name = "loader"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+engine = { path = "../engine" }
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+web-sys = { version = "0.3.107", features = ["Blob", "DedicatedWorkerGlobalScope", "File", "FileReaderSync", "MessageEvent"] }
+
+[lints]
+workspace = true

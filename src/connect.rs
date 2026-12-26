@@ -130,7 +130,7 @@ impl Connect {
                     ui.horizontal(|ui| {
                         let text = TextEdit::singleline(&mut self.baud).margin(vec2(8.0, 4.0));
                         ui.add(text.desired_width(FIELD - 90.0));
-                        ui.menu_button("Common", |ui| {
+                        crate::theme::menu(ui, "Common", |ui| {
                             for rate in RATES {
                                 if ui.button(rate.to_string()).clicked() {
                                     self.baud = rate.to_string();

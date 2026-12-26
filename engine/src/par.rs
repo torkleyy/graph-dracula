@@ -46,7 +46,8 @@ pub fn map_some<T: Send>(n: usize, numbers: usize, f: impl Fn(usize) -> T + Sync
 
 fn run<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = threads.min(n);
-    if threads <= 1 {
+    // The compiler knows the first part, and leaves out the rest for the web.
+    if cfg!(target_arch = "wasm32") || threads <= 1 {
         return (0..n).map(f).collect();
     }
     let next = AtomicUsize::new(0);

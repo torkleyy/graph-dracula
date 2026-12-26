@@ -282,20 +282,75 @@ impl egui::FontProvider for SystemFonts {
     }
 }
 
+/// `Ui::menu_button`. All menus share its code, of which there would be a copy for each one otherwise.
+pub fn menu<'a>(
+    ui: &mut egui::Ui,
+    label: impl egui::IntoAtoms<'a>,
+    content: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let content: Box<dyn FnOnce(&mut egui::Ui) + '_> = Box::new(content);
+    ui.menu_button(label, content).response
+}
+
 /// Three weights of a subset of IBM Plex Sans. Its digits all have the same width.
 pub fn fonts() -> egui::FontDefinitions {
     let mut f = egui::FontDefinitions::empty();
+    #[cfg(not(target_arch = "wasm32"))]
     let files = [
         ("regular", &include_bytes!("../assets/Sans-Regular.ttf")[..]),
         ("medium", &include_bytes!("../assets/Sans-Medium.ttf")[..]),
         ("semibold", &include_bytes!("../assets/Sans-SemiBold.ttf")[..]),
-    ];
+    ]
+    .map(|(name, file)| (name, egui::FontData::from_static(file)));
+    // The browser draws the texts, so these only name the fonts of the page, see vendor/README.md.
+    #[cfg(target_arch = "wasm32")]
+    let files = [("regular", 400), ("medium", 500), ("semibold", 600)].map(|(name, weight)| {
+        let font = format!("{weight} {{}}px {WEB_FONT}, system-ui, sans-serif\n{METRICS}\n{CHARACTERS}");
+        (name, egui::FontData::from_owned(font.into_bytes()))
+    });
     for (name, data) in files {
-        f.font_data.insert(name.into(), egui::FontData::from_static(data).into());
+        f.font_data.insert(name.into(), data.into());
         f.families.insert(egui::FontFamily::Name(name.into()), vec![name.into()]);
     }
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         f.families.insert(family, vec!["regular".into()]);
     }
     f
+}
+
+/// What web/index.html calls the fonts.
+#[cfg(target_arch = "wasm32")]
+pub const WEB_FONT: &str = "Sans";
+
+/// The units per em of the fonts, their ascent, descent and line gap.
+#[cfg(any(test, target_arch = "wasm32"))]
+const METRICS: &str = "1000 1025 -275 0";
+
+/// The characters in the fonts.
+#[cfg(any(test, target_arch = "wasm32"))]
+const CHARACTERS: &str = "20-7e a0-ac ae-148 14a-17f 391-3a1 3a3-3ce 2013-2014 2018-2019 201c-201e 2020 2022 2026 2030 \
+                          2032-2033 2070 2074 2080-2084 20ac 2122 2126 2190-2193 2206 2211-2212 221a 221e 2248 2260 \
+                          2264-2265 2713";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::epaint::text::{Fonts, TextOptions};
+
+    /// The web version has no other way to know them.
+    #[test]
+    fn the_web_version_knows_the_fonts() {
+        let hex = |s: &str| u32::from_str_radix(s, 16).unwrap();
+        let range = |r: &str| r.split_once('-').map_or_else(|| hex(r)..=hex(r), |(a, b)| hex(a)..=hex(b));
+        let known: Vec<char> = CHARACTERS.split(' ').flat_map(range).filter_map(char::from_u32).collect();
+        let metrics: Vec<f32> = METRICS.split(' ').map(|n| n.parse().unwrap()).collect();
+        let mut fonts = Fonts::new(TextOptions::default(), fonts());
+        for font in [egui::FontId::proportional(1000.0), medium(1000.0), semibold(1000.0)] {
+            let mut view = fonts.with_pixels_per_point(1.0);
+            assert_eq!(view.characters(&font.family).keys().copied().collect::<Vec<_>>(), known);
+            assert_eq!(view.row_height(&font) * metrics[0] / 1000.0, metrics[1] - metrics[2] + metrics[3]);
+            let line = view.layout_no_wrap("x".into(), font, Color32::WHITE);
+            assert_eq!(line.rows[0].glyphs[0].font_ascent * metrics[0] / 1000.0, metrics[1]);
+        }
+    }
 }
